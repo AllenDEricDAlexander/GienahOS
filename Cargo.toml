@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "hal/gienah-hal",
+    "hal/stm32f1-hal",
+    "kernel",
+    "os",
+    "boards/stm32-bluepill",
+]
+# ESP8266 crates build with the pinned `esp` (Rust 1.80.0.0) Xtensa toolchain,
+# maintaining a v3 Cargo.lock while sharing `gienah-hal`, `gienah-kernel`, and `gienah-os` via path dependencies.
+exclude = [
+    "hal/esp8266-hal",
+    "boards/esp8266-nodemcu",
+]
+
+[profile.dev]
+opt-level = 1
+debug = 2
+
+[profile.release]
+opt-level = "s"
+debug = 2
+lto = true
+codegen-units = 1

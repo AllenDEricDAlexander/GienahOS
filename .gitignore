@@ -1,0 +1,7 @@
+/target
+/boards/esp8266-nodemcu/target
+/hal/esp8266-hal/target
+.idea/
+.DS_Store
+*.bin
+*.elf

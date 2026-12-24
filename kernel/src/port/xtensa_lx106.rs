@@ -5,27 +5,34 @@
 //! - **Exception Model**: XEA2 (`VECBASE` relocatable vectors in IRAM `0x40100000`).
 //!   Level-1 exceptions/interrupts save `PC` -> `EPC_1` (`SR 177`), set `PS.EXCM = 1` (bit 4 of `PS`, `SR 230`),
 //!   and vector to `VECBASE + 0x50` (`_UserExceptionVector`) or `VECBASE + 0x30` (`_KernelExceptionVector`).
-//!   Note: XEA2 has no `EPS_1`; `RFE` clears `PS.EXCM = 0` and jumps to `EPC_1`.
+//!   `RFE` atomically clears `PS.EXCM = 0` and jumps to `EPC_1`.
+//! - **Dedicated Link-Time ISR Stack**: `__gienah_isr_stack_bottom .. __gienah_isr_stack_top` (2 KiB in DRAM)
+//!   is resolved at link time (valid from cycle 0 of reset, with range check preventing nested fault clobbering).
 //! - **System Tick**: Internal cycle counter `CCOUNT` (`SR 234`) matched against `CCOMPARE_0` (`SR 240`),
 //!   generating Level-1 Timer Interrupt **`INT 6`** (`XCHAL_TIMER0_INTERRUPT = 6`).
-//! - **Deferred Context Switch (PendSV equivalent)**: Hardware Software-Triggered Interrupt **`INT 7`**
+//! - **Deferred Context Switch**: Hardware Software-Triggered Interrupt **`INT 7`**
 //!   (`XCHAL_INT7_TYPE = XTHAL_INTTYPE_SOFTWARE`), pended via `INTSET` (`SR 226`) and cleared via `INTCLEAR` (`SR 227`).
 
 use core::cell::UnsafeCell;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use crate::config::STACK_CANARY_WORD;
+
 /// Processor Status (`PS`, SR 230) bit definitions (`xtensa/corebits.h`).
-pub const PS_EXCM: u32 = 0x0000_0010; // Bit 4: Exception Mode (masks Level-1 interrupts)
-pub const PS_UM: u32 = 0x0000_0020;   // Bit 5: User Mode vector selection
+pub const PS_EXCM: u32 = 0x0000_0010;
+pub const PS_UM: u32 = 0x0000_0020;
 
 /// Xtensa LX106 Level-1 interrupt bitmasks (`xtensa/config/core-isa.h`).
-pub const INT_TIMER0_BIT: u32 = 1 << 6;   // INT 6: CCOMPARE0 hardware cycle timer
-pub const INT_SOFTWARE_BIT: u32 = 1 << 7; // INT 7: Software-triggered context switch
+pub const INT_TIMER0_BIT: u32 = 1 << 6;
+pub const INT_SOFTWARE_BIT: u32 = 1 << 7;
 
 /// Xtensa `EXCCAUSE` (`SR 232`) values.
 pub const EXCCAUSE_SYSCALL: u32 = 1;
 pub const EXCCAUSE_LEVEL1_INTERRUPT: u32 = 4;
+
+/// Dedicated Interrupt/Exception Stack size in bytes (16-byte aligned in DRAM `.bss`).
+pub const ISR_STACK_BYTES: usize = 2048;
 
 /// Saved `CALL0` task context frame (20 words = 80 bytes, 16-byte aligned) on each task's stack.
 #[repr(C, align(16))]
@@ -57,19 +64,6 @@ pub struct XtensaContextFrame {
 #[derive(Clone, Copy)]
 pub struct CriticalToken(#[allow(dead_code)] u32);
 
-/// Dedicated 2 KiB Interrupt/Exception Stack in DRAM so task stacks stay compact.
-#[repr(C, align(16))]
-struct AlignedIsrStack([u8; 2048]);
-
-struct SyncIsrStack(UnsafeCell<AlignedIsrStack>);
-unsafe impl Sync for SyncIsrStack {}
-
-static ISR_STACK: SyncIsrStack = SyncIsrStack(UnsafeCell::new(AlignedIsrStack([0; 2048])));
-
-/// Exported pointer variable read by `_gienah_xtensa_exc_entry` via `l32r` to load the ISR stack top.
-#[no_mangle]
-pub static mut __gienah_isr_stack_top: usize = 0;
-
 static CYCLES_PER_TICK: AtomicU32 = AtomicU32::new(80_000);
 static NEXT_CCOMPARE0: AtomicU32 = AtomicU32::new(0);
 static YIELD_FLAG: AtomicBool = AtomicBool::new(false);
@@ -90,14 +84,12 @@ static PORT_HOOKS: SyncHooks = SyncHooks(UnsafeCell::new(PortHooks {
     ext_irq_handler: None,
 }));
 
-/// Register a custom CPU fault handler (e.g. to dump `EXCCAUSE` / `EPC1` / `EXCVADDR` to UART0).
 pub fn set_fault_handler(handler: FaultHandlerFn) {
     with_masked(|| unsafe {
         (*PORT_HOOKS.0.get()).fault_handler = Some(handler);
     });
 }
 
-/// Register an external peripheral Level-1 interrupt dispatcher (`pending_mask` excludes INT6/INT7).
 pub fn set_external_irq_handler(handler: ExternalIrqFn) {
     with_masked(|| unsafe {
         (*PORT_HOOKS.0.get()).ext_irq_handler = Some(handler);
@@ -112,7 +104,33 @@ fn with_masked<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
-/// Construct an initial `XtensaContextFrame` at the top of a newly allocated task stack.
+/// Check whether the 16-byte ISR stack bottom guard band is still intact.
+#[cfg(target_arch = "xtensa")]
+#[inline]
+pub fn is_isr_stack_intact() -> bool {
+    extern "C" {
+        static __gienah_isr_stack_bottom: u32;
+    }
+    unsafe {
+        let base = ptr::addr_of!(__gienah_isr_stack_bottom);
+        ptr::read_volatile(base) == STACK_CANARY_WORD
+            && ptr::read_volatile(base.add(1)) == STACK_CANARY_WORD
+            && ptr::read_volatile(base.add(2)) == STACK_CANARY_WORD
+            && ptr::read_volatile(base.add(3)) == STACK_CANARY_WORD
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
+unsafe fn paint_isr_stack_guard() {
+    extern "C" {
+        static mut __gienah_isr_stack_bottom: u32;
+    }
+    let base = ptr::addr_of_mut!(__gienah_isr_stack_bottom);
+    for i in 0..4 {
+        ptr::write_volatile(base.add(i), STACK_CANARY_WORD);
+    }
+}
+
 pub unsafe fn init_task_stack(
     _stack_bottom: *mut u8,
     stack_top: *mut u8,
@@ -126,7 +144,6 @@ pub unsafe fn init_task_stack(
         frame_ptr,
         XtensaContextFrame {
             pc: entry as usize as u32,
-            // PS_UM (User vector mode) | PS_EXCM (cleared atomically by RFE, unmasking Level-1 IRQs!)
             ps: PS_UM | PS_EXCM,
             sar: 0,
             a0: 0,
@@ -188,7 +205,6 @@ pub fn exit_critical(token: CriticalToken) {
 #[inline]
 pub fn exit_critical(_token: CriticalToken) {}
 
-/// Read the 32-bit free-running CPU cycle counter (`CCOUNT`, SR 234).
 #[cfg(target_arch = "xtensa")]
 #[inline]
 pub fn read_ccount() -> u32 {
@@ -214,6 +230,26 @@ unsafe fn write_ccompare0(val: u32) {
         in(reg) val,
         options(nomem, nostack),
     );
+}
+
+/// Arm `CCOMPARE0` with post-write `CCOUNT` verification so a cache miss, NMI, or QEMU host
+/// thread stall between `rsr ccount` and `wsr ccompare0` can never miss the match and wrap `2^32` cycles (~85.9s).
+#[cfg(target_arch = "xtensa")]
+#[inline]
+unsafe fn arm_next_ccompare0(mut next: u32, delta: u32) -> u32 {
+    const MIN_LEAD_CYCLES: i32 = 128;
+    loop {
+        let now = read_ccount();
+        if (next.wrapping_sub(now) as i32) < MIN_LEAD_CYCLES {
+            next = now.wrapping_add(delta);
+        }
+        write_ccompare0(next);
+        let after = read_ccount();
+        if (next.wrapping_sub(after) as i32) > 0 || (read_interrupt() & INT_TIMER0_BIT) != 0 {
+            return next;
+        }
+        next = after.wrapping_add(delta);
+    }
 }
 
 #[cfg(target_arch = "xtensa")]
@@ -250,8 +286,6 @@ unsafe fn write_intclear(mask: u32) {
     core::arch::asm!("wsr {0}, intclear", "esync", in(reg) mask, options(nomem, nostack));
 }
 
-/// Pend software interrupt `INT 7` (`XTHAL_INTTYPE_SOFTWARE`) to perform an asynchronous context switch.
-/// If interrupts are currently masked, `INT 7` fires immediately when the outermost critical section exits.
 #[inline]
 pub fn request_yield() {
     YIELD_FLAG.store(true, Ordering::Release);
@@ -278,7 +312,6 @@ pub fn wait_for_interrupt() {
     }
 }
 
-/// Enable an external Level-1 interrupt line in `INTENABLE`.
 #[cfg(target_arch = "xtensa")]
 pub fn enable_interrupt_mask(bits: u32) {
     with_masked(|| unsafe {
@@ -287,7 +320,6 @@ pub fn enable_interrupt_mask(bits: u32) {
     });
 }
 
-/// Disable an external Level-1 interrupt line in `INTENABLE`.
 #[cfg(target_arch = "xtensa")]
 pub fn disable_interrupt_mask(bits: u32) {
     with_masked(|| unsafe {
@@ -296,10 +328,6 @@ pub fn disable_interrupt_mask(bits: u32) {
     });
 }
 
-/// C-ABI trap dispatcher invoked on `ISR_STACK` by `_gienah_xtensa_exc_entry`.
-///
-/// Receives `saved_sp` (pointing to `XtensaContextFrame` on the interrupted task's stack)
-/// and returns the stack pointer of the task to resume (`saved_sp` or newly scheduled task's `sp`).
 #[cfg(target_arch = "xtensa")]
 #[no_mangle]
 pub unsafe extern "C" fn __gienah_xtensa_trap_dispatch(saved_sp: *mut u8) -> *mut u8 {
@@ -308,45 +336,42 @@ pub unsafe extern "C" fn __gienah_xtensa_trap_dispatch(saved_sp: *mut u8) -> *mu
 
     match cause {
         EXCCAUSE_LEVEL1_INTERRUPT => {
+            if !is_isr_stack_intact() {
+                panic!("Xtensa ISR stack guard corrupted");
+            }
+            // Immediately verify outgoing task SP bounds & 16-byte stack guard before touching state!
+            crate::scheduler::verify_current_stack_sp(saved_sp);
+
             let pending = read_interrupt() & read_intenable();
             let mut do_switch = false;
 
-            // 1. Hardware Tick Timer (`CCOMPARE0`, INT 6)
             if (pending & INT_TIMER0_BIT) != 0 {
                 let delta = CYCLES_PER_TICK.load(Ordering::Relaxed);
-                let mut next = NEXT_CCOMPARE0.load(Ordering::Relaxed).wrapping_add(delta);
-                let now = read_ccount();
-                if (now.wrapping_sub(next) as i32) >= 0 {
-                    next = now.wrapping_add(delta);
-                }
-                NEXT_CCOMPARE0.store(next, Ordering::Relaxed);
-                write_ccompare0(next);
+                let target = NEXT_CCOMPARE0.load(Ordering::Relaxed).wrapping_add(delta);
+                let armed = arm_next_ccompare0(target, delta);
+                NEXT_CCOMPARE0.store(armed, Ordering::Relaxed);
 
                 if crate::scheduler::on_tick_isr() {
                     do_switch = true;
                 }
             }
 
-            // 2. Software Context-Switch Request (`INT 7`)
             if (pending & INT_SOFTWARE_BIT) != 0 {
                 write_intclear(INT_SOFTWARE_BIT);
                 do_switch = true;
             }
 
-            // 3. External Peripheral Interrupts (`INT 0..5, 8..13`)
             let ext_pending = pending & !(INT_TIMER0_BIT | INT_SOFTWARE_BIT);
             if ext_pending != 0 {
                 if let Some(handler) = (*PORT_HOOKS.0.get()).ext_irq_handler {
                     handler(ext_pending);
                 } else {
-                    // Mask unhandled external interrupt source so it cannot livelock
                     let cur_en = read_intenable();
                     write_intenable(cur_en & !ext_pending);
                     write_intclear(ext_pending);
                 }
             }
 
-            // LX106 has no S32C1I atomic RMW instruction; PS.EXCM=1 already masks Level-1 IRQs here.
             if YIELD_FLAG.load(Ordering::Acquire) {
                 YIELD_FLAG.store(false, Ordering::Release);
                 write_intclear(INT_SOFTWARE_BIT);
@@ -361,7 +386,7 @@ pub unsafe extern "C" fn __gienah_xtensa_trap_dispatch(saved_sp: *mut u8) -> *mu
             }
         }
         EXCCAUSE_SYSCALL => {
-            // Advance EPC_1 past the 3-byte `syscall` instruction and yield.
+            crate::scheduler::verify_current_stack_sp(saved_sp);
             frame.pc = frame.pc.wrapping_add(3);
             YIELD_FLAG.store(false, Ordering::Release);
             write_intclear(INT_SOFTWARE_BIT);
@@ -378,21 +403,16 @@ pub unsafe extern "C" fn __gienah_xtensa_trap_dispatch(saved_sp: *mut u8) -> *mu
     }
 }
 
-/// Start the hardware tick timer (`CCOMPARE0`) and jump into the first scheduled task via `RFE`.
 pub unsafe fn start_first_task(first_sp: *mut u8, cpu_hz: u32, tick_hz: u32) -> ! {
-    let isr_base = (*ISR_STACK.0.get()).0.as_ptr() as usize;
-    __gienah_isr_stack_top = (isr_base + 2048) & !0xF;
-
     let cycles = (cpu_hz / tick_hz.max(1)).max(1_000);
     CYCLES_PER_TICK.store(cycles, Ordering::SeqCst);
     YIELD_FLAG.store(false, Ordering::SeqCst);
 
     #[cfg(target_arch = "xtensa")]
     {
-        // Mask all interrupts during timer & VECBASE setup.
         let _ = enter_critical();
+        paint_isr_stack_guard();
 
-        // Point VECBASE (SR 231) to `_init_vecbase` (0x40100000 in IRAM).
         extern "C" {
             static _init_vecbase: u8;
             fn _gienah_xtensa_restore_first(first_sp: *mut u8) -> !;
@@ -405,17 +425,13 @@ pub unsafe fn start_first_task(first_sp: *mut u8, cpu_hz: u32, tick_hz: u32) -> 
             options(nomem, nostack),
         );
 
-        // Clear any stale software interrupt and arm CCOMPARE0 one tick ahead of CCOUNT.
         write_intclear(INT_SOFTWARE_BIT);
-        let first_compare = read_ccount().wrapping_add(cycles);
+        let first_compare = arm_next_ccompare0(read_ccount().wrapping_add(cycles), cycles);
         NEXT_CCOMPARE0.store(first_compare, Ordering::SeqCst);
-        write_ccompare0(first_compare);
 
-        // Enable Level-1 Timer0 (INT 6) + Software Yield (INT 7), preserving any pre-enabled external IRQs.
         let cur_en = read_intenable();
         write_intenable(cur_en | INT_TIMER0_BIT | INT_SOFTWARE_BIT);
 
-        // Indirect 32-bit jump into IRAM `_gienah_xtensa_restore_first` from IROM!
         let restore_fn: usize = _gienah_xtensa_restore_first as usize;
         core::arch::asm!(
             "mov a2, {0}",
@@ -438,6 +454,16 @@ pub unsafe fn start_first_task(first_sp: *mut u8, cpu_hz: u32, tick_hz: u32) -> 
 #[cfg(target_arch = "xtensa")]
 core::arch::global_asm!(
     r#"
+    # Link-time 2 KiB 16-byte-aligned ISR stack in DRAM (valid from cycle 0, never NULL!)
+    .section .bss.isr_stack, "aw", @nobits
+    .align 16
+    .global __gienah_isr_stack_bottom
+    .global __gienah_isr_stack_top
+__gienah_isr_stack_bottom:
+    .space 2048
+    .align 16
+__gienah_isr_stack_top:
+
     .section .VecBase.text, "ax"
     .global _VecBase
     .align 4
@@ -476,7 +502,9 @@ _DoubleExceptionVector:
 
     .section .iram1.literal, "a"
     .align 4
-.L_isr_stack_ptr_addr:
+.L_isr_stack_bottom_addr:
+    .word __gienah_isr_stack_bottom
+.L_isr_stack_top_addr:
     .word __gienah_isr_stack_top
 .L_trap_dispatch_fn:
     .word __gienah_xtensa_trap_dispatch
@@ -486,7 +514,7 @@ _DoubleExceptionVector:
     .type _gienah_xtensa_exc_entry, @function
     .align 4
 _gienah_xtensa_exc_entry:
-    # Allocate 80-byte (16-byte aligned) XtensaContextFrame on current task stack
+    # Allocate 80-byte (16-byte aligned) XtensaContextFrame on interrupted stack
     addi a1, a1, -80
     s32i a0,  a1, 12
     s32i a2,  a1, 16
@@ -515,13 +543,16 @@ _gienah_xtensa_exc_entry:
     rsr  a4, excvaddr
     s32i a4, a1, 76
 
-    # Pass saved_sp in a2; switch sp (a1) to 2 KiB ISR stack (or stay on boot stack if pre-scheduler)
+    # Pass saved_sp in a2. Switch to __gienah_isr_stack_top ONLY if not already on ISR stack
+    # (prevents nested fault/exception inside ISR from overwriting the outer frame on ISR stack!).
     mov    a2, a1
-    l32r   a3, .L_isr_stack_ptr_addr
-    l32i   a1, a3, 0
-    bnez   a1, 1f
-    mov    a1, a2
-1:
+    l32r   a3, .L_isr_stack_bottom_addr
+    bltu   a2, a3, .L_use_isr_stack
+    l32r   a3, .L_isr_stack_top_addr
+    bltu   a2, a3, .L_keep_current_stack
+.L_use_isr_stack:
+    l32r   a1, .L_isr_stack_top_addr
+.L_keep_current_stack:
     l32r   a4, .L_trap_dispatch_fn
     callx0 a4
 

@@ -90,6 +90,7 @@ SECTIONS
     .bss (NOLOAD) : ALIGN(16)
     {
         _bss_start = ABSOLUTE(.);
+        KEEP(*(.bss.isr_stack))
         *(.bss .bss.*)
         *(.sbss .sbss.*)
         *(COMMON)

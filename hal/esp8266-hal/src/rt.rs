@@ -33,6 +33,8 @@ core::arch::global_asm!(
     .type _start, @function
     .align 4
 _start:
+    movi.n a2, 0
+    wsr    a2, intenable
     movi.n a2, 0x2F
     wsr    a2, ps
     rsync
@@ -105,6 +107,8 @@ _QemuResetVector:
     .type _start, @function
     .align 4
 _start:
+    movi.n a2, 0
+    wsr    a2, intenable
     movi.n a2, 0x2F
     wsr    a2, ps
     rsync

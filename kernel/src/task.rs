@@ -141,28 +141,49 @@ impl TaskControlBlock {
         }
     }
 
-    /// Fill stack with `0xA5` watermark bytes and write the bottom canary word.
+    /// Fill stack with `0xA5` watermark bytes and write a 16-byte (4-word) bottom guard band
+    /// (matching FreeRTOS `configCHECK_FOR_STACK_OVERFLOW == 2`).
     pub unsafe fn paint_stack(stack_bottom: *mut u8, stack_size: usize) {
         ptr::write_bytes(stack_bottom, STACK_FILL_BYTE, stack_size);
         let canary_ptr = align_canary_ptr(stack_bottom);
-        ptr::write_volatile(canary_ptr, STACK_CANARY_WORD);
+        for i in 0..STACK_GUARD_WORDS {
+            ptr::write_volatile(canary_ptr.add(i), STACK_CANARY_WORD);
+        }
     }
 
-    /// Return `true` if the bottom stack canary word is still intact.
+    /// Level-2 Check: Return `true` iff all 4 words (16 bytes) of the bottom stack guard band are intact.
     pub unsafe fn is_canary_intact(&self) -> bool {
-        if self.stack_bottom.is_null() || self.stack_size < 16 {
+        if self.stack_bottom.is_null() || self.stack_size < 32 {
             return true;
         }
         let canary_ptr = align_canary_ptr(self.stack_bottom);
-        ptr::read_volatile(canary_ptr) == STACK_CANARY_WORD
+        for i in 0..STACK_GUARD_WORDS {
+            if ptr::read_volatile(canary_ptr.add(i)) != STACK_CANARY_WORD {
+                return false;
+            }
+        }
+        true
     }
 
-    /// Measure minimum unused stack bytes (`uxTaskGetStackHighWaterMark`).
+    /// Level-1 Check: Return `true` iff `sp` lies strictly above the 16-byte bottom guard band
+    /// and within `[guard_end .. stack_top]` (catches large stack frames jumping past the guard band!).
+    #[inline]
+    pub unsafe fn is_sp_within_bounds(&self, sp: *const u8) -> bool {
+        if self.stack_bottom.is_null() || sp.is_null() || self.stack_size < 32 {
+            return true;
+        }
+        let guard_end = (align_canary_ptr(self.stack_bottom) as usize) + (STACK_GUARD_WORDS * 4);
+        let stack_top = (self.stack_bottom as usize) + self.stack_size;
+        let sp_addr = sp as usize;
+        sp_addr >= guard_end && sp_addr <= stack_top
+    }
+
+    /// Measure minimum unused stack bytes above the 16-byte guard band (`uxTaskGetStackHighWaterMark`).
     pub unsafe fn high_water_mark_bytes(&self) -> usize {
-        if self.stack_bottom.is_null() || self.stack_size <= 8 {
+        if self.stack_bottom.is_null() || self.stack_size <= 24 {
             return 0;
         }
-        let start = (align_canary_ptr(self.stack_bottom) as usize) + 4;
+        let start = (align_canary_ptr(self.stack_bottom) as usize) + (STACK_GUARD_WORDS * 4);
         let end = (self.stack_bottom as usize) + self.stack_size;
         let mut cur = start;
         while cur < end {
@@ -174,6 +195,8 @@ impl TaskControlBlock {
         cur.saturating_sub(start)
     }
 }
+
+const STACK_GUARD_WORDS: usize = 4;
 
 #[inline]
 unsafe fn align_canary_ptr(stack_bottom: *mut u8) -> *mut u32 {

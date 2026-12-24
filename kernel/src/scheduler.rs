@@ -878,6 +878,33 @@ pub(crate) unsafe fn current_task_sp() -> *mut u8 {
     }
 }
 
+/// Verify both Level-1 (`sp` bounds) and Level-2 (16-byte bottom guard band) stack integrity
+/// for the currently running task, invoking `stack_overflow_hook` immediately on violation.
+#[cfg_attr(
+    not(any(target_arch = "xtensa", target_arch = "arm", test)),
+    allow(dead_code)
+)]
+pub(crate) fn verify_current_stack_sp(current_sp: *const u8) {
+    let overflow = port::with_critical_section(|| unsafe {
+        let s = state_mut();
+        let cur = s.current_slot?;
+        let tcb = &s.tcbs[cur as usize];
+        if !tcb.is_sp_within_bounds(current_sp) || !tcb.is_canary_intact() {
+            let hook = s.stack_overflow_hook?;
+            let id = TaskId {
+                slot: cur,
+                generation: tcb.generation,
+            };
+            Some((hook, id, tcb.name))
+        } else {
+            None
+        }
+    });
+    if let Some((hook, id, name)) = overflow {
+        hook(id, name);
+    }
+}
+
 /// Hardware Tick ISR entry point (`xTaskIncrementTick`).
 ///
 /// Advances `tick_count`, wakes any timed-blocked tasks whose `wake_tick` has arrived,
@@ -886,6 +913,7 @@ pub(crate) unsafe fn current_task_sp() -> *mut u8 {
 pub fn on_tick_isr() -> bool {
     let mut need_switch = false;
     let mut tick_hook_and_now: Option<(fn(u32) -> bool, u32)> = None;
+    let mut overflow_alert: Option<(fn(TaskId, &'static str), TaskId, &'static str)> = None;
     port::with_critical_section(|| unsafe {
         let s = state_mut();
         if !s.running {
@@ -898,9 +926,20 @@ pub fn on_tick_isr() -> bool {
         }
 
         if let Some(cur) = s.current_slot {
-            s.tcbs[cur as usize].run_ticks = s.tcbs[cur as usize].run_ticks.wrapping_add(1);
-            if s.tcbs[cur as usize].time_slice_remaining > 0 {
-                s.tcbs[cur as usize].time_slice_remaining -= 1;
+            let cur_idx = cur as usize;
+            s.tcbs[cur_idx].run_ticks = s.tcbs[cur_idx].run_ticks.wrapping_add(1);
+            if s.tcbs[cur_idx].time_slice_remaining > 0 {
+                s.tcbs[cur_idx].time_slice_remaining -= 1;
+            }
+            // Periodic Level-2 16-byte guard check on every tick (catches overflow even without switching!)
+            if !s.tcbs[cur_idx].is_canary_intact() {
+                if let Some(hook) = s.stack_overflow_hook {
+                    let id = TaskId {
+                        slot: cur,
+                        generation: s.tcbs[cur_idx].generation,
+                    };
+                    overflow_alert = Some((hook, id, s.tcbs[cur_idx].name));
+                }
             }
         }
 
@@ -934,6 +973,10 @@ pub fn on_tick_isr() -> bool {
         }
     });
 
+    if let Some((hook, id, name)) = overflow_alert {
+        hook(id, name);
+    }
+
     // Invoke optional OS-layer tick hook (e.g. `gienah-os` Software Timer service).
     if let Some((hook, now)) = tick_hook_and_now {
         if hook(now) {
@@ -964,7 +1007,10 @@ pub unsafe extern "C" fn switch_context(current_sp: *mut u8) -> *mut u8 {
             let cur_idx = cur as usize;
             s.tcbs[cur_idx].sp = current_sp;
 
-            if !s.tcbs[cur_idx].is_canary_intact() {
+            // Both Level-1 (`sp` bounds) AND Level-2 (16-byte bottom guard band) verification!
+            if !s.tcbs[cur_idx].is_sp_within_bounds(current_sp)
+                || !s.tcbs[cur_idx].is_canary_intact()
+            {
                 if let Some(hook) = s.stack_overflow_hook {
                     let id = TaskId {
                         slot: cur,

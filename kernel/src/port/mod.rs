@@ -6,49 +6,29 @@
 //! - **ARM Cortex-M3** (`STM32F103`, `SysTick` + `PendSV` exception switching)
 //! - **Host Mock** (`macOS`/`Linux` `cargo test` deterministic simulation harness)
 
-#[cfg(all(
-    not(test),
-    any(target_arch = "xtensa", feature = "xtensa-lx106")
-))]
+#[cfg(all(not(test), not(feature = "std-mock"), target_arch = "xtensa"))]
 pub mod xtensa_lx106;
 
-#[cfg(all(
-    not(test),
-    not(any(target_arch = "xtensa", feature = "xtensa-lx106")),
-    any(target_arch = "arm", feature = "cortex-m3")
-))]
+#[cfg(all(not(test), not(feature = "std-mock"), target_arch = "arm"))]
 pub mod cortex_m3;
 
 #[cfg(any(
     test,
     feature = "std-mock",
-    all(
-        not(any(target_arch = "xtensa", feature = "xtensa-lx106")),
-        not(any(target_arch = "arm", feature = "cortex-m3"))
-    )
+    all(not(target_arch = "xtensa"), not(target_arch = "arm"))
 ))]
 pub mod host_mock;
 
-#[cfg(all(
-    not(test),
-    any(target_arch = "xtensa", feature = "xtensa-lx106")
-))]
+#[cfg(all(not(test), not(feature = "std-mock"), target_arch = "xtensa"))]
 pub use xtensa_lx106 as active;
 
-#[cfg(all(
-    not(test),
-    not(any(target_arch = "xtensa", feature = "xtensa-lx106")),
-    any(target_arch = "arm", feature = "cortex-m3")
-))]
+#[cfg(all(not(test), not(feature = "std-mock"), target_arch = "arm"))]
 pub use cortex_m3 as active;
 
 #[cfg(any(
     test,
     feature = "std-mock",
-    all(
-        not(any(target_arch = "xtensa", feature = "xtensa-lx106")),
-        not(any(target_arch = "arm", feature = "cortex-m3"))
-    )
+    all(not(target_arch = "xtensa"), not(target_arch = "arm"))
 ))]
 pub use host_mock as active;
 

@@ -237,4 +237,40 @@ mod tests {
         assert_eq!(task_info(t_low).unwrap().effective_priority, 2);
         *guard += 42;
     }
+
+    #[test]
+    fn dual_level_stack_overflow_detection() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        let _g = setup_kernel();
+
+        static OVERFLOW_HITS: AtomicUsize = AtomicUsize::new(0);
+        OVERFLOW_HITS.store(0, Ordering::SeqCst);
+
+        fn on_overflow(_id: TaskId, _name: &'static str) {
+            OVERFLOW_HITS.fetch_add(1, Ordering::SeqCst);
+        }
+        set_stack_overflow_hook(Some(on_overflow));
+
+        static mut TEST_STACK: [u8; 256] = [0; 256];
+        let (tid, bogus_sp) = unsafe {
+            let stack_ptr = ptr::addr_of_mut!(TEST_STACK);
+            let id = spawn_static("guarded", 5, &mut *stack_ptr, dummy_task, ptr::null_mut())
+                .unwrap();
+            (id, stack_ptr as *const u8)
+        };
+        assert_eq!(scheduler::test_start_simulated(), tid);
+
+        // 1. Level-1 SP out-of-bounds jump (e.g. giant frame skipping over the 16-byte guard band!)
+        scheduler::verify_current_stack_sp(bogus_sp);
+        assert_eq!(OVERFLOW_HITS.load(Ordering::SeqCst), 1);
+
+        // 2. Level-2 16-byte bottom guard band corruption caught on next tick ISR even without switching!
+        unsafe {
+            let base = ((ptr::addr_of_mut!(TEST_STACK) as usize + 3) & !3) as *mut u32;
+            // Corrupt the 4th guard word (+12 bytes from bottom) — single-word canary would have MISSED this!
+            ptr::write_volatile(base.add(3), 0xDEAD_BEEF);
+        }
+        scheduler::on_tick_isr();
+        assert_eq!(OVERFLOW_HITS.load(Ordering::SeqCst), 2);
+    }
 }

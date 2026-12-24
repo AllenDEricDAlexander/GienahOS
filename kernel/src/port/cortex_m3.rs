@@ -13,6 +13,7 @@
 use core::ptr;
 
 const SCB_ICSR: *mut u32 = 0xE000_ED04 as *mut u32;
+const SCB_VTOR: *const u32 = 0xE000_ED08 as *const u32;
 const SCB_SHPR2: *mut u32 = 0xE000_ED1C as *mut u32;
 const SCB_SHPR3: *mut u32 = 0xE000_ED20 as *mut u32;
 const ICSR_PENDSVSET: u32 = 1 << 28;
@@ -147,6 +148,13 @@ pub fn wait_for_interrupt() {
 #[cfg(target_arch = "arm")]
 #[no_mangle]
 pub unsafe extern "C" fn SysTick() {
+    let psp: usize;
+    core::arch::asm!(
+        "mrs {0}, psp",
+        out(reg) psp,
+        options(nomem, nostack, preserves_flags),
+    );
+    crate::scheduler::verify_current_stack_sp(psp as *const u8);
     if crate::scheduler::on_tick_isr() {
         request_yield();
     }
@@ -176,8 +184,13 @@ pub unsafe fn start_first_task(first_sp: *mut u8, cpu_hz: u32, tick_hz: u32) -> 
             SYST_CSR_CLKSOURCE | SYST_CSR_TICKINT | SYST_CSR_ENABLE,
         );
 
-        // Seed PSP with `first_sp`, unmask interrupts, and fire `svc 0` to enter first task.
+        // Reclaim full MSP interrupt stack top from the active vector table's initial SP word
+        // (matching FreeRTOS `prvPortStartFirstTask` via `SCB->VTOR`), seed PSP, and fire `svc 0`.
+        let vtor_base = ptr::read_volatile(SCB_VTOR) as *const u32;
+        let initial_msp = ptr::read_volatile(vtor_base);
+
         core::arch::asm!(
+            "msr msp, {1}",
             "msr psp, {0}",
             "cpsie i",
             "cpsie f",
@@ -186,6 +199,7 @@ pub unsafe fn start_first_task(first_sp: *mut u8, cpu_hz: u32, tick_hz: u32) -> 
             "svc 0",
             "2: b 2b",
             in(reg) first_sp,
+            in(reg) initial_msp,
             options(noreturn),
         );
     }

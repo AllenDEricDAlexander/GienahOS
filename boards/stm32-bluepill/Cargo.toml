@@ -1,0 +1,22 @@
+[package]
+name = "gienah-board-stm32f103"
+version = "0.3.0"
+edition = "2021"
+license = "MIT"
+description = "GienahOS Board Support Package (BSP) & Pluggable-IO Firmware for STM32F103C8 BluePill"
+
+[features]
+default = ["ext-oled"]
+# Auto-probe I2C SSD1306 128x64 OLED on PB7(SDA)/PB6(SCL); safely OFFLINE if absent
+ext-oled = []
+# Build for `qemu-system-arm -M lm3s6965evb` (ARM Cortex-M3 Flash @ 0x0000_0000 + PL011 UART0)
+qemu = ["gienah-stm32f1-hal/qemu"]
+
+[dependencies]
+gienah-hal = { path = "../../hal/gienah-hal" }
+gienah-stm32f1-hal = { path = "../../hal/stm32f1-hal" }
+gienah-kernel = { path = "../../kernel", features = ["alloc", "cortex-m3"] }
+gienah-os = { path = "../../os", features = ["alloc", "cortex-m3"] }
+cortex-m = { version = "0.7", features = ["critical-section-single-core"] }
+cortex-m-rt = "0.7"
+panic-halt = "1.0"

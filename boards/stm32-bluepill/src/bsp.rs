@@ -1,0 +1,241 @@
+//! Board Support Package (BSP) for **STM32F103C8 BluePill** (and QEMU Cortex-M3 `lm3s6965evb` under `--features qemu`).
+
+use core::cell::UnsafeCell;
+#[cfg(not(feature = "qemu"))]
+use core::mem::MaybeUninit;
+
+#[cfg(not(feature = "qemu"))]
+use gienah_hal::{ActiveLowLed, BluetoothModule, SoftI2c, WifiModule};
+#[cfg(feature = "qemu")]
+use gienah_hal::{BluetoothModule, Led, WifiModule};
+#[cfg(feature = "ext-oled")]
+use gienah_os::drivers::Ssd1306SharedI2c;
+#[cfg(feature = "qemu")]
+use gienah_os::drivers::{AtBleDriver, AtWifiDriver};
+use gienah_os::device;
+#[cfg(feature = "qemu")]
+use gienah_os::qemu_sim::{self, VirtualAtUart, VirtualI2cBus};
+#[cfg(not(feature = "qemu"))]
+use gienah_stm32f1_hal::stm32f1xx_hal::{pac, prelude::*, rcc::Config};
+#[cfg(not(feature = "qemu"))]
+use gienah_stm32f1_hal::{
+    GpioPort, Stm32Adc1, Stm32Clock, Stm32GpioBank, Stm32GpioPin, Stm32OpenDrainPin, Stm32Tim2Pwm,
+    Stm32Uart1,
+};
+#[cfg(feature = "qemu")]
+use gienah_stm32f1_hal::{Stm32Clock, Stm32Uart1};
+
+pub const CONSOLE_BAUD: u32 = 115_200;
+
+struct SyncStatic<T>(UnsafeCell<T>);
+unsafe impl<T> Sync for SyncStatic<T> {}
+
+static BOARD_USART1: SyncStatic<Stm32Uart1> = SyncStatic(UnsafeCell::new(Stm32Uart1));
+#[cfg(not(feature = "qemu"))]
+static BOARD_GPIO: SyncStatic<Stm32GpioBank> = SyncStatic(UnsafeCell::new(Stm32GpioBank::new()));
+#[cfg(not(feature = "qemu"))]
+static BOARD_PWM: SyncStatic<MaybeUninit<Stm32Tim2Pwm>> =
+    SyncStatic(UnsafeCell::new(MaybeUninit::uninit()));
+#[cfg(not(feature = "qemu"))]
+static BOARD_ADC: SyncStatic<Stm32Adc1> = SyncStatic(UnsafeCell::new(Stm32Adc1::new()));
+#[cfg(not(feature = "qemu"))]
+static BOARD_I2C: SyncStatic<MaybeUninit<SoftI2c<Stm32OpenDrainPin, Stm32OpenDrainPin>>> =
+    SyncStatic(UnsafeCell::new(MaybeUninit::uninit()));
+#[cfg(feature = "ext-oled")]
+static BOARD_OLED: SyncStatic<Ssd1306SharedI2c> =
+    SyncStatic(UnsafeCell::new(Ssd1306SharedI2c::new()));
+
+#[cfg(feature = "qemu")]
+pub struct QemuVirtualLed(bool);
+#[cfg(feature = "qemu")]
+impl Led for QemuVirtualLed {
+    fn turn_on(&mut self) {
+        self.0 = true;
+    }
+    fn turn_off(&mut self) {
+        self.0 = false;
+    }
+    fn is_on(&self) -> bool {
+        self.0
+    }
+}
+
+#[cfg(feature = "qemu")]
+struct QemuSimIo {
+    pins: [bool; 32],
+    pwm: [Option<(u32, u16)>; 4],
+}
+
+#[cfg(feature = "qemu")]
+impl gienah_hal::GpioController for QemuSimIo {
+    fn is_pin_valid(&self, pin: u8) -> bool {
+        pin < 32
+    }
+    fn set_pin_mode(&mut self, pin: u8, _mode: gienah_hal::PinMode) -> Result<(), gienah_hal::HalError> {
+        if pin >= 32 { return Err(gienah_hal::HalError::InvalidChannel); }
+        Ok(())
+    }
+    fn write_pin(&mut self, pin: u8, high: bool) -> Result<(), gienah_hal::HalError> {
+        if pin >= 32 { return Err(gienah_hal::HalError::InvalidChannel); }
+        self.pins[pin as usize] = high;
+        Ok(())
+    }
+    fn read_pin(&self, pin: u8) -> Result<bool, gienah_hal::HalError> {
+        if pin >= 32 { return Err(gienah_hal::HalError::InvalidChannel); }
+        Ok(self.pins[pin as usize])
+    }
+    fn toggle_pin(&mut self, pin: u8) -> Result<bool, gienah_hal::HalError> {
+        if pin >= 32 { return Err(gienah_hal::HalError::InvalidChannel); }
+        self.pins[pin as usize] = !self.pins[pin as usize];
+        Ok(self.pins[pin as usize])
+    }
+}
+
+#[cfg(feature = "qemu")]
+impl gienah_hal::PwmController for QemuSimIo {
+    fn max_channel(&self) -> u8 { 3 }
+    fn set_pwm(&mut self, ch: u8, f: u32, d: u16) -> Result<(), gienah_hal::HalError> {
+        if ch > 3 { return Err(gienah_hal::HalError::InvalidChannel); }
+        self.pwm[ch as usize] = Some((f, d));
+        Ok(())
+    }
+    fn disable_pwm(&mut self, ch: u8) -> Result<(), gienah_hal::HalError> {
+        if ch > 3 { return Err(gienah_hal::HalError::InvalidChannel); }
+        self.pwm[ch as usize] = None;
+        Ok(())
+    }
+    fn get_pwm(&self, ch: u8) -> Result<Option<(u32, u16)>, gienah_hal::HalError> {
+        if ch > 3 { return Err(gienah_hal::HalError::InvalidChannel); }
+        Ok(self.pwm[ch as usize])
+    }
+}
+
+#[cfg(feature = "qemu")]
+impl gienah_hal::AdcController for QemuSimIo {
+    fn resolution_bits(&self) -> u8 { 12 }
+    fn read_raw(&mut self, ch: u8) -> Result<u16, gienah_hal::HalError> {
+        if ch > 9 { return Err(gienah_hal::HalError::InvalidChannel); }
+        Ok(2048)
+    }
+    fn read_millivolts(&mut self, ch: u8) -> Result<u16, gienah_hal::HalError> {
+        if ch > 9 { return Err(gienah_hal::HalError::InvalidChannel); }
+        Ok(1650)
+    }
+}
+
+#[cfg(feature = "qemu")]
+static QEMU_GPIO: SyncStatic<QemuSimIo> = SyncStatic(UnsafeCell::new(QemuSimIo { pins: [false; 32], pwm: [None; 4] }));
+#[cfg(feature = "qemu")]
+static QEMU_PWM: SyncStatic<QemuSimIo> = SyncStatic(UnsafeCell::new(QemuSimIo { pins: [false; 32], pwm: [None; 4] }));
+#[cfg(feature = "qemu")]
+static QEMU_ADC: SyncStatic<QemuSimIo> = SyncStatic(UnsafeCell::new(QemuSimIo { pins: [false; 32], pwm: [None; 4] }));
+#[cfg(feature = "qemu")]
+static QEMU_I2C: SyncStatic<VirtualI2cBus> = SyncStatic(UnsafeCell::new(VirtualI2cBus::new()));
+#[cfg(feature = "qemu")]
+static QEMU_WIFI: SyncStatic<AtWifiDriver<VirtualAtUart>> =
+    SyncStatic(UnsafeCell::new(AtWifiDriver::new(VirtualAtUart::new_wifi(), 64)));
+#[cfg(feature = "qemu")]
+static QEMU_BLE: SyncStatic<AtBleDriver<VirtualAtUart>> =
+    SyncStatic(UnsafeCell::new(AtBleDriver::new(VirtualAtUart::new_ble(), 64)));
+
+#[cfg(not(feature = "qemu"))]
+pub type BoardLedType = ActiveLowLed<Stm32GpioPin>;
+#[cfg(feature = "qemu")]
+pub type BoardLedType = QemuVirtualLed;
+
+pub struct BluePillBoard {
+    pub clock: Stm32Clock,
+    pub led: BoardLedType,
+    pub console: &'static mut Stm32Uart1,
+}
+
+impl BluePillBoard {
+    pub fn init() -> Self {
+        #[cfg(not(feature = "qemu"))]
+        {
+            let dp = pac::Peripherals::take().unwrap();
+            let mut flash = dp.FLASH.constrain();
+            let rcc = dp.RCC.freeze(Config::hsi().sysclk(8.MHz()), &mut flash.acr);
+
+            let clock = Stm32Clock {
+                sysclk_hz: rcc.clocks.sysclk().raw(),
+                pclk1_hz: rcc.clocks.pclk1().raw(),
+                pclk2_hz: rcc.clocks.pclk2().raw(),
+            };
+
+            let uart = Stm32Uart1::init(clock.pclk2_hz, CONSOLE_BAUD);
+            let console_ref: &'static mut Stm32Uart1 = unsafe {
+                *BOARD_USART1.0.get() = uart;
+                &mut *BOARD_USART1.0.get()
+            };
+
+            let led = ActiveLowLed(Stm32GpioPin::into_push_pull_output(GpioPort::C, 13, true));
+
+            unsafe {
+                device::register_gpio("stm32-gpio(PA..PC)", &mut *BOARD_GPIO.0.get());
+                let pwm_ref = (*BOARD_PWM.0.get()).write(Stm32Tim2Pwm::new(clock.pclk1_hz));
+                device::register_pwm("stm32-tim2-pwm(PA0..3)", pwm_ref);
+                device::register_adc("stm32-adc1-12bit", &mut *BOARD_ADC.0.get());
+
+                let i2c_ref = (*BOARD_I2C.0.get()).write(SoftI2c::new(
+                    Stm32OpenDrainPin::new(GpioPort::B, 7),
+                    Stm32OpenDrainPin::new(GpioPort::B, 6),
+                    16,
+                ));
+                device::register_i2c("soft-i2c(SDA=PB7,SCL=PB6)", i2c_ref);
+
+                #[cfg(feature = "ext-oled")]
+                device::register_display(&mut *BOARD_OLED.0.get());
+            }
+
+            Self {
+                clock,
+                led,
+                console: console_ref,
+            }
+        }
+
+        #[cfg(feature = "qemu")]
+        {
+            // QEMU `lm3s6965evb` runs Cortex-M3 SysTick at 12 MHz main crystal clock
+            let clock = Stm32Clock {
+                sysclk_hz: 12_000_000,
+                pclk1_hz: 12_000_000,
+                pclk2_hz: 12_000_000,
+            };
+            let uart = Stm32Uart1::init(clock.pclk2_hz, CONSOLE_BAUD);
+            let console_ref: &'static mut Stm32Uart1 = unsafe {
+                *BOARD_USART1.0.get() = uart;
+                &mut *BOARD_USART1.0.get()
+            };
+
+            unsafe {
+                device::register_gpio("qemu-cm3-gpio(0..31)", &mut *QEMU_GPIO.0.get());
+                device::register_pwm("qemu-cm3-pwm(0..3)", &mut *QEMU_PWM.0.get());
+                device::register_adc("qemu-cm3-adc(12bit)", &mut *QEMU_ADC.0.get());
+                device::register_i2c("qemu-virtual-i2c(0x3C,0x76)", &mut *QEMU_I2C.0.get());
+                device::register_wifi(&mut *QEMU_WIFI.0.get());
+                device::register_bluetooth(&mut *QEMU_BLE.0.get());
+                #[cfg(feature = "ext-oled")]
+                device::register_display(&mut *BOARD_OLED.0.get());
+                qemu_sim::register_qemu_plug_command();
+            }
+
+            Self {
+                clock,
+                led: QemuVirtualLed(false),
+                console: console_ref,
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn mount_wifi_expansion(&self, module: &'static mut (dyn WifiModule + Send)) {
+        device::register_wifi(module);
+    }
+
+    #[allow(dead_code)]
+    pub fn mount_ble_expansion(&self, module: &'static mut (dyn BluetoothModule + Send)) {
+        device::register_bluetooth(module);
+    }
+}

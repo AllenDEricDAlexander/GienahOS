@@ -1,0 +1,33 @@
+[package]
+name = "gienah-board-esp8266"
+version = "0.3.0"
+edition = "2021"
+license = "MIT"
+description = "GienahOS Board Support Package (BSP) & Pluggable-IO Firmware for ESP8266 NodeMCU / Wemos D1 Mini"
+
+[features]
+default = ["ext-oled", "onboard-hspi"]
+# Auto-probe I2C SSD1306 128x64 OLED on D2(GPIO4 SDA)/D1(GPIO5 SCL); safely OFFLINE if absent
+ext-oled = []
+# Enable hardware HSPI master on GPIO12(MISO)/GPIO13(MOSI)/GPIO14(SCK)
+onboard-hspi = []
+# Build for `qemu-system-xtensa -M lx60-nommu -cpu lx106` with NS16550A console & virtual hot-plug devices
+qemu = ["esp8266-hal/qemu"]
+
+[dependencies]
+gienah-hal = { path = "../../hal/gienah-hal" }
+esp8266-hal = { path = "../../hal/esp8266-hal" }
+gienah-kernel = { path = "../../kernel", features = ["alloc", "xtensa-lx106"] }
+gienah-os = { path = "../../os", features = ["alloc", "xtensa-lx106"] }
+
+[profile.dev]
+opt-level = "s"
+debug = 2
+panic = "abort"
+
+[profile.release]
+opt-level = "s"
+debug = 2
+lto = false
+codegen-units = 1
+panic = "abort"

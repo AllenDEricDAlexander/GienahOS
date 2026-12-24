@@ -1,0 +1,13 @@
+[package]
+name = "gienah-kernel"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "GienahOS: Pure-Rust FreeRTOS-inspired preemptive real-time kernel supporting Xtensa LX106 (ESP8266) and ARM Cortex-M3 (STM32F103)"
+
+[features]
+default = ["alloc"]
+alloc = []
+xtensa-lx106 = []
+cortex-m3 = []
+std-mock = []

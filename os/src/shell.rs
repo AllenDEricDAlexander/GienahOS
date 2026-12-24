@@ -264,18 +264,19 @@ fn cmd_dev(args: &str, out: &mut dyn Write) {
     let (sub, rest) = split_first_word(args);
     match sub {
         "" | "list" => {
-            let list = device::snapshot_devices();
             let _ = writeln!(out, "SLOT    CLASS     STATE       DRIVER");
             let _ = writeln!(out, "------  --------  ----------  --------------------");
-            for d in &list {
-                let _ = writeln!(
-                    out,
-                    "{:<6}  {:<8}  {:<10}  {}",
-                    d.slot_name,
-                    d.class.as_str(),
-                    d.state.as_str(),
-                    d.driver_name
-                );
+            for idx in 0..device::DEVICE_SLOT_COUNT {
+                if let Some(d) = device::device_by_index(idx) {
+                    let _ = writeln!(
+                        out,
+                        "{:<6}  {:<8}  {:<10}  {}",
+                        d.slot_name,
+                        d.class.as_str(),
+                        d.state.as_str(),
+                        d.driver_name
+                    );
+                }
             }
         }
         "scan" => {

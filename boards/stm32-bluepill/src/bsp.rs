@@ -12,7 +12,8 @@ use gienah_hal::{BluetoothModule, Led, WifiModule};
 use gienah_os::drivers::Ssd1306SharedI2c;
 #[cfg(feature = "qemu")]
 use gienah_os::drivers::{AtBleDriver, AtWifiDriver};
-use gienah_os::device;
+use gienah_kernel::TaskId;
+use gienah_os::{console, device};
 #[cfg(feature = "qemu")]
 use gienah_os::qemu_sim::{self, VirtualAtUart, VirtualI2cBus};
 #[cfg(not(feature = "qemu"))]
@@ -188,6 +189,8 @@ impl BluePillBoard {
                 device::register_display(&mut *BOARD_OLED.0.get());
             }
 
+            gienah_kernel::set_stack_overflow_hook(Some(on_stack_overflow));
+
             Self {
                 clock,
                 led,
@@ -221,6 +224,8 @@ impl BluePillBoard {
                 qemu_sim::register_qemu_plug_command();
             }
 
+            gienah_kernel::set_stack_overflow_hook(Some(on_stack_overflow));
+
             Self {
                 clock,
                 led: QemuVirtualLed(false),
@@ -237,5 +242,16 @@ impl BluePillBoard {
     #[allow(dead_code)]
     pub fn mount_ble_expansion(&self, module: &'static mut (dyn BluetoothModule + Send)) {
         device::register_bluetooth(module);
+    }
+}
+
+fn on_stack_overflow(id: TaskId, name: &'static str) {
+    console::write_emergency_fmt(format_args!(
+        "\n[STM32 PANIC] Stack overflow in task '{}' (slot={})\n",
+        name,
+        id.slot_index()
+    ));
+    loop {
+        core::hint::spin_loop();
     }
 }

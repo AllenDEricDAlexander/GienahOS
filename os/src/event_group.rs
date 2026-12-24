@@ -4,7 +4,6 @@
 
 use core::cell::UnsafeCell;
 
-use gienah_kernel::config::MAX_TASKS;
 use gienah_kernel::port;
 use gienah_kernel::scheduler;
 use gienah_kernel::sync::{remaining_wait_ticks, WaitQueue};
@@ -87,16 +86,10 @@ impl EventGroup {
             eg.bits |= mask;
             let cur_bits = eg.bits;
 
-            // Wake all waiters in priority order so every task whose Any/All mask is now met can re-evaluate.
+            // Wake all waiters in priority order without allocating a temporary array on the ISR stack.
             let mut woken_higher = false;
-            let mut woken_ids: [Option<TaskId>; MAX_TASKS] = [None; MAX_TASKS];
-            let mut n = 0usize;
             while let Some(id) = eg.waiters.pop_highest_priority_locked() {
-                woken_ids[n] = Some(id);
-                n += 1;
-            }
-            for id in woken_ids[..n].iter().flatten() {
-                if scheduler::unblock_task_locked(*id) {
+                if scheduler::unblock_task_locked(id) {
                     woken_higher = true;
                 }
             }

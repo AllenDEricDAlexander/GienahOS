@@ -256,68 +256,63 @@ pub fn probe_all() -> (PlugState, PlugState, PlugState) {
     (probe_display(), probe_wifi(), probe_bluetooth())
 }
 
-/// Snapshot all 8 onboard & expansion peripheral slots for `dev list` / telemetry.
-pub fn snapshot_devices() -> [DeviceDescriptor; 8] {
+/// Number of managed peripheral slots in the OS Device Manager.
+pub const DEVICE_SLOT_COUNT: usize = 8;
+
+/// Stream a single device descriptor by slot index (`0 .. DEVICE_SLOT_COUNT`),
+/// avoiding copying a 256-byte `[DeviceDescriptor; 8]` array onto small task stacks (e.g. in `os_shell`).
+pub fn device_by_index(index: usize) -> Option<DeviceDescriptor> {
     port::with_critical_section(|| unsafe {
-        let g = &*GPIO_SLOT.0.get();
-        let p = &*PWM_SLOT.0.get();
-        let a = &*ADC_SLOT.0.get();
-        let i = &*I2C_SLOT.0.get();
-        let s = &*SPI_SLOT.0.get();
-        let d = &*DISP_SLOT.0.get();
-        let w = &*WIFI_SLOT.0.get();
-        let b = &*BLE_SLOT.0.get();
-        [
-            DeviceDescriptor {
-                slot_name: "gpio0",
-                class: DeviceClass::Gpio,
-                driver_name: g.driver_name,
-                state: g.state,
-            },
-            DeviceDescriptor {
-                slot_name: "pwm0",
-                class: DeviceClass::Pwm,
-                driver_name: p.driver_name,
-                state: p.state,
-            },
-            DeviceDescriptor {
-                slot_name: "adc0",
-                class: DeviceClass::Adc,
-                driver_name: a.driver_name,
-                state: a.state,
-            },
-            DeviceDescriptor {
-                slot_name: "i2c0",
-                class: DeviceClass::I2cBus,
-                driver_name: i.driver_name,
-                state: i.state,
-            },
-            DeviceDescriptor {
-                slot_name: "spi0",
-                class: DeviceClass::SpiBus,
-                driver_name: s.driver_name,
-                state: s.state,
-            },
-            DeviceDescriptor {
-                slot_name: "disp0",
-                class: DeviceClass::Display,
-                driver_name: d.driver_name,
-                state: d.state,
-            },
-            DeviceDescriptor {
-                slot_name: "wifi0",
-                class: DeviceClass::Wifi,
-                driver_name: w.driver_name,
-                state: w.state,
-            },
-            DeviceDescriptor {
-                slot_name: "ble0",
-                class: DeviceClass::Bluetooth,
-                driver_name: b.driver_name,
-                state: b.state,
-            },
-        ]
+        match index {
+            0 => {
+                let s = &*GPIO_SLOT.0.get();
+                Some(DeviceDescriptor { slot_name: "gpio0", class: DeviceClass::Gpio, driver_name: s.driver_name, state: s.state })
+            }
+            1 => {
+                let s = &*PWM_SLOT.0.get();
+                Some(DeviceDescriptor { slot_name: "pwm0", class: DeviceClass::Pwm, driver_name: s.driver_name, state: s.state })
+            }
+            2 => {
+                let s = &*ADC_SLOT.0.get();
+                Some(DeviceDescriptor { slot_name: "adc0", class: DeviceClass::Adc, driver_name: s.driver_name, state: s.state })
+            }
+            3 => {
+                let s = &*I2C_SLOT.0.get();
+                Some(DeviceDescriptor { slot_name: "i2c0", class: DeviceClass::I2cBus, driver_name: s.driver_name, state: s.state })
+            }
+            4 => {
+                let s = &*SPI_SLOT.0.get();
+                Some(DeviceDescriptor { slot_name: "spi0", class: DeviceClass::SpiBus, driver_name: s.driver_name, state: s.state })
+            }
+            5 => {
+                let s = &*DISP_SLOT.0.get();
+                Some(DeviceDescriptor { slot_name: "disp0", class: DeviceClass::Display, driver_name: s.driver_name, state: s.state })
+            }
+            6 => {
+                let s = &*WIFI_SLOT.0.get();
+                Some(DeviceDescriptor { slot_name: "wifi0", class: DeviceClass::Wifi, driver_name: s.driver_name, state: s.state })
+            }
+            7 => {
+                let s = &*BLE_SLOT.0.get();
+                Some(DeviceDescriptor { slot_name: "ble0", class: DeviceClass::Bluetooth, driver_name: s.driver_name, state: s.state })
+            }
+            _ => None,
+        }
     })
+}
+
+/// Snapshot all 8 onboard & expansion peripheral slots.
+pub fn snapshot_devices() -> [DeviceDescriptor; DEVICE_SLOT_COUNT] {
+    [
+        device_by_index(0).unwrap(),
+        device_by_index(1).unwrap(),
+        device_by_index(2).unwrap(),
+        device_by_index(3).unwrap(),
+        device_by_index(4).unwrap(),
+        device_by_index(5).unwrap(),
+        device_by_index(6).unwrap(),
+        device_by_index(7).unwrap(),
+    ]
 }
 
 // ============================================================================

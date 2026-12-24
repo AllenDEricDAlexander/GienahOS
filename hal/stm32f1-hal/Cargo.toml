@@ -1,0 +1,15 @@
+[package]
+name = "gienah-stm32f1-hal"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "STM32F103 SoC Hardware Abstraction Layer implementing gienah-hal traits"
+
+[features]
+default = []
+# Adapts UART/IO to run on `qemu-system-arm -M lm3s6965evb` (ARM Cortex-M3 + PL011 UART0)
+qemu = []
+
+[dependencies]
+gienah-hal = { path = "../gienah-hal" }
+stm32f1xx-hal = { version = "0.11", features = ["stm32f103", "medium"] }

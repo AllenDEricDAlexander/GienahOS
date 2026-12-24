@@ -1,0 +1,6 @@
+[package]
+name = "gienah-hal"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Unified zero-dependency Hardware Abstraction Layer (HAL) traits for GienahOS"

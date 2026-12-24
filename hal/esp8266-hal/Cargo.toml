@@ -1,0 +1,14 @@
+[package]
+name = "esp8266-hal"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Standalone SoC Hardware Abstraction Layer & Bare-Metal Runtime for ESP8266EX (Xtensa LX106)"
+
+[features]
+default = []
+# Adapts boot ROM calls & UART0 to run on `qemu-system-xtensa -M lx60-nommu -cpu lx106`
+qemu = []
+
+[dependencies]
+gienah-hal = { path = "../gienah-hal" }

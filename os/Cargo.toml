@@ -1,0 +1,19 @@
+[package]
+name = "gienah-os"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Chip-agnostic OS Services Layer for GienahOS (Console/Logging, Interactive Shell, EventGroups, Software Timers)"
+
+[features]
+default = ["alloc"]
+alloc = ["gienah-kernel/alloc"]
+xtensa-lx106 = ["gienah-kernel/xtensa-lx106"]
+cortex-m3 = ["gienah-kernel/cortex-m3"]
+
+[dependencies]
+gienah-kernel = { path = "../kernel", default-features = false }
+gienah-hal = { path = "../hal/gienah-hal" }
+
+[dev-dependencies]
+gienah-kernel = { path = "../kernel", features = ["alloc", "std-mock"] }

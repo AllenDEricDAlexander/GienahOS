@@ -1,0 +1,172 @@
+//! Virtual Hot-Pluggable Bus & Radio Responders for QEMU System Emulation (`gienah_os::qemu_sim`).
+//!
+//! When running real Xtensa LX106 (`qemu-system-xtensa -M lx60-nommu -cpu lx106`) or ARM Cortex-M3
+//! (`qemu-system-arm -M lm3s6965evb`) binaries inside QEMU, external I2C wires and secondary AT-modem
+//! UARTs can be backed by these deterministic virtual transceivers, complete with runtime hot-plug
+//! / hot-unplug toggling via the `plug` Shell command!
+
+use core::fmt::Write;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use gienah_hal::{HalError, I2cBus, SerialRead, SerialWrite};
+
+use crate::{device, shell};
+
+static SIM_OLED_ATTACHED: AtomicBool = AtomicBool::new(true);
+static SIM_WIFI_ATTACHED: AtomicBool = AtomicBool::new(true);
+static SIM_BLE_ATTACHED: AtomicBool = AtomicBool::new(true);
+
+/// Virtual I2C Bus simulating an `SSD1306` OLED at `0x3C` (hot-pluggable via `SIM_OLED_ATTACHED`)
+/// and a fixed onboard environmental sensor at `0x76` (`BME280`).
+pub struct VirtualI2cBus {
+    pub oled_writes: u32,
+}
+
+impl VirtualI2cBus {
+    pub const fn new() -> Self {
+        Self { oled_writes: 0 }
+    }
+}
+
+impl I2cBus for VirtualI2cBus {
+    fn write(&mut self, addr7: u8, _bytes: &[u8]) -> Result<(), HalError> {
+        match addr7 {
+            0x3C if SIM_OLED_ATTACHED.load(Ordering::Relaxed) => {
+                self.oled_writes = self.oled_writes.wrapping_add(1);
+                Ok(())
+            }
+            0x76 => Ok(()),
+            _ => Err(HalError::BusNack),
+        }
+    }
+
+    fn read(&mut self, addr7: u8, buffer: &mut [u8]) -> Result<(), HalError> {
+        if addr7 == 0x76 {
+            for (i, b) in buffer.iter_mut().enumerate() {
+                *b = (0x60 + i as u8) & 0xFF;
+            }
+            Ok(())
+        } else {
+            Err(HalError::BusNack)
+        }
+    }
+
+    fn write_read(&mut self, addr7: u8, wr: &[u8], rd: &mut [u8]) -> Result<(), HalError> {
+        self.write(addr7, wr)?;
+        self.read(addr7, rd)
+    }
+}
+
+/// Virtual AT-modem UART responder controlled by an `AtomicBool` hot-plug switch.
+pub struct VirtualAtUart {
+    is_wifi: bool,
+    rx_ring: [u8; 32],
+    head: usize,
+    len: usize,
+}
+
+impl VirtualAtUart {
+    pub const fn new_wifi() -> Self {
+        Self {
+            is_wifi: true,
+            rx_ring: [0; 32],
+            head: 0,
+            len: 0,
+        }
+    }
+
+    pub const fn new_ble() -> Self {
+        Self {
+            is_wifi: false,
+            rx_ring: [0; 32],
+            head: 0,
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn is_attached(&self) -> bool {
+        if self.is_wifi {
+            SIM_WIFI_ATTACHED.load(Ordering::Relaxed)
+        } else {
+            SIM_BLE_ATTACHED.load(Ordering::Relaxed)
+        }
+    }
+
+    fn push_rx(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if self.len < self.rx_ring.len() {
+                let idx = (self.head + self.len) % self.rx_ring.len();
+                self.rx_ring[idx] = b;
+                self.len += 1;
+            }
+        }
+    }
+}
+
+impl SerialWrite for VirtualAtUart {
+    fn write_byte(&mut self, byte: u8) {
+        if self.is_attached() && byte == b'\n' {
+            self.push_rx(b"\r\nOK\r\n");
+        }
+    }
+
+    fn flush(&mut self) {}
+}
+
+impl SerialRead for VirtualAtUart {
+    fn try_read_byte(&mut self) -> Option<u8> {
+        if !self.is_attached() || self.len == 0 {
+            self.len = 0;
+            return None;
+        }
+        let b = self.rx_ring[self.head];
+        self.head = (self.head + 1) % self.rx_ring.len();
+        self.len -= 1;
+        Some(b)
+    }
+}
+
+fn cmd_plug(args: &str, out: &mut dyn Write) {
+    let trimmed = args.trim();
+    let (dev, state_s) = match trimmed.find(' ') {
+        Some(i) => (&trimmed[..i], trimmed[i + 1..].trim()),
+        None => (trimmed, ""),
+    };
+    let on = match state_s {
+        "on" | "1" | "plug" => true,
+        "off" | "0" | "unplug" => false,
+        _ => {
+            let _ = writeln!(out, "Usage: plug <oled|wifi|ble> <on|off>");
+            return;
+        }
+    };
+    match dev {
+        "oled" | "disp" => SIM_OLED_ATTACHED.store(on, Ordering::Relaxed),
+        "wifi" => SIM_WIFI_ATTACHED.store(on, Ordering::Relaxed),
+        "ble" => SIM_BLE_ATTACHED.store(on, Ordering::Relaxed),
+        _ => {
+            let _ = writeln!(out, "Target must be one of: oled, wifi, ble");
+            return;
+        }
+    }
+    let (d, w, b) = device::probe_all();
+    let _ = writeln!(
+        out,
+        "Simulated hot-{} '{}': disp0={}, wifi0={}, ble0={}",
+        if on { "plug" } else { "unplug" },
+        dev,
+        d.as_str(),
+        w.as_str(),
+        b.as_str()
+    );
+}
+
+/// Register the `plug <oled|wifi|ble> <on|off>` command in QEMU simulation builds.
+pub fn register_qemu_plug_command() {
+    let _ = shell::register_command(
+        "plug",
+        "Simulate hot-plug/unplug: plug <oled|wifi|ble> <on|off>",
+        cmd_plug,
+    );
+}

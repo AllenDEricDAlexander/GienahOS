@@ -18,9 +18,9 @@ SELECT = --profile "$(PROFILE)" $(BOARD_OPT)
 
 .PHONY: all test build-esp8266 image-esp8266 image-esp8266-wifi probe-esp8266 \
         flash-esp8266 flash-esp8266-wifi flash-monitor-esp8266 flash-monitor-esp8266-wifi \
-        monitor-esp8266 build-stm32 build-qemu-esp8266 build-qemu-stm32 \
+        monitor-esp8266 sync-env build-stm32 build-qemu-esp8266 build-qemu-stm32 \
         qemu-esp8266 qemu-stm32 test-qemu test-runtime test-stress test-bootloader test-images check \
-        profiles plan firmware flash qemu test-profile clean
+        profiles plan firmware flash qemu test-profile server-test server-build server-run web-dev web-build clean
 
 all: test image-esp8266 build-stm32
 
@@ -96,6 +96,9 @@ flash-monitor-esp8266: image-esp8266
 monitor-esp8266:
 	$(PYTHON) tools/flash_esp8266.py monitor --port "$(PORT)"
 
+sync-env:
+	$(PYTHON) tools/flash_esp8266.py provision --port "$(PORT)"
+
 build-stm32:
 	cargo build --locked -p gienah-board-stm32f103 --target thumbv7m-none-eabi --release
 
@@ -123,6 +126,22 @@ test-bootloader:
 	$(PYTHON) tools/test_esp8266_bootloader_qemu.py
 
 test-qemu: test-runtime test-bootloader
+
+server-test:
+	cd server/backend && cargo +stable test
+
+server-build:
+	cd server/frontend && npm run build
+	cd server/backend && cargo +stable build --release
+
+server-run:
+	cd server/backend && cargo +stable run --release
+
+web-dev:
+	cd server/frontend && npm run dev
+
+web-build:
+	cd server/frontend && npm run build
 
 clean:
 	cargo clean

@@ -14,6 +14,8 @@
 #include "ets_sys.h"
 #include "osapi.h"
 #include "spi_flash.h"
+/* Arduino lwIP2 glue.h uses this tag before the SDK defines it. */
+struct ip_info;
 #include "user_interface.h"
 
 #include "lwip/err.h"
@@ -26,7 +28,7 @@ extern void gienah_rust_init(void);
 extern void gienah_rust_tick(uint32_t now_ms);
 
 /* ============================================================================
- * 1. Interrupt-Safe Coalescing DRAM Heap (`_heap_start .. 0x3FFFA800`)
+ * 1. Interrupt-Safe Coalescing DRAM Heap (`_heap_start .. 0x3FFFC000`)
  * ============================================================================ */
 
 extern uint8_t _heap_start;
@@ -43,6 +45,9 @@ typedef struct HeapBlock {
 
 static HeapBlock *s_heap_head = NULL;
 static uint32_t s_heap_free_bytes = 0;
+static uint32_t s_heap_min_free = 0;
+static uint32_t s_heap_total = 0;
+static uint32_t s_heap_failures = 0;
 
 static inline uint32_t irq_lock(void) {
     uint32_t ps;
@@ -67,6 +72,8 @@ static void heap_ensure_init(void) {
     s_heap_head->size_and_flags = payload;
     s_heap_head->next = NULL;
     s_heap_free_bytes = payload;
+    s_heap_total = payload;
+    s_heap_min_free = payload;
 }
 
 void * IRAM_ATTR pvPortMalloc(size_t size, const char *file, int line) {
@@ -74,6 +81,12 @@ void * IRAM_ATTR pvPortMalloc(size_t size, const char *file, int line) {
     (void)line;
     if (size == 0) {
         size = 8;
+    }
+    if (size > 80u * 1024u) {
+        uint32_t saved = irq_lock();
+        s_heap_failures++;
+        irq_unlock(saved);
+        return NULL;
     }
     uint32_t want = (uint32_t)((size + 7u) & ~(size_t)7u);
     uint32_t ps = irq_lock();
@@ -95,11 +108,13 @@ void * IRAM_ATTR pvPortMalloc(size_t size, const char *file, int line) {
                 cur->size_and_flags = csz | BLK_USED_BIT;
                 s_heap_free_bytes -= csz;
             }
+            if (s_heap_free_bytes < s_heap_min_free) s_heap_min_free = s_heap_free_bytes;
             irq_unlock(ps);
             return (void *)(cur + 1);
         }
         cur = cur->next;
     }
+    s_heap_failures++;
     irq_unlock(ps);
     return NULL;
 }
@@ -156,6 +171,12 @@ void * IRAM_ATTR pvPortRealloc(void *ptr, size_t size, const char *file, int lin
         vPortFree(ptr, file, line);
         return NULL;
     }
+    if (size > 80u * 1024u) {
+        uint32_t saved = irq_lock();
+        s_heap_failures++;
+        irq_unlock(saved);
+        return NULL;
+    }
     uint32_t want = (uint32_t)((size + 7u) & ~(size_t)7u);
     uint32_t ps = irq_lock();
     HeapBlock *blk = ((HeapBlock *)ptr) - 1;
@@ -183,6 +204,7 @@ void * IRAM_ATTR pvPortRealloc(void *ptr, size_t size, const char *file, int lin
                 blk->size_and_flags = combined | BLK_USED_BIT;
                 s_heap_free_bytes -= (combined - old_sz);
             }
+            if (s_heap_free_bytes < s_heap_min_free) s_heap_min_free = s_heap_free_bytes;
             irq_unlock(ps);
             return ptr;
         }
@@ -195,6 +217,25 @@ void * IRAM_ATTR pvPortRealloc(void *ptr, size_t size, const char *file, int lin
         vPortFree(ptr, file, line);
     }
     return np;
+}
+
+/* Match gienah_hal::PlatformHeap. Keep the SDK and Rust allocators separate. */
+typedef struct {
+    uint32_t total, free, minimum_free, largest, failures;
+} PlatformHeap;
+
+void gienah_sdk_heap_stats(PlatformHeap *stats) {
+    uint32_t ps = irq_lock();
+    heap_ensure_init();
+    stats->total = s_heap_total;
+    stats->free = s_heap_free_bytes;
+    stats->minimum_free = s_heap_min_free;
+    stats->failures = s_heap_failures;
+    stats->largest = 0;
+    for (const HeapBlock *p = s_heap_head; p; p = p->next) {
+        if (!BLK_USED(p) && BLK_SIZE(p) > stats->largest) stats->largest = BLK_SIZE(p);
+    }
+    irq_unlock(ps);
 }
 
 size_t IRAM_ATTR xPortGetFreeHeapSize(void) {
@@ -368,11 +409,18 @@ typedef struct {
 static CScanApItem s_scan_cache[MAX_CACHED_APS];
 static size_t s_scan_cached_n = 0;
 static size_t s_scan_total_n = 0;
-static bool s_scan_busy = false;
+/* Only one SDK scan can be in flight. A result (including zero APs)
+ * must be consumed once before a future request may start a new scan. */
+enum scan_phase { SCAN_IDLE, SCAN_PENDING, SCAN_READY, SCAN_FAILED };
+static enum scan_phase s_scan_phase = SCAN_IDLE;
+static uint32_t s_scan_started;
 
 static void on_wifi_scan_done(void *arg, STATUS status) {
-    s_scan_busy = false;
-    if (status != OK || arg == NULL) {
+    if (s_scan_phase != SCAN_PENDING) {
+        return;
+    }
+    if (status != OK) {
+        s_scan_phase = SCAN_FAILED;
         return;
     }
     struct bss_info *bss = (struct bss_info *)arg;
@@ -395,20 +443,137 @@ static void on_wifi_scan_done(void *arg, STATUS status) {
     }
     s_scan_cached_n = stored;
     s_scan_total_n = total;
+    s_scan_phase = SCAN_READY;
 }
 
-static void trigger_bg_scan(void) {
-    if (!s_scan_busy && (wifi_get_opmode() & STATION_MODE) != 0) {
-        if (wifi_station_scan(NULL, on_wifi_scan_done)) {
-            s_scan_busy = true;
+/* GienahOS owns durable credentials in its A/B Flash record. The SDK's
+ * current station/AP configuration is only a hardware-side cache. Never
+ * expose an association inherited from the SDK's factory/default settings
+ * as a connection requested by the product. */
+static bool s_station_requested = false;
+
+enum wifi_bridge_result {
+    WIFI_BRIDGE_INVALID = -1,
+    WIFI_BRIDGE_CONFIG_FAILED = -2,
+    WIFI_BRIDGE_CONNECT_FAILED = -3,
+    WIFI_BRIDGE_MODE_FAILED = -4,
+    WIFI_BRIDGE_POLICY_FAILED = -5,
+    WIFI_BRIDGE_DISCONNECT_FAILED = -6,
+    WIFI_BRIDGE_IP_FAILED = -7,
+};
+
+static bool wifi_credentials_valid(
+    const uint8_t *ssid, size_t ssid_len,
+    const uint8_t *pass, size_t pass_len
+) {
+    if (ssid == NULL || ssid_len == 0 || ssid_len > 32 || pass_len > 64) {
+        return false;
+    }
+    for (size_t i = 0; i < ssid_len; i++) {
+        /* The SDK and product's persisted configuration use NUL padding. */
+        if (ssid[i] == 0) {
+            return false;
         }
     }
+    if (pass_len == 0) {
+        return true;  /* Explicitly requested open network. */
+    }
+    if (pass == NULL || pass_len < 8) {
+        return false;
+    }
+    for (size_t i = 0; i < pass_len; i++) {
+        uint8_t c = pass[i];
+        if (pass_len == 64) {
+            /* A 64-character WPA PSK is raw hexadecimal, without NUL. */
+            if (!((c >= '0' && c <= '9') ||
+                  (c >= 'a' && c <= 'f') ||
+                  (c >= 'A' && c <= 'F'))) {
+                return false;
+            }
+        } else if (c < 0x20 || c > 0x7e) {
+            /* WPA passphrase: 8..63 printable ASCII characters. */
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool wifi_change_mode(uint8_t mode) {
+    return wifi_get_opmode() == mode || wifi_set_opmode_current(mode);
+}
+
+static bool wifi_disable_default_auto_connect(void) {
+    /* This flag controls power-on association, not runtime reconnection.
+     * NONOSSDK22x rejects its setter in NULL_MODE and SOFTAP_MODE.
+     * Defer it until STA is enabled, and avoid redundant Flash writes. */
+    return !(wifi_get_opmode() & STATION_MODE) ||
+           wifi_station_get_auto_connect() == 0 || wifi_station_set_auto_connect(0);
+}
+
+static int32_t wifi_enable_station_without_defaults(void) {
+    if (!(wifi_get_opmode() & STATION_MODE) && !wifi_change_mode(STATION_MODE)) {
+        return WIFI_BRIDGE_MODE_FAILED;
+    }
+    if (!wifi_disable_default_auto_connect()) {
+        /* Do not leave a cached/default association running if the SDK
+         * refused to disable its own automatic startup credentials. */
+        s_station_requested = false;
+        return wifi_change_mode(NULL_MODE) ? WIFI_BRIDGE_POLICY_FAILED : WIFI_BRIDGE_MODE_FAILED;
+    }
+    return 0;
+}
+
+static bool wifi_reconnect_policy(bool enabled) {
+    return wifi_station_get_reconnect_policy() == enabled ||
+           wifi_station_set_reconnect_policy(enabled);
+}
+
+/* Call before handing control to the product, first in user_init and
+ * again after SDK initialization. No saved credentials are written to
+ * the SDK's default Flash configuration. */
+static bool wifi_prepare_product_boot(void) {
+    s_station_requested = false;
+    bool auto_ok = wifi_disable_default_auto_connect();
+    bool policy_ok = !(wifi_get_opmode() & STATION_MODE) || wifi_reconnect_policy(false);
+    bool mode_ok = wifi_change_mode(NULL_MODE);
+    return auto_ok && policy_ok && mode_ok;
+}
+
+static bool wifi_station_active(void) {
+    station_status_t state = wifi_station_get_connect_status();
+    return state == STATION_CONNECTING || state == STATION_GOT_IP;
+}
+
+/* Stop current/queued association without erasing credentials. A vendor
+ * disconnect can report false for an idle station; only an active link
+ * or connection attempt requires a successful disconnect. */
+static int32_t wifi_stop_station(void) {
+    if (!(wifi_get_opmode() & STATION_MODE)) {
+        s_station_requested = false;
+        return 0;
+    }
+    if (!wifi_reconnect_policy(false)) {
+        return WIFI_BRIDGE_POLICY_FAILED;
+    }
+    bool active = wifi_station_active();
+    if ((active || s_station_requested) &&
+        !wifi_station_disconnect() && (active || wifi_station_active())) {
+        return WIFI_BRIDGE_DISCONNECT_FAILED;
+    }
+    s_station_requested = false;
+    return 0;
 }
 
 void gienah_sdk_wifi_status(CStationInfo *out) {
+    if (out == NULL) {
+        return;
+    }
     memset(out, 0, sizeof(*out));
     out->rssi = -100;
 
+    if (!s_station_requested || !(wifi_get_opmode() & STATION_MODE)) {
+        return;
+    }
     uint8_t st = wifi_station_get_connect_status();
     struct ip_info ipi;
     memset(&ipi, 0, sizeof(ipi));
@@ -420,14 +585,21 @@ void gienah_sdk_wifi_status(CStationInfo *out) {
         out->ip[2] = (uint8_t)((a >> 16) & 0xFFu);
         out->ip[3] = (uint8_t)((a >> 24) & 0xFFu);
         sint8 r = wifi_station_get_rssi();
-        out->rssi = (r >= 0 || r < -120) ? -60 : (int8_t)r;
+        /* SDK uses 31 as the invalid-RSSI sentinel. Keep the default
+         * unknown value instead of inventing a measured signal strength. */
+        if (r >= -127 && r <= 10) {
+            out->rssi = (int8_t)r;
+        }
         out->channel = wifi_get_channel();
 
         struct station_config cfg;
         memset(&cfg, 0, sizeof(cfg));
         if (wifi_station_get_config(&cfg)) {
-            size_t sl = strlen((const char *)cfg.ssid);
-            if (sl > 32) sl = 32;
+            /* A legal 32-byte SSID has no NUL terminator inside ssid[]. */
+            size_t sl = 0;
+            while (sl < sizeof(cfg.ssid) && cfg.ssid[sl] != 0) {
+                sl++;
+            }
             memcpy(out->ssid, cfg.ssid, sl);
             out->ssid_len = (uint8_t)sl;
         }
@@ -440,29 +612,92 @@ int32_t gienah_sdk_wifi_connect(
     const uint8_t *pass_ptr,
     size_t pass_len
 ) {
-    if (ssid_ptr == NULL || ssid_len == 0 || ssid_len > 32 || pass_len > 64) {
-        return -1;
+    if (!wifi_credentials_valid(ssid_ptr, ssid_len, pass_ptr, pass_len)) {
+        return WIFI_BRIDGE_INVALID;
     }
-    wifi_set_opmode_current(STATION_MODE);
-    wifi_station_set_auto_connect(1);
-    wifi_station_set_reconnect_policy(true);
+    int32_t enabled = wifi_enable_station_without_defaults();
+    if (enabled != 0) {
+        return enabled;
+    }
+    /* A new product connection disables the provisioning AP. */
+    if (!wifi_change_mode(STATION_MODE)) {
+        return WIFI_BRIDGE_MODE_FAILED;
+    }
+    int32_t stopped = wifi_stop_station();
+    if (stopped != 0) {
+        return stopped;
+    }
 
     struct station_config cfg;
     memset(&cfg, 0, sizeof(cfg));
     memcpy(cfg.ssid, ssid_ptr, ssid_len);
-    if (pass_ptr != NULL && pass_len > 0) {
+    if (pass_len > 0) {
         memcpy(cfg.password, pass_ptr, pass_len);
     }
     cfg.bssid_set = 0;
+    cfg.threshold.rssi = -127;
+    cfg.threshold.authmode = pass_len == 0 ? AUTH_OPEN : AUTH_WPA_PSK;
 
-    wifi_station_disconnect();
     if (!wifi_station_set_config_current(&cfg)) {
-        return -2;
+        return WIFI_BRIDGE_CONFIG_FAILED;
+    }
+    /* The product uses DHCP. A prior SDK static-IP configuration must
+     * not accidentally become the requested station's address. */
+    if (wifi_station_dhcpc_status() != DHCP_STARTED && !wifi_station_dhcpc_start()) {
+        return WIFI_BRIDGE_IP_FAILED;
+    }
+    if (!wifi_reconnect_policy(true)) {
+        return WIFI_BRIDGE_POLICY_FAILED;
     }
     if (!wifi_station_connect()) {
-        return -3;
+        /* Failed requests must not leave autonomous reconnect enabled. */
+        (void)wifi_reconnect_policy(false);
+        return WIFI_BRIDGE_CONNECT_FAILED;
     }
+    s_station_requested = true;
+    /* Nonblocking API: true means association was accepted by the SDK.
+     * Only wifi_status may later report STATION_GOT_IP. */
     return 0;
+}
+
+static bool wifi_setup_portal_address(void) {
+    /* Rust advertises the provisioning URL at 192.168.4.1. Reconcile
+     * current SDK state instead of returning an invented default IP. */
+    struct ip_info desired;
+    memset(&desired, 0, sizeof(desired));
+    desired.ip.addr = 0x0104A8C0u;
+    desired.gw.addr = desired.ip.addr;
+    desired.netmask.addr = 0x00FFFFFFu;
+
+    struct ip_info actual;
+    memset(&actual, 0, sizeof(actual));
+    if (!wifi_get_ip_info(SOFTAP_IF, &actual)) {
+        return false;
+    }
+    if (actual.ip.addr != desired.ip.addr || actual.gw.addr != desired.gw.addr ||
+        actual.netmask.addr != desired.netmask.addr) {
+        if (wifi_softap_dhcps_status() == DHCP_STARTED && !wifi_softap_dhcps_stop()) {
+            return false;
+        }
+        if (!wifi_set_ip_info(SOFTAP_IF, &desired)) {
+            return false;
+        }
+    }
+    if (wifi_softap_dhcps_status() != DHCP_STARTED && !wifi_softap_dhcps_start()) {
+        return false;
+    }
+    return wifi_get_ip_info(SOFTAP_IF, &actual) &&
+           actual.ip.addr == desired.ip.addr && actual.gw.addr == desired.gw.addr &&
+           actual.netmask.addr == desired.netmask.addr;
+}
+
+/* A failed AP configuration must not leave a default/open SDK hotspot.
+ * Keep the station interface available for a later product retry. */
+static int32_t wifi_abort_portal(int32_t reason) {
+    if (!wifi_change_mode(STATION_MODE)) {
+        return WIFI_BRIDGE_MODE_FAILED;
+    }
+    return reason;
 }
 
 int32_t gienah_sdk_wifi_start_ap(
@@ -471,39 +706,98 @@ int32_t gienah_sdk_wifi_start_ap(
     const uint8_t *pass_ptr,
     size_t pass_len
 ) {
-    if (ssid_ptr == NULL || ssid_len == 0 || ssid_len > 32) {
-        return -1;
+    if (!wifi_credentials_valid(ssid_ptr, ssid_len, pass_ptr, pass_len)) {
+        return WIFI_BRIDGE_INVALID;
     }
-    wifi_set_opmode_current(STATIONAP_MODE);
+    int32_t enabled = wifi_enable_station_without_defaults();
+    if (enabled != 0) {
+        return enabled;
+    }
+    /* Quiesce STA before enabling the portal. Keep its interface for
+     * scans, while background retries cannot defeat provisioning. */
+    int32_t stopped = wifi_stop_station();
+    if (stopped != 0) {
+        return wifi_abort_portal(stopped);
+    }
+    if (!wifi_change_mode(STATIONAP_MODE)) {
+        return WIFI_BRIDGE_MODE_FAILED;
+    }
+
     struct softap_config ap;
     memset(&ap, 0, sizeof(ap));
     memcpy(ap.ssid, ssid_ptr, ssid_len);
     ap.ssid_len = (uint8_t)ssid_len;
     ap.channel = 6;
     ap.max_connection = 4;
-    if (pass_ptr != NULL && pass_len >= 8 && pass_len < 64) {
+    ap.beacon_interval = 100;
+    if (pass_len > 0) {
         memcpy(ap.password, pass_ptr, pass_len);
         ap.authmode = AUTH_WPA2_PSK;
     } else {
         ap.authmode = AUTH_OPEN;
     }
-    return wifi_softap_set_config_current(&ap) ? 0 : -2;
-}
-
-int32_t gienah_sdk_wifi_clear(void) {
-    struct station_config cfg;
-    memset(&cfg, 0, sizeof(cfg));
-    wifi_station_disconnect();
-    wifi_station_set_config_current(&cfg);
+    if (!wifi_softap_set_config_current(&ap)) {
+        return wifi_abort_portal(WIFI_BRIDGE_CONFIG_FAILED);
+    }
+    if (!wifi_setup_portal_address()) {
+        return wifi_abort_portal(WIFI_BRIDGE_IP_FAILED);
+    }
     return 0;
 }
 
-size_t gienah_sdk_wifi_scan(CScanApItem *out_items, size_t max_items, size_t *out_total) {
-    trigger_bg_scan();
-    size_t n = s_scan_cached_n < max_items ? s_scan_cached_n : max_items;
-    if (n > 0 && out_items != NULL) {
-        memcpy(out_items, s_scan_cache, n * sizeof(CScanApItem));
+int32_t gienah_sdk_wifi_disconnect(void) {
+    if (!wifi_disable_default_auto_connect()) {
+        return WIFI_BRIDGE_POLICY_FAILED;
     }
+    return wifi_stop_station();
+}
+
+int32_t gienah_sdk_wifi_clear(void) {
+    /* Current configuration requires STA mode. An existing, product-owned
+     * STA+AP portal stays active while credentials are cleared. */
+    int32_t enabled = wifi_enable_station_without_defaults();
+    if (enabled != 0) {
+        return enabled;
+    }
+    int32_t stopped = wifi_stop_station();
+    if (stopped != 0) {
+        return stopped;
+    }
+    struct station_config cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.threshold.rssi = -127;
+    return wifi_station_set_config_current(&cfg) ? 0 : WIFI_BRIDGE_CONFIG_FAILED;
+}
+
+int32_t gienah_sdk_scan_item(size_t index, CScanApItem *out) {
+    if (index >= s_scan_cached_n || out == NULL) return -1;
+    *out = s_scan_cache[index];
+    return 0;
+}
+
+size_t gienah_sdk_wifi_scan(size_t max_items, size_t *out_total) {
+    const uint32_t now = (uint32_t)millis();
+    /* Don't return a stale result after the requester's deadline. The SDK
+     * cannot cancel a callback, so never overlap it with another request. */
+    if (s_scan_phase != SCAN_PENDING && now - s_scan_started >= 15000U) {
+        s_scan_phase = SCAN_IDLE;
+    }
+    if (s_scan_phase == SCAN_IDLE) {
+        s_scan_started = now;
+        s_scan_phase = SCAN_PENDING;
+        if (!(wifi_get_opmode() & STATION_MODE) || !wifi_station_scan(NULL, on_wifi_scan_done)) {
+            s_scan_phase = SCAN_FAILED;
+        }
+    }
+    if (s_scan_phase == SCAN_PENDING) {
+        return (size_t)-1;
+    }
+    if (s_scan_phase == SCAN_FAILED) {
+        s_scan_phase = SCAN_IDLE;
+        return (size_t)-2;
+    }
+    s_scan_phase = SCAN_IDLE;
+    size_t n = s_scan_cached_n < max_items ? s_scan_cached_n : max_items;
     if (out_total != NULL) {
         *out_total = s_scan_total_n;
     }
@@ -511,156 +805,188 @@ size_t gienah_sdk_wifi_scan(CScanApItem *out_items, size_t max_items, size_t *ou
 }
 
 /* ============================================================================
- * 5. Non-Blocking 4-Socket lwIP2 TCP Multiplexer (Buffered RX & Async TX Drain)
+ * 5. Bounded raw lwIP TCP multiplexer
  * ============================================================================ */
 
-#define MAX_SOCKETS  4
-#define SOCK_RX_CAP  768
-#define SOCK_TX_INIT 6656
-#define SOCK_TX_MAX  7680
+#define MAX_SOCKETS 4
+#define MAX_INBOUND_SOCKETS 1
+#define SOCK_TX_INFLIGHT_CAP 768u
+#define SOCK_ACCEPT_TIMEOUT_US 5000000u
+#define SOCK_CLOSE_TIMEOUT_US 5000000u
+
+/* Keep the negative return values in sync with the Rust NetStack adapter. */
+#define SOCK_INVALID    (-1)
+#define SOCK_CLOSED     (-2)
+#define SOCK_BUSY       (-3)
+#define SOCK_PROTOCOL   (-4)
 
 typedef struct {
     struct tcp_pcb *pcb;
+    struct pbuf *rx;
+    uint32_t since_us;
+    uint16_t rx_offset;
+    uint16_t tx_inflight;
     uint8_t in_use;
     uint8_t connected;
-    uint8_t is_inbound_unaccepted;
-    uint8_t peer_closed;
-    uint8_t close_when_drained;
-    uint16_t rx_head;
-    uint16_t rx_len;
-    uint8_t  rx_buf[SOCK_RX_CAP];
-    uint8_t *tx_buf;
-    uint16_t tx_head;
-    uint16_t tx_len;
-    uint16_t tx_cap;
+    uint8_t inbound;
+    uint8_t unaccepted;
+    uint8_t peer_fin;
+    uint8_t closing;
 } LwipSockSlot;
 
 static LwipSockSlot s_socks[MAX_SOCKETS];
 static struct tcp_pcb *s_listen_pcb = NULL;
 static uint16_t s_listen_port = 0;
 
-static void sock_free_tx(LwipSockSlot *s) {
-    if (s->tx_buf != NULL) {
-        vPortFree(s->tx_buf, "", 0);
-        s->tx_buf = NULL;
+static void bind_pcb_callbacks(LwipSockSlot *s, struct tcp_pcb *pcb);
+
+/*
+ * When on_tcp_recv returns ERR_OK, this slot owns one pbuf chain.
+ * The TCP receive window is credited when Rust consumes data or when the
+ * application explicitly discards the chain during close.
+ */
+static void sock_release_rx(LwipSockSlot *s, bool credit) {
+    if (s->rx != NULL) {
+        uint16_t unread = (uint16_t)(s->rx->tot_len - s->rx_offset);
+        pbuf_free(s->rx);
+        s->rx = NULL;
+        s->rx_offset = 0;
+        if (credit && s->pcb != NULL && unread != 0) {
+            tcp_recved(s->pcb, unread);
+        }
     }
-    s->tx_head = 0;
-    s->tx_len = 0;
-    s->tx_cap = 0;
 }
 
 static void sock_reset_slot(LwipSockSlot *s) {
-    sock_free_tx(s);
-    s->pcb = NULL;
-    s->in_use = 0;
-    s->connected = 0;
-    s->is_inbound_unaccepted = 0;
-    s->peer_closed = 0;
-    s->close_when_drained = 0;
-    s->rx_head = 0;
-    s->rx_len = 0;
+    sock_release_rx(s, false);
+    memset(s, 0, sizeof(*s));
 }
 
-static void sock_pump_tx(LwipSockSlot *s) {
-    if (s->pcb == NULL) {
-        sock_free_tx(s);
-        return;
-    }
-    while (s->tx_head < s->tx_len) {
-        u16_t avail = tcp_sndbuf(s->pcb);
-        if (avail == 0) {
-            break;
-        }
-        uint16_t rem = s->tx_len - s->tx_head;
-        u16_t chunk = rem < avail ? rem : avail;
-        u8_t flags = TCP_WRITE_FLAG_COPY;
-        if (s->tx_head + chunk < s->tx_len) {
-            flags |= TCP_WRITE_FLAG_MORE;
-        }
-        err_t err = tcp_write(s->pcb, s->tx_buf + s->tx_head, chunk, flags);
-        if (err != ERR_OK) {
-            break;
-        }
-        s->tx_head = (uint16_t)(s->tx_head + chunk);
-    }
-    tcp_output(s->pcb);
+/* Disarm the raw callbacks before releasing the slot. A successful close can
+ * free the PCB immediately, so touching it afterwards is invalid. */
+static void sock_detach_callbacks(struct tcp_pcb *pcb) {
+    tcp_arg(pcb, NULL);
+    tcp_recv(pcb, NULL);
+    tcp_sent(pcb, NULL);
+    tcp_err(pcb, NULL);
+    tcp_poll(pcb, NULL, 0);
+}
 
-    if (s->tx_head >= s->tx_len) {
-        sock_free_tx(s);
-        if (s->close_when_drained) {
-            struct tcp_pcb *pcb = s->pcb;
-            tcp_arg(pcb, NULL);
-            tcp_recv(pcb, NULL);
-            tcp_sent(pcb, NULL);
-            tcp_err(pcb, NULL);
-            if (tcp_close(pcb) != ERR_OK) {
-                tcp_abort(pcb);
-            }
-            sock_reset_slot(s);
-        }
+/* Return ERR_ABRT to a raw callback only if tcp_abort actually ran. */
+static err_t sock_abort(LwipSockSlot *s) {
+    struct tcp_pcb *pcb = s->pcb;
+    if (pcb != NULL) {
+        sock_detach_callbacks(pcb);
+        tcp_abort(pcb);
     }
+    sock_reset_slot(s);
+    return pcb != NULL ? ERR_ABRT : ERR_OK;
+}
+
+static err_t sock_try_close(LwipSockSlot *s) {
+    if (s->pcb == NULL) {
+        sock_reset_slot(s);
+        return ERR_OK;
+    }
+
+    /* Keep the accepted bytes alive until acknowledged. This also bounds the
+     * lifetime of a peer that stops reading or fails to acknowledge our data. */
+    if ((uint32_t)(system_get_time() - s->since_us) >= SOCK_CLOSE_TIMEOUT_US) {
+        return sock_abort(s);
+    }
+    if (s->tx_inflight != 0) {
+        return ERR_OK;
+    }
+
+    struct tcp_pcb *pcb = s->pcb;
+    sock_detach_callbacks(pcb);
+    err_t err = tcp_close(pcb);
+    if (err == ERR_OK) {
+        sock_reset_slot(s);
+        return ERR_OK;
+    }
+    if (err == ERR_MEM) {
+        /* FIN needs memory too. Retry from tcp_poll rather than aborting a
+         * completed HTTP response because the heap was briefly busy. */
+        bind_pcb_callbacks(s, pcb);
+        return ERR_OK;
+    }
+    return sock_abort(s);
 }
 
 static err_t on_tcp_sent(void *arg, struct tcp_pcb *tpcb, u16_t len) {
-    (void)tpcb;
-    (void)len;
     LwipSockSlot *s = (LwipSockSlot *)arg;
-    if (s != NULL && s->in_use) {
-        sock_pump_tx(s);
+    if (s == NULL || !s->in_use || s->pcb != tpcb) {
+        return ERR_OK;
     }
-    return ERR_OK;
+    s->tx_inflight -= len > s->tx_inflight ? s->tx_inflight : len;
+    return s->closing ? sock_try_close(s) : ERR_OK;
 }
 
 static err_t on_tcp_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t err) {
-    (void)err;
     LwipSockSlot *s = (LwipSockSlot *)arg;
-    if (s == NULL || !s->in_use) {
+    if (s == NULL || !s->in_use || s->pcb != tpcb) {
         if (p != NULL) {
+            uint16_t len = p->tot_len;
             pbuf_free(p);
+            tcp_recved(tpcb, len);
         }
         return ERR_OK;
     }
     if (p == NULL) {
-        /* Remote peer sent FIN */
-        s->peer_closed = 1;
-        s->connected = 0;
+        /* FIN closes the peer's transmit half. Inbound HTTP may still send its
+         * response; outbound MQTT/OTA report EOF after pending RX is drained. */
+        s->peer_fin = 1;
         return ERR_OK;
     }
-
-    uint16_t free_space = (uint16_t)(SOCK_RX_CAP - s->rx_len);
-    uint16_t accepted = 0;
-    struct pbuf *q = p;
-    while (q != NULL && accepted < free_space) {
-        uint16_t can = (uint16_t)(free_space - accepted);
-        uint16_t take = q->len < can ? q->len : can;
-        const uint8_t *src = (const uint8_t *)q->payload;
-        for (uint16_t i = 0; i < take; i++) {
-            uint16_t pos = (uint16_t)((s->rx_head + s->rx_len) % SOCK_RX_CAP);
-            s->rx_buf[pos] = src[i];
-            s->rx_len++;
-        }
-        accepted = (uint16_t)(accepted + take);
-        q = q->next;
+    if (s->closing) {
+        uint16_t len = p->tot_len;
+        pbuf_free(p);
+        tcp_recved(tpcb, len);
+        return ERR_OK;
     }
-    if (accepted > 0) {
-        tcp_recved(tpcb, accepted);
+    if (err != ERR_OK || s->rx != NULL) {
+        /* lwIP retains ownership for ERR_MEM and retries refused_data. Do not
+         * claim or free any part of the chain, even if it exceeds a socket's
+         * usual buffer size. Withhold the receive window credit. */
+        return ERR_MEM;
     }
-    pbuf_free(p);
+    s->rx = p;
+    s->rx_offset = 0;
     return ERR_OK;
 }
 
 static void on_tcp_err(void *arg, err_t err) {
     (void)err;
     LwipSockSlot *s = (LwipSockSlot *)arg;
-    if (s != NULL) {
-        /* lwIP already freed the PCB before calling err_fn */
+    if (s != NULL && s->in_use) {
+        /* lwIP already freed the PCB. The application-owned RX is independent. */
         s->pcb = NULL;
         s->connected = 0;
-        s->peer_closed = 1;
-        if (s->close_when_drained) {
+        s->peer_fin = 1;
+        s->tx_inflight = 0;
+        sock_release_rx(s, false);
+        if (s->closing || s->unaccepted) {
             sock_reset_slot(s);
         }
+        /* Otherwise retain a tombstone: Rust still owns the old socket ID and
+         * must call close before a new connection may reuse this slot. */
     }
+}
+
+static err_t on_tcp_poll(void *arg, struct tcp_pcb *tpcb) {
+    LwipSockSlot *s = (LwipSockSlot *)arg;
+    if (s == NULL || !s->in_use || s->pcb != tpcb) {
+        return ERR_OK;
+    }
+    if (s->closing) {
+        return sock_try_close(s);
+    }
+    if (s->unaccepted &&
+        (uint32_t)(system_get_time() - s->since_us) >= SOCK_ACCEPT_TIMEOUT_US) {
+        return sock_abort(s);
+    }
+    return ERR_OK;
 }
 
 static void bind_pcb_callbacks(LwipSockSlot *s, struct tcp_pcb *pcb) {
@@ -668,13 +994,27 @@ static void bind_pcb_callbacks(LwipSockSlot *s, struct tcp_pcb *pcb) {
     tcp_recv(pcb, on_tcp_recv);
     tcp_sent(pcb, on_tcp_sent);
     tcp_err(pcb, on_tcp_err);
+    tcp_poll(pcb, on_tcp_poll, 1);
 }
 
-static int alloc_sock_slot(void) {
+static int alloc_sock_slot(bool inbound) {
+    if (inbound) {
+        unsigned count = 0;
+        for (int i = 0; i < MAX_SOCKETS; i++) {
+            if (s_socks[i].in_use && s_socks[i].inbound) {
+                count++;
+            }
+        }
+        if (count >= MAX_INBOUND_SOCKETS) {
+            return -1;
+        }
+    }
     for (int i = 0; i < MAX_SOCKETS; i++) {
         if (!s_socks[i].in_use) {
             sock_reset_slot(&s_socks[i]);
             s_socks[i].in_use = 1;
+            s_socks[i].inbound = inbound ? 1 : 0;
+            s_socks[i].since_us = system_get_time();
             return i;
         }
     }
@@ -683,10 +1023,10 @@ static int alloc_sock_slot(void) {
 
 static err_t on_tcp_accept(void *arg, struct tcp_pcb *newpcb, err_t err) {
     (void)arg;
-    if (err != ERR_OK || newpcb == NULL) {
+    if (newpcb == NULL) {
         return ERR_VAL;
     }
-    int idx = alloc_sock_slot();
+    int idx = err == ERR_OK ? alloc_sock_slot(true) : -1;
     if (idx < 0) {
         tcp_abort(newpcb);
         return ERR_ABRT;
@@ -694,33 +1034,40 @@ static err_t on_tcp_accept(void *arg, struct tcp_pcb *newpcb, err_t err) {
     LwipSockSlot *s = &s_socks[idx];
     s->pcb = newpcb;
     s->connected = 1;
-    s->is_inbound_unaccepted = 1;
+    s->unaccepted = 1;
+    tcp_backlog_delayed(newpcb);
     tcp_nagle_disable(newpcb);
     bind_pcb_callbacks(s, newpcb);
     return ERR_OK;
 }
 
 int32_t gienah_sdk_tcp_listen(uint16_t port) {
+    if (port == 0) {
+        return SOCK_INVALID;
+    }
     if (s_listen_pcb != NULL && s_listen_port == port) {
         return 0;
     }
     if (s_listen_pcb != NULL) {
-        tcp_close(s_listen_pcb);
+        if (tcp_close(s_listen_pcb) != ERR_OK) {
+            return SOCK_BUSY;
+        }
         s_listen_pcb = NULL;
+        s_listen_port = 0;
     }
     struct tcp_pcb *pcb = tcp_new();
     if (pcb == NULL) {
-        return -1;
+        return SOCK_BUSY;
     }
     ip_set_option(pcb, SOF_REUSEADDR);
     if (tcp_bind(pcb, IP_ADDR_ANY, port) != ERR_OK) {
-        tcp_close(pcb);
-        return -2;
+        tcp_abort(pcb);
+        return SOCK_PROTOCOL;
     }
-    struct tcp_pcb *lpcb = tcp_listen_with_backlog(pcb, 3);
+    struct tcp_pcb *lpcb = tcp_listen_with_backlog(pcb, MAX_INBOUND_SOCKETS);
     if (lpcb == NULL) {
-        tcp_close(pcb);
-        return -3;
+        tcp_abort(pcb);
+        return SOCK_BUSY;
     }
     tcp_accept(lpcb, on_tcp_accept);
     s_listen_pcb = lpcb;
@@ -730,8 +1077,10 @@ int32_t gienah_sdk_tcp_listen(uint16_t port) {
 
 int32_t gienah_sdk_tcp_accept(void) {
     for (int i = 0; i < MAX_SOCKETS; i++) {
-        if (s_socks[i].in_use && !s_socks[i].close_when_drained && s_socks[i].is_inbound_unaccepted) {
-            s_socks[i].is_inbound_unaccepted = 0;
+        LwipSockSlot *s = &s_socks[i];
+        if (s->in_use && s->unaccepted && !s->closing && s->pcb != NULL) {
+            s->unaccepted = 0;
+            tcp_backlog_accepted(s->pcb);
             return i;
         }
     }
@@ -740,46 +1089,37 @@ int32_t gienah_sdk_tcp_accept(void) {
 
 static err_t on_tcp_connected(void *arg, struct tcp_pcb *tpcb, err_t err) {
     LwipSockSlot *s = (LwipSockSlot *)arg;
-    if (s == NULL || !s->in_use) {
-        return ERR_OK;
-    }
-    if (err == ERR_OK) {
-        s->connected = 1;
-        tcp_nagle_disable(tpcb);
-        sock_pump_tx(s);
-    } else {
-        s->connected = 0;
-        s->peer_closed = 1;
+    if (s != NULL && s->in_use && s->pcb == tpcb) {
+        if (err == ERR_OK) {
+            s->connected = 1;
+            tcp_nagle_disable(tpcb);
+        }
     }
     return ERR_OK;
 }
 
 int32_t gienah_sdk_tcp_connect(const uint8_t *ip4, uint16_t port) {
     if (ip4 == NULL || port == 0) {
-        return -1;
+        return SOCK_INVALID;
     }
-    int idx = alloc_sock_slot();
+    int idx = alloc_sock_slot(false);
     if (idx < 0) {
-        return -2;
-    }
-    struct tcp_pcb *pcb = tcp_new();
-    if (pcb == NULL) {
-        sock_reset_slot(&s_socks[idx]);
-        return -3;
+        return SOCK_BUSY;
     }
     LwipSockSlot *s = &s_socks[idx];
+    struct tcp_pcb *pcb = tcp_new();
+    if (pcb == NULL) {
+        sock_reset_slot(s);
+        return SOCK_BUSY;
+    }
     s->pcb = pcb;
-    s->connected = 0;
     bind_pcb_callbacks(s, pcb);
-
     ip_addr_t dst;
     IP4_ADDR(&dst, ip4[0], ip4[1], ip4[2], ip4[3]);
-    if (tcp_connect(pcb, &dst, port, on_tcp_connected) != ERR_OK) {
-        tcp_arg(pcb, NULL);
-        tcp_err(pcb, NULL);
-        tcp_abort(pcb);
-        sock_reset_slot(s);
-        return -4;
+    err_t err = tcp_connect(pcb, &dst, port, on_tcp_connected);
+    if (err != ERR_OK) {
+        sock_abort(s);
+        return err == ERR_MEM ? SOCK_BUSY : SOCK_PROTOCOL;
     }
     return idx;
 }
@@ -789,115 +1129,94 @@ int32_t gienah_sdk_tcp_is_connected(uint8_t sock) {
         return 0;
     }
     LwipSockSlot *s = &s_socks[sock];
-    if (!s->in_use || s->close_when_drained) {
+    if (!s->in_use || s->closing || !s->connected || s->pcb == NULL) {
         return 0;
     }
-    return (s->connected && !s->peer_closed && s->pcb != NULL) ? 1 : 0;
+    return (!s->peer_fin || s->inbound || s->rx != NULL) ? 1 : 0;
 }
 
 int32_t gienah_sdk_tcp_send(uint8_t sock, const uint8_t *data, size_t len) {
     if (sock >= MAX_SOCKETS || data == NULL) {
-        return -1;
+        return SOCK_INVALID;
     }
     LwipSockSlot *s = &s_socks[sock];
-    if (!s->in_use || s->close_when_drained || s->pcb == NULL || s->peer_closed) {
-        return -2;
+    if (!s->in_use || s->closing || s->pcb == NULL || (!s->inbound && s->peer_fin)) {
+        return SOCK_CLOSED;
     }
     if (len == 0) {
         return 0;
     }
-
-    uint16_t unread = (uint16_t)(s->tx_len - s->tx_head);
-    if ((size_t)unread + len > SOCK_TX_MAX) {
-        return -3;
+    if (!s->connected) {
+        return SOCK_BUSY;
     }
 
-    /* Fast path: if queue is empty and data fits directly into lwIP sndbuf, avoid extra heap alloc */
-    if (unread == 0 && s->connected && len <= tcp_sndbuf(s->pcb)) {
-        if (tcp_write(s->pcb, data, (u16_t)len, TCP_WRITE_FLAG_COPY) == ERR_OK) {
-            tcp_output(s->pcb);
-            return (int32_t)len;
-        }
+    /* No second transmit copy or lazy 6.5 KiB allocation in the SDK heap.
+     * lwIP owns at most the configured number of acknowledged-pending bytes
+     * per socket, and returns ERR_MEM when its own segment pool is exhausted. */
+    uint16_t room = SOCK_TX_INFLIGHT_CAP - s->tx_inflight;
+    uint16_t sndbuf = tcp_sndbuf(s->pcb);
+    if (room > sndbuf) {
+        room = sndbuf;
     }
-
-    /* Compact or grow per-socket TX stream buffer */
-    if (s->tx_head > 0 && unread > 0) {
-        memmove(s->tx_buf, s->tx_buf + s->tx_head, unread);
-        s->tx_head = 0;
-        s->tx_len = unread;
-    } else if (unread == 0) {
-        s->tx_head = 0;
-        s->tx_len = 0;
+    if (room == 0) {
+        return SOCK_BUSY;
     }
-
-    uint16_t needed = (uint16_t)(s->tx_len + len);
-    if (needed > s->tx_cap) {
-        uint16_t new_cap = s->tx_cap == 0 ? SOCK_TX_INIT : s->tx_cap;
-        if (new_cap < needed) {
-            new_cap = needed <= SOCK_TX_MAX ? SOCK_TX_MAX : needed;
-        }
-        uint8_t *nb = (uint8_t *)pvPortRealloc(s->tx_buf, new_cap, "", 0);
-        if (nb == NULL) {
-            return -4;
-        }
-        s->tx_buf = nb;
-        s->tx_cap = new_cap;
+    uint16_t take = len < room ? (uint16_t)len : room;
+    err_t err = tcp_write(s->pcb, data, take, TCP_WRITE_FLAG_COPY);
+    if (err == ERR_MEM || err == ERR_BUF) {
+        return SOCK_BUSY;
     }
-
-    memcpy(s->tx_buf + s->tx_len, data, len);
-    s->tx_len = (uint16_t)(s->tx_len + len);
-    if (s->connected) {
-        sock_pump_tx(s);
+    if (err != ERR_OK) {
+        return SOCK_PROTOCOL;
     }
-    return (int32_t)len;
+    s->tx_inflight += take;
+    /* Once tcp_write succeeds lwIP owns the bytes, even if the immediate
+     * output call cannot send. Returning them as accepted prevents retries
+     * from duplicating data. The TCP timers retry queued segments. */
+    tcp_output(s->pcb);
+    return (int32_t)take;
 }
 
 int32_t gienah_sdk_tcp_recv(uint8_t sock, uint8_t *buf, size_t max_len) {
     if (sock >= MAX_SOCKETS || buf == NULL) {
-        return -1;
+        return SOCK_INVALID;
     }
     LwipSockSlot *s = &s_socks[sock];
-    if (!s->in_use || s->close_when_drained) {
-        return -2;
+    if (!s->in_use || s->closing || s->pcb == NULL) {
+        return SOCK_CLOSED;
     }
-    if (s->rx_len == 0) {
+    if (s->rx == NULL || max_len == 0) {
         return 0;
     }
-    uint16_t take = max_len < s->rx_len ? (uint16_t)max_len : s->rx_len;
-    for (uint16_t i = 0; i < take; i++) {
-        buf[i] = s->rx_buf[s->rx_head];
-        s->rx_head = (uint16_t)((s->rx_head + 1u) % SOCK_RX_CAP);
+    uint16_t room = (uint16_t)(s->rx->tot_len - s->rx_offset);
+    uint16_t take = max_len < room ? (uint16_t)max_len : room;
+    uint16_t copied = pbuf_copy_partial(s->rx, buf, take, s->rx_offset);
+    if (copied != take) {
+        return SOCK_PROTOCOL;
     }
-    s->rx_len = (uint16_t)(s->rx_len - take);
-    return (int32_t)take;
+    s->rx_offset += copied;
+    if (s->rx_offset == s->rx->tot_len) {
+        sock_release_rx(s, false);
+    }
+    if (copied != 0) {
+        tcp_recved(s->pcb, copied);
+    }
+    return (int32_t)copied;
 }
 
 int32_t gienah_sdk_tcp_close(uint8_t sock) {
     if (sock >= MAX_SOCKETS) {
-        return -1;
+        return SOCK_INVALID;
     }
     LwipSockSlot *s = &s_socks[sock];
-    if (!s->in_use) {
+    if (!s->in_use || s->closing) {
         return 0;
     }
-    s->is_inbound_unaccepted = 0;
-    if (s->pcb != NULL && !s->peer_closed && s->tx_head < s->tx_len) {
-        /* Drain remaining queued HTTP/MQTT response bytes asynchronously via on_tcp_sent! */
-        s->close_when_drained = 1;
-        sock_pump_tx(s);
-        return 0;
-    }
-    if (s->pcb != NULL) {
-        struct tcp_pcb *pcb = s->pcb;
-        tcp_arg(pcb, NULL);
-        tcp_recv(pcb, NULL);
-        tcp_sent(pcb, NULL);
-        tcp_err(pcb, NULL);
-        if (tcp_close(pcb) != ERR_OK) {
-            tcp_abort(pcb);
-        }
-    }
-    sock_reset_slot(s);
+    s->closing = 1;
+    s->unaccepted = 0;
+    s->since_us = system_get_time();
+    sock_release_rx(s, true);
+    sock_try_close(s);
     return 0;
 }
 
@@ -906,6 +1225,7 @@ int32_t gienah_sdk_tcp_close(uint8_t sock) {
  * ============================================================================ */
 
 int32_t gienah_sdk_flash_read(uint32_t addr, uint32_t *dst, uint32_t size) {
+    system_soft_wdt_feed();
     return (int32_t)spi_flash_read(addr, dst, size);
 }
 
@@ -927,8 +1247,12 @@ uint32_t gienah_sdk_reset_reason(void) {
     return ri != NULL ? ri->reason : 0u;
 }
 
-void gienah_sdk_rtc_write(const uint32_t *words32, size_t count) {
-    system_rtc_mem_write(64, words32, (uint16_t)(count * 4u));
+int32_t gienah_sdk_rtc_write(const uint32_t *words32, size_t count) {
+    if (count != 32 || words32 == NULL) return -1;
+    uint32_t invalid = 0;
+    if (!system_rtc_mem_write(64, &invalid, 4)) return -1;
+    if (!system_rtc_mem_write(65, (void *)(words32 + 1), 124)) return -1;
+    return system_rtc_mem_write(64, (void *)words32, 4) ? 0 : -1;
 }
 
 void __attribute__((noreturn)) gienah_sdk_reboot(void) {
@@ -945,8 +1269,10 @@ static void on_gienah_timer_tick(void *arg) {
 }
 
 static void on_sdk_init_done(void) {
+    if (!wifi_prepare_product_boot()) {
+        os_printf("[WiFi] SDK defaults could not be fully quiesced; product will reconfigure\n");
+    }
     gienah_rust_init();
-    trigger_bg_scan();
 
     os_timer_disarm(&s_gienah_tick_timer);
     os_timer_setfn(&s_gienah_tick_timer, (os_timer_func_t *)on_gienah_timer_tick, NULL);
@@ -960,5 +1286,6 @@ void user_init(void) {
     system_set_os_print(0);
 
     memset(s_socks, 0, sizeof(s_socks));
+    (void)wifi_prepare_product_boot();
     system_init_done_cb(on_sdk_init_done);
 }

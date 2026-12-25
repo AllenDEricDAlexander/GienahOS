@@ -13,12 +13,18 @@ use core::fmt;
 pub mod bus;
 pub mod expansion;
 pub mod io;
+pub mod net;
+pub mod storage;
 
 pub use bus::{I2cBus, OpenDrainPin, SoftI2c, SoftSpi, SpiBus};
 pub use expansion::{
     BleState, BluetoothModule, DeviceClass, DisplayModule, PlugState, WifiLinkState, WifiModule,
 };
 pub use io::{AdcController, GpioController, PinMode, PwmController};
+pub use net::{
+    NetStack, SocketId, WifiApInfo, WifiEncryption, WifiStationStatus, MAX_NET_SOCKETS,
+};
+pub use storage::{FlashStorage, SystemControl};
 
 /// Unified hardware / peripheral error code across onboard IO and pluggable buses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

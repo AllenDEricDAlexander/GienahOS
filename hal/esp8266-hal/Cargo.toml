@@ -9,6 +9,8 @@ description = "Standalone SoC Hardware Abstraction Layer & Bare-Metal Runtime fo
 default = []
 # Adapts boot ROM calls & UART0 to run on `qemu-system-xtensa -M lx60-nommu -cpu lx106`
 qemu = []
+# Coexists with official ESP8266 NONOS-SDK RF/lwIP2 startup (`app_entry` owns `_start` & vectors)
+sdk-hosted = []
 
 [dependencies]
 gienah-hal = { path = "../gienah-hal" }

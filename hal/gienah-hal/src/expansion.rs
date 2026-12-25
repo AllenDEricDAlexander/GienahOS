@@ -19,6 +19,8 @@ pub enum DeviceClass {
     Wifi,
     Bluetooth,
     Display,
+    NetStack,
+    Flash,
 }
 
 impl DeviceClass {
@@ -32,6 +34,8 @@ impl DeviceClass {
             Self::Wifi => "Wi-Fi",
             Self::Bluetooth => "BLE/BT",
             Self::Display => "Display",
+            Self::NetStack => "NetStack",
+            Self::Flash => "Flash",
         }
     }
 }

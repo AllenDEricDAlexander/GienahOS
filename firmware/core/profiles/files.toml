@@ -1,0 +1,23 @@
+[board]
+name = "esp8266-nodemcu"
+
+[bootloader]
+enabled = true
+rollback = false
+
+[kernel]
+max_tasks = 8
+max_timers = 3
+heap_bytes = 12288
+time_slice_ticks = 3
+
+[os]
+filesystem = "flash"
+watchdog = true
+demo = false
+
+[drivers]
+enabled = []
+
+[services]
+enabled = ["shell"]

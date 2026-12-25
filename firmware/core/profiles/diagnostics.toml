@@ -1,0 +1,19 @@
+[bootloader]
+enabled = false
+rollback = false
+
+[kernel]
+max_tasks = 8
+max_timers = 4
+time_slice_ticks = 5
+
+[os]
+filesystem = "ram"
+watchdog = true
+demo = true
+
+[drivers]
+enabled = ["ssd1306"]
+
+[services]
+enabled = ["shell"]

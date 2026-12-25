@@ -1,0 +1,395 @@
+#!/usr/bin/env python3
+"""Build, check or run MCU firmware from a TOML profile. Python 3.11+."""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import esp8266_ab_image
+import stm32_boot_image
+from esp8266_elf2bin import verify_container_footer
+from firmware_profile import ARM, BOARDS, ESP, PROFILES, ROOT, SDK, Plan, load
+from xtensa_release import build_release
+
+OUTPUT = ROOT / "target" / "firmware"
+CACHE = ROOT / "target" / "firmware-build"
+ARTIFACTS = (
+    "firmware.elf",
+    "slot-b.elf",
+    "bootloader.elf",
+    "factory.bin",
+    "update.bin",
+    "slot-a.bin",
+    "slot-b.bin",
+    "factory-journal.bin",
+)
+
+
+def startup_file(plan):
+    if plan.boot == "xtensa-loader":
+        return "bootloader.elf"
+    if plan.qemu and plan.boot != "stm32-loader":
+        return "firmware.elf"
+    return "factory.bin"
+
+
+THUMB = "thumbv7m-none-eabi"
+XTENSA = "xtensa-esp8266-none-elf"
+
+
+def environment(plan):
+    env = os.environ.copy()
+    env.update(plan.limits())
+    if plan.board == ARM:
+        # The physical F103C8 has 64 KiB, including loader and metadata.
+        env["CARGO_PROFILE_RELEASE_OPT_LEVEL"] = "z"
+    else:
+        candidates = [
+            p
+            for root in (Path.home() / "Library/Arduino15", Path.home() / ".arduino15")
+            for p in root.glob("packages/esp8266/tools/xtensa-lx106-elf-gcc/*/bin")
+        ]
+        if candidates:
+            env["PATH"] = str(sorted(candidates)[-1]) + os.pathsep + env["PATH"]
+    return env
+
+
+def elf_map(elf):
+    """Recover allocatable section sizes from a linked little-endian ELF32."""
+    image = elf.read_bytes()
+    if image[:6] != b"\x7fELF\x01\x01":
+        raise ValueError("Expected a little-endian ELF32 image")
+    (base,) = struct.unpack_from("<I", image, 32)
+    step, count, strings = struct.unpack_from("<HHH", image, 46)
+    if step != 40 or strings >= count or base + step * count > len(image):
+        raise ValueError("Invalid ELF sections")
+    names = struct.unpack_from("<I", image, base + step * strings + 16)[0]
+    sizes = {}
+    ram = 0
+    for index in range(count):
+        name, _, flags, addr, _, size = struct.unpack_from("<6I", image, base + step * index)
+        if flags & 2 and size:
+            label = image[names + name : image.index(b"\0", names + name)].decode("ascii")
+            sizes[label] = size
+            if 0x20000000 <= addr < 0x20010000 or 0x3FFE8000 <= addr < 0x3FFFC000:
+                ram += size
+    return {"sections": sizes, "static_ram_bytes": ram}
+
+
+def run(cmd, env, cwd=ROOT):
+    subprocess.run(cmd, env=env, cwd=cwd, check=True)
+
+
+def build_esp(plan, env, cache, out):
+    firmware = out / "firmware.elf"
+    binary = out / "factory.bin"
+    if plan.board == SDK:
+        run(
+            [
+                sys.executable,
+                ROOT / "tools/build_esp8266_onboard_wifi.py",
+                "--no-credentials",
+                "--features",
+                ",".join(plan.features),
+                "--target-dir",
+                cache,
+            ],
+            env,
+        )
+        shutil.copyfile(cache / "sdk_build/gienah-esp8266-onboard-wifi.elf", firmware)
+        shutil.copyfile(cache / "gienah-esp8266-onboard-wifi.bin", binary)
+    else:
+        cmd = [
+            "cargo",
+            "+esp",
+            "build",
+            "--release",
+            "--locked",
+            "--target-dir",
+            cache,
+            "--no-default-features",
+            "--features",
+            ",".join(plan.features),
+        ]
+        board = ROOT / "boards" / ESP
+        linked = cache / XTENSA / "release/gienah-board-esp8266"
+        if plan.qemu:
+            run(cmd, {**env, "GIENAH_BOOT_LABEL": "A"}, board)
+        else:
+            build_release(board, cmd, env, cache)
+        shutil.copyfile(linked, firmware)
+        if plan.boot == "xtensa-loader":
+            run(cmd, {**env, "GIENAH_BOOT_LABEL": "B"}, board)
+            shutil.copyfile(linked, out / "slot-b.elf")
+            run(
+                [
+                    "cargo",
+                    "+esp",
+                    "build",
+                    "--release",
+                    "--locked",
+                    "--target-dir",
+                    cache / "loader",
+                    "--manifest-path",
+                    "firmware/Cargo.toml",
+                    "--bin",
+                    "gienah-boot-esp8266",
+                ],
+                env,
+                ROOT / "bootloader/esp8266",
+            )
+            loader = out / "bootloader.elf"
+            shutil.copyfile(cache / "loader" / XTENSA / "release/gienah-boot-esp8266", loader)
+            readelf = shutil.which("xtensa-lx106-elf-readelf", path=env["PATH"])
+            if not readelf:
+                raise RuntimeError("Install the Xtensa LX106 GNU tools")
+            esp8266_ab_image.build_slots(
+                out, firmware, out / "slot-b.elf", str(Path(readelf).parent)
+            )
+            return loader
+        if plan.qemu:
+            return firmware
+        run(
+            [
+                sys.executable,
+                ROOT / "tools/esp8266_elf2bin.py",
+                firmware,
+                binary,
+                "--mode",
+                "direct" if plan.boot == "direct" else "factory",
+            ],
+            env,
+        )
+    if plan.boot == "eboot":
+        verify_container_footer(binary.read_bytes(), sdk=plan.board == SDK)
+        if "ota" in plan.services:
+            # eboot uses a complete container in the download staging area.
+            shutil.copyfile(binary, out / "update.bin")
+    return binary
+
+
+def build_arm(plan, env, cache, out):
+    def application(name, extra=()):
+        features = ",".join((*plan.features, *extra))
+        run(
+            [
+                "cargo",
+                "build",
+                "--release",
+                "--locked",
+                "--target",
+                THUMB,
+                "--target-dir",
+                cache,
+                "-p",
+                "gienah-board-stm32f103",
+                "--no-default-features",
+                "--features",
+                features,
+            ],
+            env,
+        )
+        elf = out / name
+        shutil.copyfile(cache / THUMB / "release/gienah-board-stm32f103", elf)
+        return elf
+
+    primary = application("firmware.elf")
+    binary = out / "factory.bin"
+    if plan.boot == "direct":
+        if plan.qemu:
+            return primary
+        image = stm32_boot_image.read_elf_image(primary, 0x08000000, 65536, 0x20005000)
+    else:
+        loader = out / "bootloader.elf"
+        args = [
+            "cargo",
+            "build",
+            "--manifest-path",
+            ROOT / "bootloader/stm32/firmware/Cargo.toml",
+            "--locked",
+            "--release",
+            "--target",
+            THUMB,
+            "--target-dir",
+            cache / "loader",
+            "--bin",
+            "gienah-boot-stm32",
+        ]
+        if plan.qemu:
+            args.extend(["--features", "qemu"])
+        run(args, env)
+        shutil.copyfile(cache / "loader" / THUMB / "release/gienah-boot-stm32", loader)
+        second = application("slot-b.elf", ("slot-b",)) if plan.rollback else None
+        image = stm32_boot_image.build_image(
+            "qemu" if plan.qemu else "stm32f103c8", loader, primary, second
+        )
+    binary.write_bytes(image)
+    return binary
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def expected_artifacts(plan: Plan) -> set[str]:
+    files = {"firmware.elf", startup_file(plan)}
+    if plan.boot in ("stm32-loader", "xtensa-loader"):
+        files.add("bootloader.elf")
+    if plan.rollback:
+        files.add("slot-b.elf")
+    if plan.boot == "xtensa-loader":
+        files.update(("slot-a.bin", "slot-b.bin", "factory-journal.bin"))
+    if plan.boot == "eboot" and "ota" in plan.services:
+        files.add("update.bin")
+    return files
+
+
+def build(plan: Plan):
+    mode = "qemu" if plan.qemu else "hardware"
+    cache = CACHE / plan.board / mode
+    out = OUTPUT / plan.board / plan.profile / mode / plan.boot
+    cache.mkdir(parents=True, exist_ok=True)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    # Cargo's build lock does not cover the subsequent copies, linker steps or
+    # packaging. Serialize those per cache while leaving other boards independent.
+    with (
+        (cache / ".build.lock").open("a") as lock,
+        tempfile.TemporaryDirectory(dir=out.parent) as temp,
+    ):
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        work = Path(temp)
+        env = environment(plan)
+        builder = build_arm if plan.board == ARM else build_esp
+        image = builder(plan, env, cache, work)
+        stats = elf_map(work / "firmware.elf")
+        if not image.stat().st_size:
+            raise ValueError("Empty firmware image")
+        manifest = dict(
+            plan.manifest(),
+            **stats,
+            image=image.name,
+            files={
+                p.name: {"bytes": p.stat().st_size, "sha256": digest(p)}
+                for p in sorted(work.iterdir())
+            },
+        )
+        (work / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        # Verify the complete new set before replacing the last successful build.
+        verify(plan, image)
+        out.mkdir(exist_ok=True)
+        # Invalidate an older manifest before touching any artifact.
+        (out / "manifest.json").unlink(missing_ok=True)
+        for name in ARTIFACTS:
+            if (work / name).exists():
+                (work / name).replace(out / name)
+            else:
+                (out / name).unlink(missing_ok=True)
+        (work / "manifest.json").replace(out / "manifest.json")
+    print(
+        f"[built] {plan.board}/{plan.profile}/{mode} {plan.boot} | "
+        f"static RAM {stats['static_ram_bytes']} B | {out / image.name}",
+        flush=True,
+    )
+    return out / image.name
+
+
+def verify(plan, image):
+    meta = json.loads((image.parent / "manifest.json").read_text())
+    if not isinstance(meta, dict) or not isinstance(meta.get("files"), dict):
+        raise ValueError("Malformed firmware manifest")
+    if any(meta.get(k) != v for k, v in json.loads(json.dumps(plan.manifest())).items()):
+        raise ValueError("Artifacts do not match the requested board/profile")
+    if (
+        meta.get("image") != image.name
+        or image.name != startup_file(plan)
+        or image.name not in meta["files"]
+    ):
+        raise ValueError("Unexpected startup artifact")
+    if set(meta["files"]) != expected_artifacts(plan):
+        raise ValueError("Incomplete or unexpected artifact set for this profile")
+    for name, expected in meta["files"].items():
+        if not isinstance(expected, dict) or Path(name).name != name or name not in ARTIFACTS:
+            raise ValueError("Unexpected artifact in manifest")
+        path = image.parent / name
+        if (
+            not path.is_file()
+            or path.is_symlink()
+            or path.stat().st_size == 0
+            or path.stat().st_size != expected.get("bytes")
+            or digest(path) != expected.get("sha256")
+        ):
+            raise ValueError(f"Stale or corrupted firmware artifact: {name}")
+    if plan.boot == "eboot":
+        verify_container_footer(image.read_bytes(), sdk=plan.board == SDK)
+        if "ota" in plan.services and meta["files"]["update.bin"] != meta["files"]["factory.bin"]:
+            raise ValueError("eboot OTA package differs from the factory image")
+
+
+def qemu_command(plan, image):
+    if not plan.qemu or plan.board not in (ESP, ARM):
+        raise ValueError("Use a native QEMU profile")
+    if plan.boot == "xtensa-loader":
+        slots = [
+            image.parent / name for name in ("slot-a.bin", "slot-b.bin", "factory-journal.bin")
+        ]
+        return esp8266_ab_image.qemu_command(image, slots)
+    command = (
+        ["qemu-system-arm", "-M", "lm3s6965evb", "-cpu", "cortex-m3"]
+        if plan.board == ARM
+        else ["qemu-system-xtensa", "-M", "lx60-nommu", "-cpu", "lx106"]
+    )
+    return command + ["-nographic", "-monitor", "none", "-kernel", str(image)]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["list", "plan", "build", "run", "test", "flash"])
+    parser.add_argument("--board", choices=BOARDS)
+    parser.add_argument("--profile", default="core", help="Built-in name or TOML file")
+    parser.add_argument("--qemu", action="store_true", help="Build for QEMU instead of hardware")
+    parser.add_argument("--port", default="auto", help="ESP serial port for explicit flash")
+    args = parser.parse_args()
+    if args.action == "list":
+        for name, path in PROFILES.items():
+            print(f"{name:16} {path.relative_to(ROOT)}")
+        return
+    plan = load(args.profile, args.board, args.qemu or args.action in {"test", "run"})
+    if args.action == "plan":
+        print(json.dumps(plan.manifest(), indent=2))
+        return
+    if args.action == "flash" and (plan.qemu or plan.board == ARM):
+        raise ValueError(
+            "Serial flash supports physical ESP8266 only. Use factory.bin with a suitable STM32 programmer."
+        )
+    if args.action == "test" and not set(plan.services).intersection({"shell", "web"}):
+        raise ValueError("The test suite requires a shell or a headless web listener")
+    image = build(plan)
+    verify(plan, image)
+    if args.action == "run":
+        subprocess.run(qemu_command(plan, image), check=True)
+    elif args.action == "test":
+        from test_qemu import test_plan
+
+        test_plan(plan, image)
+    elif args.action == "flash":
+        subprocess.run(
+            [sys.executable, ROOT / "tools/flash_esp8266.py", "flash", image, "--port", args.port],
+            check=True,
+        )
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
+        sys.exit(str(error))

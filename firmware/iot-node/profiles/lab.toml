@@ -1,0 +1,22 @@
+[board]
+name = "esp8266-nodemcu"
+
+[bootloader]
+enabled = true
+rollback = false
+
+[kernel]
+max_tasks = 10
+max_timers = 4
+time_slice_ticks = 5
+
+[os]
+filesystem = "off"
+watchdog = true
+demo = true
+
+[drivers]
+enabled = ["ssd1306"]
+
+[services]
+enabled = ["shell", "web", "mqtt", "ota"]

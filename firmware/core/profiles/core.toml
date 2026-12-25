@@ -1,0 +1,19 @@
+[bootloader]
+enabled = true
+rollback = false
+
+[kernel]
+max_tasks = 6
+max_timers = 2
+time_slice_ticks = 5
+
+[os]
+filesystem = "off"
+watchdog = true
+demo = false
+
+[drivers]
+enabled = []
+
+[services]
+enabled = ["shell"]

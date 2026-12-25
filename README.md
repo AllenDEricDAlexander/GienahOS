@@ -23,8 +23,13 @@
      - 运行中途插上外设后，在串口终端执行 `dev scan` 即可热探测上线（运行中拔掉 I2C 屏幕也会在收到 `NACK` 时自动降级回 `OFFLINE`）。
    - **内置通用扩展驱动**：
      - `Ssd1306SharedI2c`：零帧缓冲（0 字节显存占用）`128x64` I2C OLED 屏幕驱动（内置 5x7 ASCII 字库，与传感器安全复用 `i2c0` 总线）。
-     - `AtWifiDriver<S>`：通用串口 `AT` Wi-Fi 协处理器模块驱动。
+     - `AtWifiDriver<S>` / `AtNetStack<S>`：通用串口 `AT` Wi-Fi 协处理器模块与 4 路多连接 TCP/IP + AP 扫描网络栈驱动。
      - `AtBleDriver<S>`：通用串口 `AT` 蓝牙/BLE 透传模块驱动（兼容 HM-10 / JDY-31 / HC-08 等）。
+
+4. **纯 Rust 物联网全栈应用套件 (`gienah-os::iot`，兼容 Spring Boot 4 + Moquette MQTT 服务端)**
+   - **Web 管理控制台 (`:80`)**：IROM Flash-XIP 0 字节 DRAM Gzip 静态中文玻璃拟态界面（登录/强制首次改密/访问计数仪表盘）、`4096` 轮加盐 `SHA-256` 鉴权、连续 5 次错误锁定 60s、`HttpOnly; SameSite=Strict` Session Cookie + `X-CSRF-Token` 双重防护。
+   - **MQTT 3.1.1 双向客户端 (`:1883`)**：纯 Rust `no_std` 协议栈，支持遗嘱消息、7 个上报主题（`visits`/`status`/`diagnostics`/`events`/`ack`/`wifi-scan`/`ota/progress`）及 6 类下行指令（`LED`/`OTA`/`WIFI_SCAN`/`WIFI_CONFIG`/`SELF_TEST`/`REBOOT` + `commandId` 去重）。
+   - **板载 6 模 LED 灯效任务 + 2.4GHz Wi-Fi 探针 + MD5 校验流式 HTTP OTA + A/B 双扇区掉电安全 Flash 配置**（自动避开并保护 ESP8266 `0x3FB000..0x3FFFFF` 射频校准扇区）。
 
 ---
 
@@ -42,25 +47,33 @@
 | `disp clear` / `disp text <row> <msg>` | 控制已接入的显示屏，如 `disp text 1 HelloGienah` |
 | `wifi status` / `connect <ssid> <pwd>` | 查看或连接外扩 Wi-Fi 模块 |
 | `ble status` / `adv <name>` / `send ..` | 配置外扩蓝牙 BLE 广播名或发送透传数据 |
+| `iot [status\|wifi\|mqtt\|led\|scan\|selftest]` | 控制与诊断纯 Rust Web/MQTT 物联网套件（如 `iot led BREATHE`、`iot mqtt 192.168.9.10 1883`） |
 
 ---
 
 ## 编译、测试与烧录
 
 ```bash
-# 1. 运行微内核 + OS 热插拔外设 + Shell 全套主机单元测试
+# 1. 运行微内核 + OS 热插拔外设 + IoT (SHA-256/MD5/Web/MQTT/Flash) 全套主机单元测试
 make test
 
 # 2. 编译 ESP8266 固件 (IRAM + 960KB Flash XIP) 并生成单文件可烧录 .bin
 make image-esp8266
 
-# 3. 烧录至 ESP8266 开发板
-make flash-esp8266 PORT=/dev/cu.usbserial-0001
+# 3. 探测本机 esptool/pyserial 与已接入的 NodeMCU USB 串口（自动复用 Arduino15 工具链，零额外安装）
+make probe-esp8266
 
-# 4. 编译 STM32F103 BluePill 固件
+# 4. 自动识别 USB 串口一键烧录至 ESP8266，并直接打开 115200 交互式串口终端（保留 0x3FB000 射频校准区）
+#   4a) 纯裸机微内核版（适配无 Wi-Fi 裸板 IO 或外挂串口 AT Wi-Fi 模块）:
+make flash-monitor-esp8266
+#   4b) 板载 2.4GHz Wi-Fi 射频版（自动读取根目录 .env 中的 WIFI-NAME / WIFI-PWD 联网并对接 Spring Boot MQTT 平台）:
+make flash-esp8266-wifi
+#   （也可随时单独打开不触发复位的串口监视器: make monitor-esp8266）
+
+# 5. 编译 STM32F103 BluePill 固件
 make build-stm32
 
-# 5. 使用 QEMU 全系统硬件仿真自动回归测试（同时实机运行 Xtensa LX106 与 ARM Cortex-M3 固件！）
+# 6. 使用 QEMU 全系统硬件仿真自动回归测试（同时实机运行 Xtensa LX106 IoT 全链路与 ARM Cortex-M3 固件！）
 make test-qemu
 
 # 6. 进入交互式 QEMU 串口终端（Ctrl-A X 退出 QEMU；内部支持 `plug oled|wifi|ble on|off` 模拟热插拔）

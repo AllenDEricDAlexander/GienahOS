@@ -38,6 +38,15 @@ SHELL_SCRIPT = [
     ("stats", ["Workload:"]),
 ]
 
+XTENSA_IOT_SCRIPT = [
+    ("iot status", ["IoT Console [esp8266-001 | 2.0.0-gienah]", "192.168.9.35", "HomeLab-2.4G"]),
+    ("iot led SOS", ["IoT LED mode => SOS"]),
+    ("sim-iot web-flow", ["login=200 pwd=200 mqtt_cfg=200 dash=200(", "B gzip)"]),
+    ("sim-iot mqtt-ops", ["connects=1", "visits=2", "status=", "diag=1", "ack=4", "scan=1", "ota_prog="]),
+    ("iot selftest", ["SELF_TEST [PASS]: WiFi=OK,MQTT=OK"]),
+    ("iot status", ["visits=1 pwd_changed=true", "connected=true broker='192.168.9.10:1883'", "LED=BREATHE", "OTA=APPLIED(100%)", "APs=3"]),
+]
+
 
 def read_until(proc, marker: str, timeout_s: float) -> str:
     buf = bytearray()
@@ -57,7 +66,7 @@ def read_until(proc, marker: str, timeout_s: float) -> str:
     return buf.decode("utf-8", errors="replace")
 
 
-def run_qemu_session(label: str, cmd: list[str]) -> None:
+def run_qemu_session(label: str, cmd: list[str], extra_script: list[tuple[str, list[str]]] | None = None) -> None:
     print(f"\n{'=' * 72}\n[QEMU E2E] Starting {label}: {' '.join(cmd)}\n{'=' * 72}")
     proc = subprocess.Popen(
         cmd,
@@ -65,6 +74,7 @@ def run_qemu_session(label: str, cmd: list[str]) -> None:
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )
+    script = list(SHELL_SCRIPT) + (list(extra_script) if extra_script else [])
     try:
         banner = read_until(proc, "gienah> ", timeout_s=6.0)
         print(banner, end="")
@@ -74,7 +84,7 @@ def run_qemu_session(label: str, cmd: list[str]) -> None:
         # Wait ~0.35s so hardware timer ticks advance and producer/consumer tasks exchange packets!
         time.sleep(0.35)
 
-        for line, expected_tokens in SHELL_SCRIPT:
+        for line, expected_tokens in script:
             assert proc.stdin is not None
             # Feed bytes gently so 16-byte simulated 16550/PL011 RX FIFOs never overflow
             for ch in (line + "\n").encode("utf-8"):
@@ -82,7 +92,7 @@ def run_qemu_session(label: str, cmd: list[str]) -> None:
                 proc.stdin.flush()
                 time.sleep(0.004)
 
-            resp = read_until(proc, "gienah> ", timeout_s=4.0)
+            resp = read_until(proc, "gienah> ", timeout_s=8.0)
             print(resp, end="")
             for tok in expected_tokens:
                 if tok not in resp:
@@ -90,7 +100,7 @@ def run_qemu_session(label: str, cmd: list[str]) -> None:
                         f"[{label}] Command '{line}' missing expected '{tok}' in:\n{resp}"
                     )
 
-        print(f"\n[QEMU E2E] PASS: {label} verified all {len(SHELL_SCRIPT)} RTOS & hot-plug IO checks!")
+        print(f"\n[QEMU E2E] PASS: {label} verified all {len(script)} RTOS & hot-plug IO checks!")
     finally:
         proc.terminate()
         try:
@@ -119,6 +129,7 @@ def main() -> None:
                 "-kernel",
                 xtensa_elf,
             ],
+            extra_script=XTENSA_IOT_SCRIPT,
         )
     if "arm" in targets:
         run_qemu_session(

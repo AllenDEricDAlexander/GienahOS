@@ -1,7 +1,10 @@
 /target
 /boards/esp8266-nodemcu/target
+/boards/esp8266-onboard-wifi/target
 /hal/esp8266-hal/target
 .idea/
 .DS_Store
+.env
+.env.*
 *.bin
 *.elf

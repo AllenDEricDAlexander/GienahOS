@@ -26,9 +26,19 @@ pub trait I2cBus {
     /// Combined write-then-repeated-start-read transaction.
     fn write_read(&mut self, addr7: u8, wr: &[u8], rd: &mut [u8]) -> Result<(), HalError>;
 
-    /// Hot-plug probe: sends `START + (addr7 << 1 | W) + STOP` and returns `true` iff device ACKs!
+    /// Hot-plug probe: sends address and STOP. NACK means absent, while
+    /// a bus timeout or protocol failure is surfaced independently.
+    fn probe_address_result(&mut self, addr7: u8) -> Result<bool, HalError> {
+        match self.write(addr7, &[]) {
+            Ok(()) => Ok(true),
+            Err(HalError::BusNack) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Convenience probe for availability-only checks.
     fn probe_address(&mut self, addr7: u8) -> bool {
-        self.write(addr7, &[]).is_ok()
+        self.probe_address_result(addr7).unwrap_or(false)
     }
 }
 
@@ -94,12 +104,24 @@ impl<SDA: OpenDrainPin, SCL: OpenDrainPin> SoftI2c<SDA, SCL> {
         Ok(())
     }
 
-    fn stop_cond(&mut self) {
+    fn stop_cond(&mut self) -> Result<(), HalError> {
         self.sda.drive_low();
         self.half_period();
-        let _ = self.scl_high_wait_stretch();
+        let result = self.scl_high_wait_stretch();
         self.sda.release_high();
         self.half_period();
+        result
+    }
+
+    fn transaction(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<(), HalError>,
+    ) -> Result<(), HalError> {
+        let result = self.start_cond().and_then(|_| f(self));
+        // Always attempt to release both lines, including on clock stretch
+        // timeout. Preserve any earlier failure from the transaction.
+        let stop = self.stop_cond();
+        result.and(stop)
     }
 
     fn write_raw_byte(&mut self, byte: u8) -> Result<bool, HalError> {
@@ -151,60 +173,63 @@ impl<SDA: OpenDrainPin, SCL: OpenDrainPin> SoftI2c<SDA, SCL> {
 
 impl<SDA: OpenDrainPin, SCL: OpenDrainPin> I2cBus for SoftI2c<SDA, SCL> {
     fn write(&mut self, addr7: u8, bytes: &[u8]) -> Result<(), HalError> {
-        self.start_cond()?;
-        if !self.write_raw_byte(addr7 << 1)? {
-            self.stop_cond();
-            return Err(HalError::BusNack);
+        if addr7 > 0x7f {
+            return Err(HalError::InvalidChannel);
         }
-        for &b in bytes {
-            if !self.write_raw_byte(b)? {
-                self.stop_cond();
+        self.transaction(|bus| {
+            if !bus.write_raw_byte(addr7 << 1)? {
                 return Err(HalError::BusNack);
             }
-        }
-        self.stop_cond();
-        Ok(())
+            for &b in bytes {
+                if !bus.write_raw_byte(b)? {
+                    return Err(HalError::BusNack);
+                }
+            }
+            Ok(())
+        })
     }
 
     fn read(&mut self, addr7: u8, buffer: &mut [u8]) -> Result<(), HalError> {
-        self.start_cond()?;
-        if !self.write_raw_byte((addr7 << 1) | 1)? {
-            self.stop_cond();
-            return Err(HalError::BusNack);
+        if addr7 > 0x7f {
+            return Err(HalError::InvalidChannel);
         }
-        let last = buffer.len().saturating_sub(1);
-        for (i, slot) in buffer.iter_mut().enumerate() {
-            *slot = self.read_raw_byte(i < last)?;
-        }
-        self.stop_cond();
-        Ok(())
+        self.transaction(|bus| {
+            if !bus.write_raw_byte((addr7 << 1) | 1)? {
+                return Err(HalError::BusNack);
+            }
+            let last = buffer.len().saturating_sub(1);
+            for (i, slot) in buffer.iter_mut().enumerate() {
+                *slot = bus.read_raw_byte(i < last)?;
+            }
+            Ok(())
+        })
     }
 
     fn write_read(&mut self, addr7: u8, wr: &[u8], rd: &mut [u8]) -> Result<(), HalError> {
-        self.start_cond()?;
-        if !self.write_raw_byte(addr7 << 1)? {
-            self.stop_cond();
-            return Err(HalError::BusNack);
+        if addr7 > 0x7f {
+            return Err(HalError::InvalidChannel);
         }
-        for &b in wr {
-            if !self.write_raw_byte(b)? {
-                self.stop_cond();
+        self.transaction(|bus| {
+            if !bus.write_raw_byte(addr7 << 1)? {
                 return Err(HalError::BusNack);
             }
-        }
-        if !rd.is_empty() {
-            self.start_cond()?;
-            if !self.write_raw_byte((addr7 << 1) | 1)? {
-                self.stop_cond();
-                return Err(HalError::BusNack);
+            for &b in wr {
+                if !bus.write_raw_byte(b)? {
+                    return Err(HalError::BusNack);
+                }
             }
-            let last = rd.len() - 1;
-            for (i, slot) in rd.iter_mut().enumerate() {
-                *slot = self.read_raw_byte(i < last)?;
+            if !rd.is_empty() {
+                bus.start_cond()?;
+                if !bus.write_raw_byte((addr7 << 1) | 1)? {
+                    return Err(HalError::BusNack);
+                }
+                let last = rd.len() - 1;
+                for (i, slot) in rd.iter_mut().enumerate() {
+                    *slot = bus.read_raw_byte(i < last)?;
+                }
             }
-        }
-        self.stop_cond();
-        Ok(())
+            Ok(())
+        })
     }
 }
 

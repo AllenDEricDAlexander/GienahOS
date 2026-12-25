@@ -21,6 +21,8 @@ pub enum DeviceClass {
     Display,
     NetStack,
     Flash,
+    Serial,
+    SystemControl,
 }
 
 impl DeviceClass {
@@ -36,6 +38,8 @@ impl DeviceClass {
             Self::Display => "Display",
             Self::NetStack => "NetStack",
             Self::Flash => "Flash",
+            Self::Serial => "Serial",
+            Self::SystemControl => "System",
         }
     }
 }
@@ -141,4 +145,7 @@ pub trait DisplayModule {
 
     /// Adjust display contrast / brightness (`0..=255`).
     fn set_contrast(&mut self, contrast: u8) -> Result<(), HalError>;
+
+    /// Release retained bus/address resources before deregistration.
+    fn on_detach(&mut self) {}
 }

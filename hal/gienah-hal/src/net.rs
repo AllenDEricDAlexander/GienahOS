@@ -8,6 +8,36 @@
 
 use crate::HalError;
 
+/// Parse a decimal dotted IPv4 address consistently across firmware and
+/// transports. Reject signs, ambiguous leading zeroes and extra components.
+pub fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
+    s.trim()
+        .parse::<core::net::Ipv4Addr>()
+        .ok()
+        .map(|ip| ip.octets())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn transport_and_firmware_share_strict_ipv4_literals() {
+        assert_eq!(
+            super::parse_ipv4(" 192.168.0.255 "),
+            Some([192, 168, 0, 255])
+        );
+        for bad in [
+            "10.0.0",
+            "10.0.0.256",
+            "10.0.0.+1",
+            "10.0.0.01",
+            "10.0.0.1:1883",
+            "10.0.0.1.0",
+        ] {
+            assert_eq!(super::parse_ipv4(bad), None);
+        }
+    }
+}
+
 /// Logical socket descriptor (`0 .. MAX_NET_SOCKETS - 1`).
 pub type SocketId = u8;
 
@@ -148,13 +178,25 @@ pub trait NetStack {
     /// Query current Wi-Fi association, IPv4 address, RSSI, and RF channel.
     fn station_status(&self) -> WifiStationStatus;
 
-    /// Join a 2.4 GHz Wi-Fi Access Point (`STA` mode), returning the assigned IPv4 address.
+    /// Request station association. A zero address means the request was
+    /// accepted, with no DHCP lease yet. Poll station_status for connectivity.
     fn connect_ap(&mut self, ssid: &str, password: &str) -> Result<[u8; 4], HalError>;
 
     /// Start fallback SoftAP provisioning hotspot (e.g. `ESP8266-IoT-Setup` @ `192.168.4.1`).
-    fn start_config_portal(&mut self, ap_ssid: &str, ap_password: &str) -> Result<[u8; 4], HalError>;
+    fn start_config_portal(
+        &mut self,
+        ap_ssid: &str,
+        ap_password: &str,
+    ) -> Result<[u8; 4], HalError>;
 
-    /// Erase stored Wi-Fi credentials on the radio module and disconnect.
+    /// Disconnect without erasing stored Wi-Fi credentials.
+    fn disconnect_ap(&mut self) -> Result<(), HalError> {
+        Err(HalError::Unsupported)
+    }
+
+    /// Disconnect and stop automatic reconnection. The product must clear
+    /// its persistent configuration separately. Modules vary in whether
+    /// this operation also erases their own nonvolatile credentials.
     fn clear_wifi_credentials(&mut self) -> Result<(), HalError>;
 
     /// Scan surrounding 2.4 GHz Wi-Fi networks into `out`, returning the number of APs stored

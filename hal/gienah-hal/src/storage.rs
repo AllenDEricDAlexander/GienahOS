@@ -20,6 +20,12 @@ pub trait FlashStorage {
     /// Byte `(start_offset, capacity_bytes)` of the inactive OTA firmware download partition.
     fn ota_region(&self) -> (u32, u32);
 
+    /// Two dedicated, independently erasable sectors for optional file snapshots.
+    /// An unassigned range is never inferred to be free by the OS.
+    fn file_sectors(&self) -> Option<(u32, u32)> {
+        None
+    }
+
     /// Read `buf.len()` bytes starting at `offset`.
     fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), HalError>;
 
@@ -30,8 +36,24 @@ pub trait FlashStorage {
     fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), HalError>;
 }
 
+/// A separate allocator owned by a vendor runtime, e.g. ESP8266 NONOS/lwIP.
+/// Values count payload bytes, excluding allocator headers.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlatformHeap {
+    pub total: u32,
+    pub free: u32,
+    pub minimum_free: u32,
+    pub largest: u32,
+    pub failures: u32,
+}
+
 /// Chip-level hardware RNG, reset diagnostics, OTA boot handoff, and software reboot control.
 pub trait SystemControl {
+    fn platform_heap(&self) -> Option<PlatformHeap> {
+        None
+    }
+
     /// Hardware true random 32-bit word (e.g. `WDEV_RND_REG` on ESP8266).
     fn random_u32(&mut self) -> u32;
 

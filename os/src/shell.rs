@@ -176,6 +176,18 @@ fn report_hal_err(subsys: &str, err: HalError, out: &mut dyn Write) {
         HalError::ProtocolError => {
             let _ = writeln!(out, "[{}] protocol error", subsys);
         }
+        HalError::Busy => {
+            let _ = writeln!(out, "[{}] resource busy or reserved", subsys);
+        }
+        HalError::StaleHandle => {
+            let _ = writeln!(out, "[{}] stale device handle", subsys);
+        }
+        HalError::NoCapacity => {
+            let _ = writeln!(out, "[{}] device/resource table full", subsys);
+        }
+        HalError::Cancelled => {
+            let _ = writeln!(out, "[{}] operation cancelled", subsys);
+        }
     }
 }
 

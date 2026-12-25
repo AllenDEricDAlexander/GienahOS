@@ -16,6 +16,12 @@ pub trait GpioController {
     /// Return `true` if `pin` is safe and available for general-purpose I/O on this SoC/board.
     fn is_pin_valid(&self, pin: u8) -> bool;
 
+    /// Map a controller-local pin number into this board's resource
+    /// namespace. A GPIO expander can use a distinct range.
+    fn gpio_pin(&self, pin: u8) -> Option<u8> {
+        Some(pin)
+    }
+
     /// Configure `pin` electrical mode.
     fn set_pin_mode(&mut self, pin: u8, mode: PinMode) -> Result<(), HalError>;
 
@@ -37,6 +43,11 @@ pub trait PwmController {
     /// Number of logical/pin PWM channels supported.
     fn max_channel(&self) -> u8;
 
+    /// Virtual GPIO number used by this PWM channel (if it drives a GPIO).
+    fn gpio_pin(&self, channel: u8) -> Option<u8> {
+        Some(channel)
+    }
+
     /// Configure PWM output on `channel` at `freq_hz` with `duty_permille` (`0..=1000`).
     fn set_pwm(&mut self, channel: u8, freq_hz: u32, duty_permille: u16) -> Result<(), HalError>;
 
@@ -51,6 +62,11 @@ pub trait PwmController {
 pub trait AdcController {
     /// Native ADC bit resolution (e.g. `10` bits on ESP8266 `0..1023`, `12` bits on STM32 `0..4095`).
     fn resolution_bits(&self) -> u8;
+
+    /// Virtual GPIO number reconfigured into analog mode for a conversion.
+    fn gpio_pin(&self, _channel: u8) -> Option<u8> {
+        None
+    }
 
     /// Sample raw integer count on `channel`.
     fn read_raw(&mut self, channel: u8) -> Result<u16, HalError>;

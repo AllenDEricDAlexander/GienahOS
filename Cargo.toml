@@ -5,6 +5,7 @@ members = [
     "hal/gienah-hal",
     "hal/stm32f1-hal",
     "kernel",
+    "os/core",
     "os",
     "boards/stm32-bluepill",
 ]
@@ -13,6 +14,7 @@ default-members = [
     "bootloader/common",
     "hal/gienah-hal",
     "kernel",
+    "os/core",
     "os",
 ]
 # ESP8266 crates build with the pinned `esp` (Rust 1.80.0.0) Xtensa toolchain,

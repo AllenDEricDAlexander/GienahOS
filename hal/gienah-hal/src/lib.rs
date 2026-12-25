@@ -22,9 +22,9 @@ pub use expansion::{
 };
 pub use io::{AdcController, GpioController, PinMode, PwmController};
 pub use net::{
-    NetStack, SocketId, WifiApInfo, WifiEncryption, WifiStationStatus, MAX_NET_SOCKETS,
+    parse_ipv4, NetStack, SocketId, WifiApInfo, WifiEncryption, WifiStationStatus, MAX_NET_SOCKETS,
 };
-pub use storage::{FlashStorage, SystemControl};
+pub use storage::{FlashStorage, PlatformHeap, SystemControl};
 
 /// Unified hardware / peripheral error code across onboard IO and pluggable buses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +41,14 @@ pub enum HalError {
     Unsupported,
     /// Low-level framing or protocol error.
     ProtocolError,
+    /// A device or resource is currently held by an incompatible owner.
+    Busy,
+    /// A handle belongs to a previously detached device instance.
+    StaleHandle,
+    /// A fixed-capacity device or resource table has no available entry.
+    NoCapacity,
+    /// A pending I/O request was cancelled before it could finish.
+    Cancelled,
 }
 
 /// Digital push-pull or open-drain output pin.
@@ -157,6 +165,13 @@ pub trait SerialWrite {
 
 pub trait SerialRead {
     fn try_read_byte(&mut self) -> Option<u8>;
+
+    /// Free-running counter and ticks per millisecond, when available even
+    /// before the scheduler starts. Compare elapsed ticks with wrapping_sub
+    /// and bound the wait to less than one counter period.
+    fn rx_clock(&self) -> Option<(u32, u32)> {
+        None
+    }
 }
 
 pub trait SerialPort: SerialWrite + SerialRead {}

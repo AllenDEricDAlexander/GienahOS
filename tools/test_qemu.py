@@ -1,153 +1,391 @@
 #!/usr/bin/env python3
-"""
-End-to-End Automated QEMU Hardware-Emulation Verification for GienahOS.
+"""Exercise the actual board ELFs and Cortex-M3 factory image via UART.
 
-Boots real bare-metal firmware binaries inside:
-  1. `qemu-system-xtensa -M lx60-nommu -cpu lx106` (Tensilica Xtensa LX106 / ESP8266 core!)
-  2. `qemu-system-arm    -M lm3s6965evb`           (ARM Cortex-M3 core!)
-
-Feeds live interactive UART Shell commands over stdio while hardware timer interrupts
-(`CCOMPARE0` INT6 / `SysTick`) and software context switches (`INT7` / `PendSV`) preempt tasks,
-verifying multitasking, heap, onboard GPIO/PWM/ADC/I2C, and runtime peripheral hot-plug/unplug!
+The CPUs, timers, IRQs and scheduler are real emulation. Device peers such
+as the OLED, AT modem, MQTT broker, OTA source and NOR windows are fixtures.
 """
 
+from __future__ import annotations
+
+import argparse
 import os
+import re
 import select
 import subprocess
 import sys
 import time
 
-SHELL_SCRIPT = [
-    ("ps", ["IDLE", "led_blinky", "worker_rx", "sensor_tx", "os_shell"]),
-    ("free", ["Heap: used="]),
-    ("dev", ["gpio0", "pwm0", "adc0", "i2c0", "disp0", "ONLINE"]),
-    ("i2c scan", ["0x3C", "0x76"]),
-    ("gpio mode 4 out", ["OutputPushPull"]),
-    ("gpio set 4 1", ["GPIO 4 <= 1"]),
-    ("gpio get 4", ["GPIO 4 == 1"]),
-    ("pwm set 2 1000 650", ["65.0% duty"]),
-    ("pwm get 2", ["65.0% (650/1000)"]),
-    ("adc 0", ["mV"]),
-    ("disp text 1 HelloQEMU", ["Display row 1 <= \"HelloQEMU\""]),
-    ("wifi connect LabNet pass123", ["192.168.4.2"]),
-    ("ble adv GienahNode", ["BLE advertising started as 'GienahNode'"]),
-    ("plug oled off", ["disp0=OFFLINE"]),
-    ("disp text 1 ShouldGracefullyDegrade", ["not mounted or offline"]),
-    ("plug oled on", ["disp0=ONLINE"]),
-    ("uptime", ["Context switches:"]),
-    ("stats", ["Workload:"]),
-]
+from firmware_profile import ARM, ESP, load
 
-XTENSA_IOT_SCRIPT = [
-    ("iot status", ["IoT Console [esp8266-001 | 2.0.0-gienah]", "192.168.9.35", "HomeLab-2.4G"]),
-    ("iot led SOS", ["IoT LED mode => SOS"]),
-    ("sim-iot web-flow", ["login=200 pwd=200 mqtt_cfg=200 dash=200(", "B gzip)"]),
-    ("sim-iot mqtt-ops", ["connects=1", "visits=2", "status=", "diag=1", "ack=4", "scan=1", "ota_prog="]),
-    ("iot selftest", ["SELF_TEST [PASS]: WiFi=OK,MQTT=OK"]),
-    ("iot status", ["visits=1 pwd_changed=true", "connected=true broker='192.168.9.10:1883'", "LED=BREATHE", "OTA=APPLIED(100%)", "APs=3"]),
-]
+from firmware import build, qemu_command, verify
+
+MATRIX = {
+    "xtensa": (
+        ESP,
+        (
+            "core",
+            "diagnostics",
+            "files",
+            "web-only",
+            "mqtt-only",
+            "headless",
+            "full",
+            "lab",
+            "xtensa-trial",
+        ),
+    ),
+    "arm": (ARM, ("core", "diagnostics", "dual-slot")),
+}
 
 
-def read_until(proc, marker: str, timeout_s: float) -> str:
-    buf = bytearray()
-    deadline = time.monotonic() + timeout_s
-    fd = proc.stdout.fileno()
-    while time.monotonic() < deadline:
-        rem = max(0.02, deadline - time.monotonic())
-        r, _, _ = select.select([fd], [], [], min(0.1, rem))
-        if r:
-            chunk = os.read(fd, 4096)
+def check(condition, message):
+    if not condition:
+        raise AssertionError(message)
+
+
+class Session:
+    def __init__(self, plan, image, log_path=None):
+        self.log_path = log_path or image.with_name("qemu.log")
+        self.proc = None
+        self.plan = plan
+        self.image = image
+        self.count = 0
+        self.output = []
+
+    def __enter__(self):
+        self.proc = subprocess.Popen(
+            qemu_command(self.plan, self.image),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            bufsize=0,
+        )
+        return self
+
+    def __exit__(self, *_):
+        p = self.proc
+        if p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
+        self.log_path.write_text("".join(self.output), encoding="utf-8")
+        p.stdin.close()
+        p.stdout.close()
+
+    def read(self, timeout=8, until=b"gienah> "):
+        p = self.proc
+        deadline = time.monotonic() + timeout
+        data = bytearray()
+        while time.monotonic() < deadline:
+            left = max(0, deadline - time.monotonic())
+            if not select.select([p.stdout], [], [], left)[0]:
+                break
+            chunk = os.read(p.stdout.fileno(), 4096)
             if not chunk:
                 break
-            buf.extend(chunk)
-            text = buf.decode("utf-8", errors="replace")
-            if marker in text:
-                return text
-    return buf.decode("utf-8", errors="replace")
+            data.extend(chunk)
+            if any(m in data for m in (until, b"PANIC", b"FAULT", b"HardFault")):
+                break
+            if len(data) > 128 * 1024:
+                break
+        text = data.decode(errors="replace").replace("\r", "")
+        self.output.append(text)
+        print(text, end="", flush=True)
+        check(until in data, f"Missing {until!r}: {text[-700:]!r}")
+        check(not re.search(r"PANIC|FAULT|HardFault|Stack overflow|\[FAIL\]", text), text)
+        return text
+
+    def cmd(self, command, *tokens, absent=()):
+        for byte in (command + "\n").encode("ascii"):
+            self.proc.stdin.write(bytes([byte]))
+            time.sleep(0.004)  # respect the small 16550 / PL011 FIFOs
+        response = self.read()
+        check("GienahOS v" not in response, f"Unexpected reboot during {command}")
+        for token in tokens:
+            check(token in response, f"{command} missing {token!r} in {response!r}")
+        for token in absent:
+            check(token not in response, f"{command} unexpectedly contained {token!r}")
+        self.count += 1
+        return response
+
+    def until(self, command, pattern, timeout=6):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            response = self.cmd(command)
+            if re.search(pattern, response):
+                return response
+            time.sleep(0.09)
+        raise AssertionError(f"{command} never matched {pattern}")
+
+    def clock(self):
+        text = self.cmd("uptime", "Context switches:")
+        m = re.search(r"\((\d+) ticks\).*Context switches: (\d+)", text)
+        check(m, text)
+        return tuple(map(int, m.groups()))
 
 
-def run_qemu_session(label: str, cmd: list[str], extra_script: list[tuple[str, list[str]]] | None = None) -> None:
-    print(f"\n{'=' * 72}\n[QEMU E2E] Starting {label}: {' '.join(cmd)}\n{'=' * 72}")
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
+def exercise_files(s, persistent):
+    medium = "Flash" if persistent else "Ram"
+    s.cmd("fs info", medium, "dirty=false")
+    s.cmd("fs write /state Gienah", f"Wrote 6 B ({medium})")
+    s.cmd("fs cat /state", "\nGienah\n")
+    s.cmd("fs write /state updated", "Wrote 7 B")
+    s.cmd("fs ls", "/state 7 B")
+    s.cmd("fs write /../config invalid", "BadPath")
+    s.cmd("fs unmount", "Unmounted")
+    s.cmd("fs info", "FS unmounted")
+    s.cmd("fs cat /state", "NotMounted")
+    s.cmd("fs mount", "Mounted " + medium)
+    if persistent:
+        s.cmd("fs cat /state", "\nupdated\n")
+        s.cmd("fs rm /state", "Removed /state")
+        s.cmd("fs unmount", "Unmounted")
+        s.cmd("fs mount", "Mounted Flash")
+    s.cmd("fs cat /state", "NotFound")
+
+
+def exercise_devices(s, esp, oled):
+    reserved = 4 if esp else 23
+    free = 13 if esp else 4
+    pwm = 15 if esp else 2
+    s.cmd("i2c scan", "0x3C", "0x76")
+    s.cmd(f"gpio set {reserved} 1", "resource busy")
+    s.cmd(f"gpio mode {free} out", "OutputPushPull")
+    s.cmd(f"gpio set {free} 1", f"GPIO {free} <= 1")
+    s.cmd(f"gpio get {free}", f"GPIO {free} == 1")
+    s.cmd(f"pwm set {pwm} 1000 650", "65.0% duty")
+    s.cmd(f"pwm get {pwm}", "65.0% (650/1000)")
+    s.cmd(f"gpio set {pwm} 1", "resource busy")
+    s.cmd(f"pwm off {pwm}", "disabled")
+    s.cmd(f"gpio set {pwm} 1", f"GPIO {pwm} <= 1")
+    s.cmd("adc 0", "mV")
+    s.cmd("wifi connect LabNet pass123", "192.168.4.2", "*******", absent=("pass123",))
+    s.cmd("ble adv GienahNode", "BLE advertising started as 'GienahNode'")
+    if oled:
+        s.cmd("disp text 1 HelloQEMU", 'Display row 1 <= "HelloQEMU"')
+        s.cmd("plug oled off", "disp0=OFFLINE")
+        s.cmd("disp text 1 absent", "not mounted or offline")
+        s.cmd("plug oled on", "disp0=ONLINE")
+        s.cmd("dev detach disp0", "Detached disp0")
+        s.cmd("dev detach disp0", "not mounted or offline", absent=("Detached disp0",))
+        s.cmd("dev", "uart0", absent=("disp0",))
+
+
+def exercise_network(s, web, mqtt, ota):
+    s.cmd("iot status", "192.168.9.35", "HomeLab-2.4G", "connected=false broker=")
+    s.cmd("iot scan", "scan scheduled")
+    s.until("iot status", r"APs=3\b")
+    s.cmd("sim-iot counts", f"listen80={int(web)}", "MQTT connects=0")
+    s.cmd("iot led SOS", "IoT LED mode => SOS")
+    if web and not mqtt:
+        s.cmd("iot mqtt 192.168.9.10 1883", "MQTT disabled")
+    if web:
+        s.cmd(
+            "sim-iot web-flow",
+            "login=200 pwd=200",
+            f"mqtt_cfg={200 if mqtt else 409}",
+            "dash=200(",
+            "B gzip)",
+        )
+        s.cmd("iot status", "visits=1 pwd_changed=true")
+    if mqtt:
+        if not web:
+            # Changing station configuration must not start an HTTP listener.
+            s.cmd("iot wifi LabNet pass1234", "Wi-Fi association", "********", absent=("pass1234",))
+            s.cmd("iot mqtt 192.168.9.10 1883", "broker saved")
+        s.until("iot status", r"connected=true broker='192.168.9.10:1883'")
+        s.cmd("sim-iot counts", f"listen80={int(web)}", "MQTT connects=1")
+        response = s.cmd(
+            "sim-iot mqtt-ops",
+            "connects=1",
+            f"visits={2 if web else 1}",
+            "diag=1",
+            f"ack={4 if ota else 3}",
+            "scan=1",
+        )
+        check(re.search(r"ota_prog=[1-9]\d*" if ota else r"ota_prog=0\b", response), response)
+        s.cmd("iot selftest", "SELF_TEST [PASS]: WiFi=OK,MQTT=OK")
+        s.cmd(
+            "iot status",
+            "LED=BREATHE",
+            "APs=3",
+            "OTA=REBOOT_PENDING(100%)" if ota else "OTA=DISABLED",
+            absent=("OTA=APPLIED",),
+        )
+    else:
+        s.cmd("sim-iot counts", f"listen80={int(web)}", "MQTT connects=0")
+        s.cmd("iot status", "connected=false broker=':1883'")
+        if web:
+            # Use the original authenticated session for AP recovery and retry.
+            s.cmd("sim-iot wifi-bad", "Wi-Fi configuration status=200", absent=("bad-pass",))
+            s.until("iot status", r"Wi-Fi +: connected=false ip=0.0.0.0")
+            s.until("sim-iot counts", r"listen80=[2-9]")
+            s.cmd("sim-iot wifi-good", "Wi-Fi configuration status=200", absent=("valid-pass",))
+            s.until("iot status", r"connected=true ip=192.168.9.35 ssid='Test LAN'")
+            s.until("sim-iot counts", r"listen80=[3-9]")
+            exercise_button(s)
+
+
+def advance_guest(s, ticks):
+    start = s.clock()[0]
+    deadline = time.monotonic() + 6
+    while s.clock()[0] - start < ticks:
+        check(time.monotonic() < deadline, "Guest clock did not advance")
+
+
+def exercise_button(s):
+    # LED changes must not disturb the pull-up on GPIO0. Cross the hold
+    # threshold once with the button released and once with it pressed.
+    s.cmd("iot led FAST_BLINK", "FAST_BLINK")
+    s.cmd("button", "FLASH=up stored_wifi=true")
+    s.until("uptime", r"Uptime: (?:[6-9]|[1-9]\d+)\.", timeout=22)
+    s.cmd("button", "FLASH=up stored_wifi=true")
+    s.cmd("button down", "FLASH=down stored_wifi=true")
+    # At least one 50 ms sample must observe a short press and the release.
+    advance_guest(s, 100)
+    s.cmd("button up", "FLASH=up stored_wifi=true")
+    advance_guest(s, 100)
+    s.cmd("button down", "FLASH=down stored_wifi=true")
+    s.until("button", r"FLASH=down stored_wifi=false", timeout=24)
+    s.cmd("sys", "Reset=Power-On")
+    s.cmd("button up", "FLASH=up stored_wifi=false")
+    s.until("sys", r"Reset=Simulated reboot requested")
+    merged = "".join(s.output)
+    check(
+        merged.count("Cleared stored Wi-Fi credentials") == 1, "Expected a single long-press reset"
     )
-    script = list(SHELL_SCRIPT) + (list(extra_script) if extra_script else [])
-    try:
-        banner = read_until(proc, "gienah> ", timeout_s=6.0)
-        print(banner, end="")
-        if "GienahOS v0.3.0" not in banner or "gienah> " not in banner:
-            raise RuntimeError(f"[{label}] Failed to reach GienahOS shell prompt!")
-
-        # Wait ~0.35s so hardware timer ticks advance and producer/consumer tasks exchange packets!
-        time.sleep(0.35)
-
-        for line, expected_tokens in script:
-            assert proc.stdin is not None
-            # Feed bytes gently so 16-byte simulated 16550/PL011 RX FIFOs never overflow
-            for ch in (line + "\n").encode("utf-8"):
-                proc.stdin.write(bytes([ch]))
-                proc.stdin.flush()
-                time.sleep(0.004)
-
-            resp = read_until(proc, "gienah> ", timeout_s=8.0)
-            print(resp, end="")
-            for tok in expected_tokens:
-                if tok not in resp:
-                    raise AssertionError(
-                        f"[{label}] Command '{line}' missing expected '{tok}' in:\n{resp}"
-                    )
-
-        print(f"\n[QEMU E2E] PASS: {label} verified all {len(script)} RTOS & hot-plug IO checks!")
-    finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=2.0)
-        except subprocess.TimeoutExpired:
-            proc.kill()
 
 
-def main() -> None:
-    xtensa_elf = "boards/esp8266-nodemcu/target/xtensa-esp8266-none-elf/release/gienah-board-esp8266"
-    arm_elf = "target/thumbv7m-none-eabi/release/gienah-board-stm32f103"
-
-    targets = sys.argv[1:] or ["xtensa", "arm"]
-    if "xtensa" in targets:
-        run_qemu_session(
-            "ESP8266 / Xtensa LX106",
-            [
-                "qemu-system-xtensa",
-                "-M",
-                "lx60-nommu",
-                "-cpu",
-                "lx106",
-                "-nographic",
-                "-monitor",
-                "none",
-                "-kernel",
-                xtensa_elf,
-            ],
-            extra_script=XTENSA_IOT_SCRIPT,
+def test_plan(plan, image):
+    verify(plan, image)
+    esp = plan.board == ESP
+    demo = "demo" in plan.features
+    web, mqtt, ota = (service in plan.services for service in ("web", "mqtt", "ota"))
+    network = web or mqtt or ota
+    label = f"{plan.board}/{plan.profile}"
+    print(f"[QEMU] Running {label}", flush=True)
+    with Session(plan, image) as s:
+        if "shell" not in plan.services:
+            check(web, "A headless test requires a web listener")
+            banner = s.read(until=b"[sim] GET /login status=200 complete=true")
+            check(banner.count("GienahOS v") == 1 and "gienah>" not in banner, banner)
+            check("Setup AP 'ESP8266-IoT-Setup' IP=192.168.4.1" in banner, banner)
+            print(f"\n[QEMU E2E] PASS: {label} | complete login page with no shell")
+            return 0
+        banner = s.read()
+        check("GienahOS v" in banner, banner)
+        if plan.boot in ("stm32-loader", "xtensa-loader"):
+            check("BOOT CONFIRMED A" in banner, banner)
+            s.cmd("boot", "active=A", "trial=false")
+        identity = f"web={str(web).lower()} mqtt={str(mqtt).lower()} ota={str(ota).lower()}"
+        s.cmd("help", "Show available commands", "sys", "parts")
+        s.cmd("sys", "Runtime=rtos", identity, f"fs={str(plan.filesystem != 'off').lower()}")
+        s.cmd(
+            "sys",
+            f"Limits tasks={plan.max_tasks} tick_hz=1000 slice={plan.time_slice_ticks}",
+            f"/{plan.max_timers} wait=",
         )
-    if "arm" in targets:
-        run_qemu_session(
-            "STM32 / ARM Cortex-M3",
-            [
-                "qemu-system-arm",
-                "-M",
-                "lm3s6965evb",
-                "-cpu",
-                "cortex-m3",
-                "-nographic",
-                "-monitor",
-                "none",
-                "-kernel",
-                arm_elf,
-            ],
+        start = s.clock()
+        tasks = s.cmd("ps", "IDLE", "os_shell")
+        for name, enabled in (
+            ("sensor_tx", demo),
+            ("worker_rx", demo),
+            ("led_blinky", demo and not network),
+            ("iot_led_fx", network),
+            ("iot_btn_rst", network),
+            ("iot_mqtt", mqtt),
+            ("iot_http", web),
+        ):
+            check((name in tasks) == enabled, f"unexpected task set for {name}: {tasks}")
+        devices = s.cmd("dev", "gpio0", "pwm0", "adc0", "i2c0", "uart0", absent=("UNMOUNTED",))
+        check(("disp0" in devices) == ("ssd1306" in plan.drivers), devices)
+        check(("net0" in devices) == network, devices)
+        if esp:
+            s.cmd("parts", "sector=4096", "ota=0x100000+983040")
+        else:
+            s.cmd("parts", "NOR unavailable")
+        if demo:
+            exercise_devices(s, esp, "ssd1306" in plan.drivers)
+            s.until("stats", r"heartbeats=[1-9]\d*s, packets=[1-9]")
+        else:
+            s.cmd("stats", "Unknown command")
+        if plan.profile == "core":
+            for _ in range(2):
+                s.cmd("rt-test", "RT PASS", "mutex=10 flags=2 reaped=5 idle=ok heap=restored")
+        if network:
+            exercise_network(s, web, mqtt, ota)
+        else:
+            s.cmd("iot status", "Unknown command")
+        if plan.filesystem != "off":
+            exercise_files(s, plan.filesystem == "flash")
+        else:
+            s.cmd("fs info", "Unknown command")
+        s.cmd("gpio set 13 1 " + "x" * 140, "command discarded", absent=("GPIO 13 <=",))
+        s.cmd("free", f"/ {plan.heap_bytes} B", "stacks: static=", "failed=0")
+        if plan.watchdog:
+            s.until("sys", r"Watchdog enabled=true clients=[1-9]\d* feeds=[1-9]\d* expired=false")
+        else:
+            s.cmd("sys", "Watchdog enabled=false")
+        end = s.clock()
+        check(all(after > before for before, after in zip(start, end)), "Scheduler stalled")
+        task_rows = s.cmd("ps")
+        margins = re.findall(
+            r"\b(\w+)\s+(?:Ready|Running|Blocked|Suspend|Term)\s+\d+/\s*\d+\s+\d+\s+(\d+)/(\d+) B",
+            task_rows,
         )
+        check(
+            len(margins) == plan.task_slots_needed - int(plan.rollback), f"Task count: {task_rows}"
+        )
+        actual_stacks = {name: int(size) for name, _, size in margins}
+        check(
+            actual_stacks == plan.task_stacks,
+            f"Stack allocation differs from build plan: {actual_stacks} vs {plan.task_stacks}",
+        )
+        check(all(int(free) >= 128 for _, free, _ in margins), f"Low task stack: {margins}")
+    print(
+        f"[QEMU E2E] PASS: {label} | {s.count} commands | minimum free stack {min(int(n) for _, n, _ in margins)} B"
+    )
+    return s.count
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("targets", nargs="*", help="xtensa, arm or both")
+    parser.add_argument(
+        "--reuse", action="store_true", help="Verify and run previous profile builds"
+    )
+    args = parser.parse_args()
+    targets = args.targets or list(MATRIX)
+    if any(target not in MATRIX for target in targets):
+        parser.error("Expected xtensa and/or arm")
+    total = count = 0
+    for target in targets:
+        board, profiles = MATRIX[target]
+        for name in profiles:
+            plan = load(name, board, True)
+            if args.reuse:
+                from firmware import OUTPUT, startup_file
+
+                folder = OUTPUT / plan.board / plan.profile / "qemu" / plan.boot
+                image = folder / startup_file(plan)
+            else:
+                image = build(plan)
+            total += test_plan(plan, image)
+            count += 1
+    print(f"[QEMU] PASS {count} firmware combinations, {total} shell transactions")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (
+        AssertionError,
+        OSError,
+        ValueError,
+        RuntimeError,
+        subprocess.CalledProcessError,
+    ) as exc:
+        sys.exit(f"[QEMU] FAILED: {exc}")

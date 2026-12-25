@@ -1,4 +1,4 @@
-# GienahOS 5-Layer Architecture Build, Flash & QEMU Emulation Makefile
+# GienahOS MCU RTOS | host checks, profile builds, image packaging and QEMU
 
 ARDUINO_XTENSA_BIN := $(firstword $(wildcard $(HOME)/Library/Arduino15/packages/esp8266/tools/xtensa-lx106-elf-gcc/*/bin))
 ifneq ($(ARDUINO_XTENSA_BIN),)
@@ -8,72 +8,117 @@ endif
 ESP8266_ELF := boards/esp8266-nodemcu/target/xtensa-esp8266-none-elf/release/gienah-board-esp8266
 ESP8266_BIN := boards/esp8266-nodemcu/target/xtensa-esp8266-none-elf/release/gienah-board-esp8266.bin
 ESP8266_WIFI_BIN := boards/esp8266-onboard-wifi/target/gienah-esp8266-onboard-wifi.bin
-STM32_ELF   := target/thumbv7m-none-eabi/release/gienah-board-stm32f103
 PORT ?= auto
+PROFILE ?= core
+BOARD ?=
+BOARD_OPT = $(if $(BOARD),--board "$(BOARD)")
+PYTHON ?= python3
+FIRMWARE = $(PYTHON) tools/firmware.py
+SELECT = --profile "$(PROFILE)" $(BOARD_OPT)
 
 .PHONY: all test build-esp8266 image-esp8266 image-esp8266-wifi probe-esp8266 \
         flash-esp8266 flash-esp8266-wifi flash-monitor-esp8266 flash-monitor-esp8266-wifi \
         monitor-esp8266 build-stm32 build-qemu-esp8266 build-qemu-stm32 \
-        qemu-esp8266 qemu-stm32 test-qemu clean
+        qemu-esp8266 qemu-stm32 test-qemu test-runtime test-stress test-bootloader test-images check \
+        profiles plan firmware flash qemu test-profile clean
 
 all: test image-esp8266 build-stm32
 
+profiles:
+	$(FIRMWARE) list
+
+plan:
+	$(FIRMWARE) plan $(SELECT)
+
+firmware:
+	$(FIRMWARE) build $(SELECT)
+
+flash:
+	$(FIRMWARE) flash $(SELECT) --port "$(PORT)"
+
+qemu:
+	$(FIRMWARE) run $(SELECT)
+
+test-profile:
+	$(FIRMWARE) test $(SELECT)
+
 test:
-	cargo test -p gienah-kernel
-	cargo test -p gienah-os --features iot
+	cargo test --locked --features gienah-os/iot,gienah-os/fs
+	cargo test --locked -p gienah-iot-node --features web
+	cargo test --locked -p gienah-iot-node --features web,mqtt,ota
+	cargo test --locked -p gienah-os --features sdk-hosted,iot
+	cargo test --locked -p gienah-os --no-default-features
+	cargo +stable test --locked --manifest-path bootloader/esp8266/Cargo.toml -p gienah-bootloader-esp8266
+	cargo check --locked -p gienah-os-core --no-default-features
+	@set -e; for features in iot-base web mqtt ota web,mqtt sdk-hosted,web sdk-hosted,mqtt; do \
+		cargo check --locked -p gienah-os --no-default-features --features "$$features"; \
+	done
+	$(PYTHON) -B firmware/iot-node/assets/test_generate.py
+	$(PYTHON) -m unittest discover -s tools -p 'test_*.py'
+
+test-images:
+	$(PYTHON) tools/test_images.py
+
+check: test test-qemu test-images
 
 build-esp8266:
 	@if [ -f "$(HOME)/export-esp.sh" ]; then . "$(HOME)/export-esp.sh"; fi; \
-	cd boards/esp8266-nodemcu && cargo +esp build --release
+	cd boards/esp8266-nodemcu && cargo +esp build --locked --release
 
 image-esp8266: build-esp8266
-	python3 tools/esp8266_elf2bin.py "$(ESP8266_ELF)" "$(ESP8266_BIN)" --toolchain-bin "$(ARDUINO_XTENSA_BIN)"
+	$(PYTHON) tools/esp8266_elf2bin.py "$(ESP8266_ELF)" "$(ESP8266_BIN)" --toolchain-bin "$(ARDUINO_XTENSA_BIN)"
 	xtensa-lx106-elf-size -A "$(ESP8266_ELF)"
 
 probe-esp8266:
-	python3 tools/flash_esp8266.py probe
+	$(PYTHON) tools/flash_esp8266.py probe
 
 flash-esp8266: image-esp8266
-	python3 tools/flash_esp8266.py flash "$(ESP8266_BIN)" --port "$(PORT)"
+	$(PYTHON) tools/flash_esp8266.py flash "$(ESP8266_BIN)" --port "$(PORT)"
 
 image-esp8266-wifi:
-	python3 tools/build_esp8266_onboard_wifi.py
+	$(PYTHON) tools/build_esp8266_onboard_wifi.py
 
 flash-esp8266-wifi: image-esp8266-wifi
-	python3 tools/flash_esp8266.py flash "$(ESP8266_WIFI_BIN)" --port "$(PORT)"
+	$(PYTHON) tools/flash_esp8266.py flash "$(ESP8266_WIFI_BIN)" --port "$(PORT)"
 
 flash-monitor-esp8266-wifi: image-esp8266-wifi
-	python3 tools/flash_esp8266.py flash "$(ESP8266_WIFI_BIN)" --port "$(PORT)" --monitor
+	$(PYTHON) tools/flash_esp8266.py flash "$(ESP8266_WIFI_BIN)" --port "$(PORT)" --monitor
 
 flash-monitor-esp8266: image-esp8266
-	python3 tools/flash_esp8266.py flash "$(ESP8266_BIN)" --port "$(PORT)" --monitor
+	$(PYTHON) tools/flash_esp8266.py flash "$(ESP8266_BIN)" --port "$(PORT)" --monitor
 
 monitor-esp8266:
-	python3 tools/flash_esp8266.py monitor --port "$(PORT)"
+	$(PYTHON) tools/flash_esp8266.py monitor --port "$(PORT)"
 
 build-stm32:
-	cargo build -p gienah-board-stm32f103 --target thumbv7m-none-eabi --release
+	cargo build --locked -p gienah-board-stm32f103 --target thumbv7m-none-eabi --release
 
-# ---- QEMU Full-System Emulation Targets (Xtensa LX106 & ARM Cortex-M3) ----
-
+# Dedicated cache and output folders keep QEMU and physical boards separate.
 build-qemu-esp8266:
-	@if [ -f "$(HOME)/export-esp.sh" ]; then . "$(HOME)/export-esp.sh"; fi; \
-	cd boards/esp8266-nodemcu && cargo +esp build --release --features qemu
+	$(FIRMWARE) build --board esp8266-nodemcu --profile lab --qemu
 
 build-qemu-stm32:
-	cargo build -p gienah-board-stm32f103 --target thumbv7m-none-eabi --release --features qemu
+	$(FIRMWARE) build --board stm32-bluepill --profile diagnostics --qemu
 
-qemu-esp8266: build-qemu-esp8266
-	qemu-system-xtensa -M lx60-nommu -cpu lx106 -nographic -monitor none -kernel "$(ESP8266_ELF)"
+qemu-esp8266:
+	$(FIRMWARE) run --board esp8266-nodemcu --profile lab
 
-qemu-stm32: build-qemu-stm32
-	qemu-system-arm -M lm3s6965evb -cpu cortex-m3 -nographic -monitor none -kernel "$(STM32_ELF)"
+qemu-stm32:
+	$(FIRMWARE) run --board stm32-bluepill --profile diagnostics
 
-test-qemu: build-qemu-esp8266 build-qemu-stm32
-	python3 tools/test_qemu.py
-	@# Re-verify default physical-hardware builds stay intact after QEMU test!
-	$(MAKE) image-esp8266 build-stm32
+test-runtime:
+	$(PYTHON) tools/test_qemu.py
+
+test-stress:
+	$(PYTHON) tools/test_qemu_stress.py
+
+test-bootloader:
+	$(PYTHON) tools/test_bootloader_qemu.py
+	$(PYTHON) tools/test_esp8266_bootloader_qemu.py
+
+test-qemu: test-runtime test-bootloader
 
 clean:
 	cargo clean
 	cd boards/esp8266-nodemcu && cargo +esp clean
+	cd boards/esp8266-onboard-wifi && cargo +esp clean

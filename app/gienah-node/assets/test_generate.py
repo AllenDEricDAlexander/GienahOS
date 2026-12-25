@@ -9,6 +9,7 @@ import shutil
 import struct
 import subprocess
 import unittest
+import zlib
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -79,18 +80,26 @@ class AssetTests(unittest.TestCase):
                 self.assertEqual(source.count(".irom0.text"), 4)
                 members = unpack_generated(source)
                 self.assertEqual(len(members), 4)
+                head_gz = members["UI_HEAD_GZ"]
+                self.assertEqual(head_gz[:10], bytes.fromhex("1f8b08000000000002ff"))
+                head_raw = render((ASSET_DIR / "head.html").read_bytes(), enabled)
                 for filename, _, name in ASSETS:
-                    member = members[name]
-                    self.assertEqual(member[:10], bytes.fromhex("1f8b08000000000002ff"))
-                    raw = render((ASSET_DIR / filename).read_bytes(), enabled)
-                    self.assertEqual(gzip.decompress(member), raw)
-                    if name != "UI_HEAD_GZ":
-                        # Verify the two-member HTTP response decompresses into
-                        # a single complete document, with no padding bytes
-                        # accidentally exposed between members.
-                        document = gzip.decompress(members["UI_HEAD_GZ"] + member)
-                        self.assertTrue(document.startswith(b"<!doctype html>"))
-                        self.assertTrue(document.endswith(b"</body></html>"))
+                    if name == "UI_HEAD_GZ":
+                        continue
+                    body_raw = render((ASSET_DIR / filename).read_bytes(), enabled)
+                    wire = head_gz + members[name]
+                    # Verify both Python gzip and strict single-member zlib
+                    # (matching Safari/CFNetwork, which stops at the first
+                    # Z_STREAM_END) decode the full HTML document in one member.
+                    document = gzip.decompress(wire)
+                    self.assertEqual(document, head_raw + body_raw)
+                    single = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                    single_doc = single.decompress(wire)
+                    self.assertTrue(single.eof)
+                    self.assertEqual(single.unused_data, b"")
+                    self.assertEqual(single_doc, head_raw + body_raw)
+                    self.assertTrue(document.startswith(b"<!doctype html>"))
+                    self.assertTrue(document.endswith(b"</body></html>"))
 
     def test_page_controls_match_the_compiled_services(self):
         for enabled in feature_sets():

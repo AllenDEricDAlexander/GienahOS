@@ -114,14 +114,24 @@ def main() -> int:
         or dotenv.get("WIFI_PASS")
         or ""
     )
-    mqtt_host = (
+    raw_mqtt_host = (
         options.get("GIENAH_MQTT_HOST")
+        or dotenv.get("SERVER-IP")
+        or dotenv.get("SERVER_IP")
         or dotenv.get("MQTT-HOST")
         or dotenv.get("MQTT_HOST")
-        or ("" if args.no_credentials else detect_mac_lan_ip())
+        or ""
     )
+    if args.no_credentials:
+        mqtt_host = ""
+    elif not raw_mqtt_host or raw_mqtt_host.lower() == "auto":
+        mqtt_host = detect_mac_lan_ip()
+    else:
+        mqtt_host = raw_mqtt_host
     mqtt_port = (
         options.get("GIENAH_MQTT_PORT")
+        or dotenv.get("SERVER-PORT")
+        or dotenv.get("SERVER_PORT")
         or dotenv.get("MQTT-PORT")
         or dotenv.get("MQTT_PORT")
         or "1883"

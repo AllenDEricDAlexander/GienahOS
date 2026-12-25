@@ -217,11 +217,21 @@ impl PasswordKdf {
     #[inline(never)]
     pub fn advance(&mut self, budget: u16) -> Option<[u8; 32]> {
         let count = self.remaining.min(budget);
+        // Fixed 48-byte message (32-byte digest || 16-byte salt) always fits
+        // in one 64-byte SHA-256 block (384 bits = 0x0180). Pre-fill the tail
+        // once to avoid 3 buffer copies and byte-by-byte loops per round.
+        let mut block = [0u8; 64];
+        block[32..48].copy_from_slice(&self.salt);
+        block[48] = 0x80;
+        block[62] = 0x01;
+        block[63] = 0x80;
         for _ in 0..count {
+            block[0..32].copy_from_slice(&self.digest);
             let mut round = Sha256::new();
-            round.update(&self.digest);
-            round.update(&self.salt);
-            self.digest = round.finalize();
+            round.compress_block(&block);
+            for (i, &word) in round.state.iter().enumerate() {
+                self.digest[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+            }
         }
         self.remaining -= count;
         (self.remaining == 0).then_some(self.digest)

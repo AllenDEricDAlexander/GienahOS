@@ -131,6 +131,17 @@ impl IotState {
         }
     }
 
+    pub fn http_reply_pending(&self) -> bool {
+        #[cfg(feature = "web")]
+        {
+            self.wifi_phase.reply_pending()
+        }
+        #[cfg(not(feature = "web"))]
+        {
+            false
+        }
+    }
+
     pub fn ota_busy(&self) -> bool {
         #[cfg(feature = "ota")]
         {

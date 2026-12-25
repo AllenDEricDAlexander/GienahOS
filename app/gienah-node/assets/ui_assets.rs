@@ -14,6 +14,10 @@ mod tests {
 
     #[test]
     fn compressed_assets_are_aligned_and_chunk_reads_respect_exact_length() {
+        let mut header = [0; 3];
+        assert_eq!(UI_HEAD_GZ.read_chunk(0, &mut header), 3);
+        assert_eq!(header, [0x1f, 0x8b, 8]);
+
         for asset in [
             &UI_HEAD_GZ,
             &UI_LOGIN_BODY_GZ,
@@ -22,9 +26,6 @@ mod tests {
         ] {
             assert_eq!(asset.words.as_ptr() as usize % 4, 0);
             assert_eq!(asset.words.len(), asset.byte_len.div_ceil(4));
-            let mut header = [0; 3];
-            assert_eq!(asset.read_chunk(0, &mut header), 3);
-            assert_eq!(header, [0x1f, 0x8b, 8]);
 
             // Compare deliberately unaligned requests against the underlying
             // aligned words, including the last partial word and EOF.

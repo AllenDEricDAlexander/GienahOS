@@ -76,7 +76,7 @@ fn cmd_iot(args: &str, out: &mut dyn Write) {
                 let _ = writeln!(out, "Usage: iot wifi <ssid> <password>");
                 return;
             }
-            if with_iot_state(|st| st.changing_network() || st.ota_busy()) {
+            if with_iot_state(|st| st.http_reply_pending() || st.ota_busy()) {
                 let _ = writeln!(out, "Network change busy");
                 return;
             }

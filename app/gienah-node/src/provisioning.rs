@@ -34,6 +34,10 @@ impl Phase {
         )
     }
 
+    pub(super) fn reply_pending(self) -> bool {
+        matches!(self, Self::AwaitingReply | Self::Grace(_))
+    }
+
     pub(super) fn response_closed(&mut self, now: u32) {
         if *self == Self::AwaitingReply {
             *self = Self::Grace(now);

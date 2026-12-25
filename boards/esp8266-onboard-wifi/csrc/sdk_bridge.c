@@ -18,10 +18,18 @@
 struct ip_info;
 #include "user_interface.h"
 
+#include "lwip/dns.h"
 #include "lwip/err.h"
+#include "lwip/ip.h"
 #include "lwip/ip_addr.h"
+#include "lwip/napt.h"
+#include "lwip/netif.h"
 #include "lwip/pbuf.h"
 #include "lwip/tcp.h"
+#include "lwip/udp.h"
+
+extern struct netif netif_git[2];
+extern void wifi_softap_set_station_info(uint8_t *mac, struct ipv4_addr *ip);
 
 extern void call_user_start(void);
 extern void gienah_rust_init(void);
@@ -307,9 +315,6 @@ bool IRAM_ATTR ets_post(uint8 prio, ETSSignal sig, ETSParam par) {
 extern void ets_delay_us(uint32_t us);
 void rom_ets_delay_us(uint32_t us) { ets_delay_us(us); }
 
-void dhcps_start_LWIP2(struct ip_info *info, struct netif *nif) { (void)info; (void)nif; }
-void dhcps_stop(void) {}
-
 uint32_t gienah_sdk_free_heap(void) {
     return (uint32_t)xPortGetFreeHeapSize();
 }
@@ -384,6 +389,415 @@ unsigned long IRAM_ATTR millis(void) {
 }
 
 /* ============================================================================
+ * 3.5 Bounded Static DHCPv4 Server & lwIP2 IPv4 NAPT Router for SoftAP Relay
+ * ============================================================================ */
+
+#define DHCPS_SERVER_PORT 67
+#define DHCPS_CLIENT_PORT 68
+#define DHCPS_MAX_LEASES  8
+#define DHCPS_FIRST_HOST  100u
+#define DHCPS_LEASE_SEC   3600u
+#define DHCPS_LEASE_MS    (DHCPS_LEASE_SEC * 1000u)
+
+#define DHCP_OP_BOOTREQUEST 1u
+#define DHCP_OP_BOOTREPLY   2u
+#define DHCP_HTYPE_ETH      1u
+#define DHCP_HLEN_ETH       6u
+
+#define DHCP_MSG_DISCOVER 1u
+#define DHCP_MSG_OFFER    2u
+#define DHCP_MSG_REQUEST  3u
+#define DHCP_MSG_DECLINE  4u
+#define DHCP_MSG_ACK      5u
+#define DHCP_MSG_NAK      6u
+#define DHCP_MSG_RELEASE  7u
+
+#define GIENAH_NAPT_MAX     64
+#define GIENAH_PORTMAP_MAX  8
+#define PORTAL_PRIMARY_IP   0x0104A8C0u /* 192.168.4.1 */
+#define PORTAL_ALT_IP       0x0105A8C0u /* 192.168.5.1 (if upstream STA uses 192.168.4.0/24) */
+#define PORTAL_NETMASK      0x00FFFFFFu /* 255.255.255.0 */
+
+typedef struct {
+    uint8_t mac[6];
+    uint8_t host_octet;
+    uint8_t in_use;
+    uint32_t updated_ms;
+} DhcpLeaseSlot;
+
+static struct udp_pcb *s_dhcps_pcb = NULL;
+static DhcpLeaseSlot s_dhcps_leases[DHCPS_MAX_LEASES];
+static uint32_t s_dhcps_server_ip = PORTAL_PRIMARY_IP;
+static uint32_t s_dhcps_netmask = PORTAL_NETMASK;
+static uint8_t s_dhcps_pkt[320];
+
+static bool s_napt_inited = false;
+static bool s_napt_active = false;
+static uint32_t s_desired_ap_ip = PORTAL_PRIMARY_IP;
+
+static void wifi_resolve_ap_dns(uint32_t *dns1_out, uint32_t *dns2_out) {
+    const uint32_t alidns = 0x050505DFu; /* 223.5.5.5 */
+    const uint32_t gdns = 0x08080808u;   /* 8.8.8.8 */
+    uint32_t d1 = 0;
+
+    const ip_addr_t *srv0 = dns_getserver(0);
+    if (srv0 != NULL && ip_2_ip4(srv0)->addr != 0) {
+        d1 = ip_2_ip4(srv0)->addr;
+    } else if (wifi_get_opmode() & STATION_MODE) {
+        struct ip_info sta_ip;
+        memset(&sta_ip, 0, sizeof(sta_ip));
+        if (wifi_get_ip_info(STATION_IF, &sta_ip) && sta_ip.gw.addr != 0) {
+            d1 = sta_ip.gw.addr;
+        }
+    }
+    if (d1 == 0) {
+        d1 = alidns;
+    }
+    if (dns1_out != NULL) {
+        *dns1_out = d1;
+    }
+    if (dns2_out != NULL) {
+        *dns2_out = (d1 == alidns) ? gdns : alidns;
+    }
+}
+
+static uint8_t wifi_dhcps_lease_count(void) {
+    uint32_t now = (uint32_t)millis();
+    uint8_t count = 0;
+    for (size_t i = 0; i < DHCPS_MAX_LEASES; i++) {
+        if (s_dhcps_leases[i].in_use && (uint32_t)(now - s_dhcps_leases[i].updated_ms) < DHCPS_LEASE_MS) {
+            count++;
+        }
+    }
+    return count;
+}
+
+static uint32_t dhcps_make_ip(uint8_t host_octet) {
+    return (s_dhcps_server_ip & s_dhcps_netmask) | ((uint32_t)host_octet << 24);
+}
+
+static void dhcps_release_mac(const uint8_t mac[6]) {
+    for (size_t i = 0; i < DHCPS_MAX_LEASES; i++) {
+        if (s_dhcps_leases[i].in_use && memcmp(s_dhcps_leases[i].mac, mac, 6) == 0) {
+            s_dhcps_leases[i].in_use = 0;
+            struct ipv4_addr zero_ip;
+            zero_ip.addr = 0;
+            wifi_softap_set_station_info((uint8_t *)mac, &zero_ip);
+        }
+    }
+}
+
+static uint32_t dhcps_assign_ip(const uint8_t mac[6], uint32_t requested_ip, uint32_t now_ms) {
+    for (size_t i = 0; i < DHCPS_MAX_LEASES; i++) {
+        if (s_dhcps_leases[i].in_use && memcmp(s_dhcps_leases[i].mac, mac, 6) == 0) {
+            s_dhcps_leases[i].updated_ms = now_ms;
+            return dhcps_make_ip(s_dhcps_leases[i].host_octet);
+        }
+    }
+
+    uint32_t prefix = s_dhcps_server_ip & s_dhcps_netmask;
+    if (requested_ip != 0 && (requested_ip & s_dhcps_netmask) == prefix) {
+        uint8_t host = (uint8_t)(requested_ip >> 24);
+        if (host >= DHCPS_FIRST_HOST && host < DHCPS_FIRST_HOST + DHCPS_MAX_LEASES) {
+            size_t idx = (size_t)(host - DHCPS_FIRST_HOST);
+            if (!s_dhcps_leases[idx].in_use ||
+                (uint32_t)(now_ms - s_dhcps_leases[idx].updated_ms) >= DHCPS_LEASE_MS) {
+                memcpy(s_dhcps_leases[idx].mac, mac, 6);
+                s_dhcps_leases[idx].host_octet = host;
+                s_dhcps_leases[idx].in_use = 1;
+                s_dhcps_leases[idx].updated_ms = now_ms;
+                return dhcps_make_ip(host);
+            }
+        }
+    }
+
+    size_t victim = 0;
+    uint32_t oldest_age = 0;
+    for (size_t i = 0; i < DHCPS_MAX_LEASES; i++) {
+        if (!s_dhcps_leases[i].in_use) {
+            victim = i;
+            break;
+        }
+        uint32_t age = (uint32_t)(now_ms - s_dhcps_leases[i].updated_ms);
+        if (age >= DHCPS_LEASE_MS) {
+            victim = i;
+            break;
+        }
+        if (age >= oldest_age) {
+            oldest_age = age;
+            victim = i;
+        }
+    }
+
+    uint8_t host = (uint8_t)(DHCPS_FIRST_HOST + victim);
+    memcpy(s_dhcps_leases[victim].mac, mac, 6);
+    s_dhcps_leases[victim].host_octet = host;
+    s_dhcps_leases[victim].in_use = 1;
+    s_dhcps_leases[victim].updated_ms = now_ms;
+    return dhcps_make_ip(host);
+}
+
+static void dhcps_send_reply(
+    struct udp_pcb *pcb,
+    const uint8_t xid[4],
+    const uint8_t flags[2],
+    const uint8_t chaddr[6],
+    uint32_t yiaddr,
+    uint8_t msg_type
+) {
+    struct pbuf *resp = pbuf_alloc(PBUF_TRANSPORT, 300, PBUF_RAM);
+    if (resp == NULL) {
+        return;
+    }
+    memset(s_dhcps_pkt, 0, 300);
+    s_dhcps_pkt[0] = DHCP_OP_BOOTREPLY;
+    s_dhcps_pkt[1] = DHCP_HTYPE_ETH;
+    s_dhcps_pkt[2] = DHCP_HLEN_ETH;
+    s_dhcps_pkt[3] = 0;
+    memcpy(&s_dhcps_pkt[4], xid, 4);
+    memcpy(&s_dhcps_pkt[10], flags, 2);
+    if (msg_type != DHCP_MSG_NAK) {
+        memcpy(&s_dhcps_pkt[16], &yiaddr, 4);
+    }
+    memcpy(&s_dhcps_pkt[20], &s_dhcps_server_ip, 4);
+    memcpy(&s_dhcps_pkt[28], chaddr, 6);
+    s_dhcps_pkt[236] = 0x63;
+    s_dhcps_pkt[237] = 0x82;
+    s_dhcps_pkt[238] = 0x53;
+    s_dhcps_pkt[239] = 0x63;
+
+    size_t o = 240;
+    s_dhcps_pkt[o++] = 53;
+    s_dhcps_pkt[o++] = 1;
+    s_dhcps_pkt[o++] = msg_type;
+
+    s_dhcps_pkt[o++] = 54;
+    s_dhcps_pkt[o++] = 4;
+    memcpy(&s_dhcps_pkt[o], &s_dhcps_server_ip, 4);
+    o += 4;
+
+    if (msg_type != DHCP_MSG_NAK) {
+        uint32_t lease_be = ((DHCPS_LEASE_SEC & 0xFFu) << 24) |
+                            ((DHCPS_LEASE_SEC & 0xFF00u) << 8) |
+                            ((DHCPS_LEASE_SEC >> 8) & 0xFF00u) |
+                            ((DHCPS_LEASE_SEC >> 24) & 0xFFu);
+        s_dhcps_pkt[o++] = 51;
+        s_dhcps_pkt[o++] = 4;
+        memcpy(&s_dhcps_pkt[o], &lease_be, 4);
+        o += 4;
+
+        s_dhcps_pkt[o++] = 1;
+        s_dhcps_pkt[o++] = 4;
+        memcpy(&s_dhcps_pkt[o], &s_dhcps_netmask, 4);
+        o += 4;
+
+        s_dhcps_pkt[o++] = 3;
+        s_dhcps_pkt[o++] = 4;
+        memcpy(&s_dhcps_pkt[o], &s_dhcps_server_ip, 4);
+        o += 4;
+
+        uint32_t dns1 = 0, dns2 = 0;
+        wifi_resolve_ap_dns(&dns1, &dns2);
+        s_dhcps_pkt[o++] = 6;
+        s_dhcps_pkt[o++] = 8;
+        memcpy(&s_dhcps_pkt[o], &dns1, 4);
+        o += 4;
+        memcpy(&s_dhcps_pkt[o], &dns2, 4);
+        o += 4;
+
+        uint32_t bcast = (s_dhcps_server_ip & s_dhcps_netmask) | (~s_dhcps_netmask);
+        s_dhcps_pkt[o++] = 28;
+        s_dhcps_pkt[o++] = 4;
+        memcpy(&s_dhcps_pkt[o], &bcast, 4);
+        o += 4;
+    }
+    s_dhcps_pkt[o++] = 255;
+
+    if (pbuf_take(resp, s_dhcps_pkt, 300) == ERR_OK) {
+        (void)udp_sendto_if(pcb, resp, IP_ADDR_BROADCAST, DHCPS_CLIENT_PORT, &netif_git[SOFTAP_IF]);
+    }
+    pbuf_free(resp);
+}
+
+static void on_dhcps_recv(
+    void *arg,
+    struct udp_pcb *pcb,
+    struct pbuf *p,
+    const ip_addr_t *addr,
+    u16_t port
+) {
+    (void)arg;
+    (void)addr;
+    (void)port;
+    if (p == NULL) {
+        return;
+    }
+    if (ip_current_input_netif() != &netif_git[SOFTAP_IF] || p->tot_len < 240) {
+        pbuf_free(p);
+        return;
+    }
+    uint16_t len = p->tot_len < sizeof(s_dhcps_pkt) ? p->tot_len : (uint16_t)sizeof(s_dhcps_pkt);
+    uint16_t copied = pbuf_copy_partial(p, s_dhcps_pkt, len, 0);
+    pbuf_free(p);
+    if (copied < 240 ||
+        s_dhcps_pkt[0] != DHCP_OP_BOOTREQUEST ||
+        s_dhcps_pkt[2] != DHCP_HLEN_ETH ||
+        s_dhcps_pkt[236] != 0x63 ||
+        s_dhcps_pkt[237] != 0x82 ||
+        s_dhcps_pkt[238] != 0x53 ||
+        s_dhcps_pkt[239] != 0x63) {
+        return;
+    }
+
+    uint8_t xid[4], flags[2], chaddr[6];
+    uint32_t ciaddr = 0, req_ip = 0, server_id = 0;
+    uint8_t msg_type = 0;
+    memcpy(xid, &s_dhcps_pkt[4], 4);
+    memcpy(flags, &s_dhcps_pkt[10], 2);
+    memcpy(&ciaddr, &s_dhcps_pkt[12], 4);
+    memcpy(chaddr, &s_dhcps_pkt[28], 6);
+
+    size_t pos = 240;
+    while (pos < copied) {
+        uint8_t opt = s_dhcps_pkt[pos++];
+        if (opt == 0) {
+            continue;
+        }
+        if (opt == 255 || pos >= copied) {
+            break;
+        }
+        uint8_t olen = s_dhcps_pkt[pos++];
+        if (pos + olen > copied) {
+            break;
+        }
+        if (opt == 53 && olen == 1) {
+            msg_type = s_dhcps_pkt[pos];
+        } else if (opt == 50 && olen == 4) {
+            memcpy(&req_ip, &s_dhcps_pkt[pos], 4);
+        } else if (opt == 54 && olen == 4) {
+            memcpy(&server_id, &s_dhcps_pkt[pos], 4);
+        }
+        pos += olen;
+    }
+
+    uint32_t now_ms = (uint32_t)millis();
+    if (msg_type == DHCP_MSG_DISCOVER) {
+        uint32_t yiaddr = dhcps_assign_ip(chaddr, req_ip, now_ms);
+        dhcps_send_reply(pcb, xid, flags, chaddr, yiaddr, DHCP_MSG_OFFER);
+    } else if (msg_type == DHCP_MSG_REQUEST) {
+        if (server_id != 0 && server_id != s_dhcps_server_ip) {
+            return;
+        }
+        uint32_t want = req_ip != 0 ? req_ip : ciaddr;
+        uint32_t yiaddr = dhcps_assign_ip(chaddr, want, now_ms);
+        if (want != 0 && want != yiaddr) {
+            dhcps_send_reply(pcb, xid, flags, chaddr, 0, DHCP_MSG_NAK);
+            return;
+        }
+        dhcps_send_reply(pcb, xid, flags, chaddr, yiaddr, DHCP_MSG_ACK);
+        struct ipv4_addr client_ip;
+        client_ip.addr = yiaddr;
+        wifi_softap_set_station_info(chaddr, &client_ip);
+    } else if (msg_type == DHCP_MSG_RELEASE || msg_type == DHCP_MSG_DECLINE) {
+        dhcps_release_mac(chaddr);
+    }
+}
+
+void dhcps_start_LWIP2(struct ip_info *info) {
+    if (info != NULL && info->ip.addr != 0) {
+        s_dhcps_server_ip = info->ip.addr;
+        s_dhcps_netmask = info->netmask.addr != 0 ? info->netmask.addr : PORTAL_NETMASK;
+    } else {
+        s_dhcps_server_ip = s_desired_ap_ip;
+        s_dhcps_netmask = PORTAL_NETMASK;
+    }
+    if (s_dhcps_pcb != NULL) {
+        udp_disconnect(s_dhcps_pcb);
+        udp_remove(s_dhcps_pcb);
+        s_dhcps_pcb = NULL;
+    }
+    s_dhcps_pcb = udp_new();
+    if (s_dhcps_pcb == NULL) {
+        return;
+    }
+    ip_set_option(s_dhcps_pcb, SOF_BROADCAST);
+    if (udp_bind(s_dhcps_pcb, IP_ADDR_ANY, DHCPS_SERVER_PORT) != ERR_OK) {
+        udp_remove(s_dhcps_pcb);
+        s_dhcps_pcb = NULL;
+        return;
+    }
+    udp_recv(s_dhcps_pcb, on_dhcps_recv, NULL);
+    netif_git[SOFTAP_IF].flags |= NETIF_FLAG_UP | NETIF_FLAG_LINK_UP;
+}
+
+void dhcps_stop(void) {
+    if (s_dhcps_pcb != NULL) {
+        udp_disconnect(s_dhcps_pcb);
+        udp_remove(s_dhcps_pcb);
+        s_dhcps_pcb = NULL;
+    }
+    memset(s_dhcps_leases, 0, sizeof(s_dhcps_leases));
+}
+
+static bool wifi_napt_sync(bool enable) {
+#if IP_FORWARD && IP_NAPT
+    if (enable) {
+        if (!s_napt_inited) {
+            if (ip_napt_init(GIENAH_NAPT_MAX, GIENAH_PORTMAP_MAX) != ERR_OK) {
+                s_napt_active = false;
+                return false;
+            }
+            s_napt_inited = true;
+        }
+        if (ip_napt_enable_no(SOFTAP_IF, 1) != ERR_OK) {
+            s_napt_active = false;
+            return false;
+        }
+        s_napt_active = true;
+        return true;
+    }
+    if (s_napt_inited) {
+        (void)ip_napt_enable_no(SOFTAP_IF, 0);
+    }
+    s_napt_active = false;
+    return true;
+#else
+    (void)enable;
+    return false;
+#endif
+}
+
+static bool wifi_napt_is_active(void) {
+    return s_napt_active;
+}
+
+static bool wifi_setup_portal_address(void);
+
+static void wifi_ensure_sta_default_route(void) {
+    struct netif *sta = &netif_git[STATION_IF];
+    if ((sta->flags & NETIF_FLAG_UP) && !ip_addr_isany(&sta->ip_addr) && !ip_addr_isany(&sta->gw)) {
+        if (netif_default != sta) {
+            netif_set_default(sta);
+        }
+        uint32_t sta_sub = ip_2_ip4(&sta->ip_addr)->addr & PORTAL_NETMASK;
+        uint32_t target_ip = (sta_sub == (PORTAL_PRIMARY_IP & PORTAL_NETMASK))
+                                 ? PORTAL_ALT_IP
+                                 : PORTAL_PRIMARY_IP;
+        if (target_ip != s_desired_ap_ip) {
+            s_desired_ap_ip = target_ip;
+            if (wifi_get_opmode() & SOFTAP_MODE) {
+                (void)wifi_setup_portal_address();
+            }
+        }
+    }
+}
+
+void netif_status_changed(struct netif *netif) {
+    (void)netif;
+    wifi_ensure_sta_default_route();
+}
+
+/* ============================================================================
  * 4. Wi-Fi Station, SoftAP & Async 2.4 GHz AP Scan Bridge
  * ============================================================================ */
 
@@ -404,6 +818,18 @@ typedef struct {
     uint8_t channel;
     uint8_t authmode;
 } CScanApItem;
+
+typedef struct {
+    uint8_t relay_enabled;
+    uint8_t ap_active;
+    uint8_t napt_active;
+    uint8_t connected_stations;
+    uint8_t dhcp_leases;
+    uint8_t ap_ip[4];
+    uint8_t dns_ip[4];
+    uint8_t ap_ssid[32];
+    uint8_t ap_ssid_len;
+} CRelayInfo;
 
 #define MAX_CACHED_APS 16
 static CScanApItem s_scan_cache[MAX_CACHED_APS];
@@ -451,6 +877,12 @@ static void on_wifi_scan_done(void *arg, STATUS status) {
  * expose an association inherited from the SDK's factory/default settings
  * as a connection requested by the product. */
 static bool s_station_requested = false;
+static bool s_relay_enabled = true;
+static bool s_ap_configured = false;
+static uint8_t s_ap_ssid[32] = "ESP8266-IoT-Setup";
+static uint8_t s_ap_ssid_len = 17;
+static uint8_t s_ap_pass[64] = "esp82661234";
+static uint8_t s_ap_pass_len = 11;
 
 enum wifi_bridge_result {
     WIFI_BRIDGE_INVALID = -1,
@@ -533,6 +965,7 @@ static bool wifi_reconnect_policy(bool enabled) {
  * the SDK's default Flash configuration. */
 static bool wifi_prepare_product_boot(void) {
     s_station_requested = false;
+    s_ap_configured = false;
     bool auto_ok = wifi_disable_default_auto_connect();
     bool policy_ok = !(wifi_get_opmode() & STATION_MODE) || wifi_reconnect_policy(false);
     bool mode_ok = wifi_change_mode(NULL_MODE);
@@ -578,6 +1011,7 @@ void gienah_sdk_wifi_status(CStationInfo *out) {
     struct ip_info ipi;
     memset(&ipi, 0, sizeof(ipi));
     if (st == STATION_GOT_IP && wifi_get_ip_info(STATION_IF, &ipi) && ipi.ip.addr != 0) {
+        wifi_ensure_sta_default_route();
         out->connected = 1;
         uint32_t a = ipi.ip.addr;
         out->ip[0] = (uint8_t)(a & 0xFFu);
@@ -606,6 +1040,77 @@ void gienah_sdk_wifi_status(CStationInfo *out) {
     }
 }
 
+static bool wifi_setup_portal_address(void) {
+    /* Rust advertises the provisioning URL at 192.168.4.1 (or 192.168.5.1 if
+     * upstream STA already occupies 192.168.4.0/24). Reconcile SDK state. */
+    struct ip_info desired;
+    memset(&desired, 0, sizeof(desired));
+    desired.ip.addr = s_desired_ap_ip;
+    desired.gw.addr = desired.ip.addr;
+    desired.netmask.addr = PORTAL_NETMASK;
+
+    struct ip_info actual;
+    memset(&actual, 0, sizeof(actual));
+    if (!wifi_get_ip_info(SOFTAP_IF, &actual)) {
+        return false;
+    }
+    if (actual.ip.addr != desired.ip.addr || actual.gw.addr != desired.gw.addr ||
+        actual.netmask.addr != desired.netmask.addr) {
+        if (wifi_softap_dhcps_status() == DHCP_STARTED && !wifi_softap_dhcps_stop()) {
+            return false;
+        }
+        if (!wifi_set_ip_info(SOFTAP_IF, &desired)) {
+            return false;
+        }
+    }
+    if (wifi_softap_dhcps_status() != DHCP_STARTED && !wifi_softap_dhcps_start()) {
+        return false;
+    }
+    return wifi_get_ip_info(SOFTAP_IF, &actual) &&
+           actual.ip.addr == desired.ip.addr && actual.gw.addr == desired.gw.addr &&
+           actual.netmask.addr == desired.netmask.addr;
+}
+
+/* A failed AP configuration must not leave a default/open SDK hotspot.
+ * Keep the station interface available for a later product retry. */
+static int32_t wifi_abort_portal(int32_t reason) {
+    s_ap_configured = false;
+    (void)wifi_napt_sync(false);
+    if (!wifi_change_mode(STATION_MODE)) {
+        return WIFI_BRIDGE_MODE_FAILED;
+    }
+    return reason;
+}
+
+static int32_t wifi_apply_softap_current(void) {
+    if (!wifi_change_mode(STATIONAP_MODE)) {
+        return WIFI_BRIDGE_MODE_FAILED;
+    }
+    struct softap_config ap;
+    memset(&ap, 0, sizeof(ap));
+    memcpy(ap.ssid, s_ap_ssid, s_ap_ssid_len);
+    ap.ssid_len = s_ap_ssid_len;
+    uint8_t ch = wifi_get_channel();
+    ap.channel = (ch >= 1 && ch <= 13) ? ch : 6;
+    ap.max_connection = 4;
+    ap.beacon_interval = 100;
+    if (s_ap_pass_len > 0) {
+        memcpy(ap.password, s_ap_pass, s_ap_pass_len);
+        ap.authmode = AUTH_WPA2_PSK;
+    } else {
+        ap.authmode = AUTH_OPEN;
+    }
+    if (!wifi_softap_set_config_current(&ap)) {
+        return wifi_abort_portal(WIFI_BRIDGE_CONFIG_FAILED);
+    }
+    if (!wifi_setup_portal_address()) {
+        return wifi_abort_portal(WIFI_BRIDGE_IP_FAILED);
+    }
+    (void)wifi_napt_sync(s_relay_enabled);
+    s_ap_configured = true;
+    return 0;
+}
+
 int32_t gienah_sdk_wifi_connect(
     const uint8_t *ssid_ptr,
     size_t ssid_len,
@@ -619,9 +1124,23 @@ int32_t gienah_sdk_wifi_connect(
     if (enabled != 0) {
         return enabled;
     }
-    /* A new product connection disables the provisioning AP. */
-    if (!wifi_change_mode(STATION_MODE)) {
-        return WIFI_BRIDGE_MODE_FAILED;
+    /* When AP relay is enabled, keep SoftAP + DHCP + lwIP2 NAPT active in
+     * STATIONAP_MODE while connecting STA; otherwise drop back to STATION_MODE. */
+    if (s_relay_enabled) {
+        if (!s_ap_configured || wifi_get_opmode() != STATIONAP_MODE) {
+            int32_t ap_rc = wifi_apply_softap_current();
+            if (ap_rc != 0) {
+                return ap_rc;
+            }
+        } else {
+            (void)wifi_napt_sync(true);
+        }
+    } else {
+        s_ap_configured = false;
+        (void)wifi_napt_sync(false);
+        if (!wifi_change_mode(STATION_MODE)) {
+            return WIFI_BRIDGE_MODE_FAILED;
+        }
     }
     int32_t stopped = wifi_stop_station();
     if (stopped != 0) {
@@ -660,46 +1179,6 @@ int32_t gienah_sdk_wifi_connect(
     return 0;
 }
 
-static bool wifi_setup_portal_address(void) {
-    /* Rust advertises the provisioning URL at 192.168.4.1. Reconcile
-     * current SDK state instead of returning an invented default IP. */
-    struct ip_info desired;
-    memset(&desired, 0, sizeof(desired));
-    desired.ip.addr = 0x0104A8C0u;
-    desired.gw.addr = desired.ip.addr;
-    desired.netmask.addr = 0x00FFFFFFu;
-
-    struct ip_info actual;
-    memset(&actual, 0, sizeof(actual));
-    if (!wifi_get_ip_info(SOFTAP_IF, &actual)) {
-        return false;
-    }
-    if (actual.ip.addr != desired.ip.addr || actual.gw.addr != desired.gw.addr ||
-        actual.netmask.addr != desired.netmask.addr) {
-        if (wifi_softap_dhcps_status() == DHCP_STARTED && !wifi_softap_dhcps_stop()) {
-            return false;
-        }
-        if (!wifi_set_ip_info(SOFTAP_IF, &desired)) {
-            return false;
-        }
-    }
-    if (wifi_softap_dhcps_status() != DHCP_STARTED && !wifi_softap_dhcps_start()) {
-        return false;
-    }
-    return wifi_get_ip_info(SOFTAP_IF, &actual) &&
-           actual.ip.addr == desired.ip.addr && actual.gw.addr == desired.gw.addr &&
-           actual.netmask.addr == desired.netmask.addr;
-}
-
-/* A failed AP configuration must not leave a default/open SDK hotspot.
- * Keep the station interface available for a later product retry. */
-static int32_t wifi_abort_portal(int32_t reason) {
-    if (!wifi_change_mode(STATION_MODE)) {
-        return WIFI_BRIDGE_MODE_FAILED;
-    }
-    return reason;
-}
-
 int32_t gienah_sdk_wifi_start_ap(
     const uint8_t *ssid_ptr,
     size_t ssid_len,
@@ -713,36 +1192,95 @@ int32_t gienah_sdk_wifi_start_ap(
     if (enabled != 0) {
         return enabled;
     }
-    /* Quiesce STA before enabling the portal. Keep its interface for
-     * scans, while background retries cannot defeat provisioning. */
+    /* Quiesce STA before enabling the recovery/setup portal so background
+     * retries cannot hop channels while the user provisions Wi-Fi. */
     int32_t stopped = wifi_stop_station();
     if (stopped != 0) {
         return wifi_abort_portal(stopped);
     }
-    if (!wifi_change_mode(STATIONAP_MODE)) {
+    memset(s_ap_ssid, 0, sizeof(s_ap_ssid));
+    memcpy(s_ap_ssid, ssid_ptr, ssid_len);
+    s_ap_ssid_len = (uint8_t)ssid_len;
+    memset(s_ap_pass, 0, sizeof(s_ap_pass));
+    if (pass_len > 0) {
+        memcpy(s_ap_pass, pass_ptr, pass_len);
+    }
+    s_ap_pass_len = (uint8_t)pass_len;
+    return wifi_apply_softap_current();
+}
+
+int32_t gienah_sdk_wifi_set_relay(uint8_t enabled) {
+    s_relay_enabled = enabled != 0;
+    if (s_relay_enabled) {
+        int32_t sta_ok = wifi_enable_station_without_defaults();
+        if (sta_ok != 0) {
+            return sta_ok;
+        }
+        return wifi_apply_softap_current();
+    }
+    s_ap_configured = false;
+    (void)wifi_napt_sync(false);
+    if ((wifi_get_opmode() & SOFTAP_MODE) && !wifi_change_mode(STATION_MODE)) {
         return WIFI_BRIDGE_MODE_FAILED;
     }
-
-    struct softap_config ap;
-    memset(&ap, 0, sizeof(ap));
-    memcpy(ap.ssid, ssid_ptr, ssid_len);
-    ap.ssid_len = (uint8_t)ssid_len;
-    ap.channel = 6;
-    ap.max_connection = 4;
-    ap.beacon_interval = 100;
-    if (pass_len > 0) {
-        memcpy(ap.password, pass_ptr, pass_len);
-        ap.authmode = AUTH_WPA2_PSK;
-    } else {
-        ap.authmode = AUTH_OPEN;
-    }
-    if (!wifi_softap_set_config_current(&ap)) {
-        return wifi_abort_portal(WIFI_BRIDGE_CONFIG_FAILED);
-    }
-    if (!wifi_setup_portal_address()) {
-        return wifi_abort_portal(WIFI_BRIDGE_IP_FAILED);
-    }
     return 0;
+}
+
+int32_t gienah_sdk_wifi_set_relay_ap(
+    const uint8_t *ssid_ptr,
+    size_t ssid_len,
+    const uint8_t *pass_ptr,
+    size_t pass_len
+) {
+    if (!wifi_credentials_valid(ssid_ptr, ssid_len, pass_ptr, pass_len)) {
+        return WIFI_BRIDGE_INVALID;
+    }
+    memset(s_ap_ssid, 0, sizeof(s_ap_ssid));
+    memcpy(s_ap_ssid, ssid_ptr, ssid_len);
+    s_ap_ssid_len = (uint8_t)ssid_len;
+    memset(s_ap_pass, 0, sizeof(s_ap_pass));
+    if (pass_len > 0) {
+        memcpy(s_ap_pass, pass_ptr, pass_len);
+    }
+    s_ap_pass_len = (uint8_t)pass_len;
+    s_relay_enabled = true;
+    int32_t sta_ok = wifi_enable_station_without_defaults();
+    if (sta_ok != 0) {
+        return sta_ok;
+    }
+    return wifi_apply_softap_current();
+}
+
+void gienah_sdk_wifi_relay_status(CRelayInfo *out) {
+    if (out == NULL) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    out->relay_enabled = s_relay_enabled ? 1 : 0;
+    uint8_t op = wifi_get_opmode();
+    if (s_ap_configured && (op & SOFTAP_MODE)) {
+        struct ip_info ap_ip;
+        memset(&ap_ip, 0, sizeof(ap_ip));
+        if (wifi_get_ip_info(SOFTAP_IF, &ap_ip) && ap_ip.ip.addr != 0) {
+            out->ap_active = 1;
+            uint32_t a = ap_ip.ip.addr;
+            out->ap_ip[0] = (uint8_t)(a & 0xFFu);
+            out->ap_ip[1] = (uint8_t)((a >> 8) & 0xFFu);
+            out->ap_ip[2] = (uint8_t)((a >> 16) & 0xFFu);
+            out->ap_ip[3] = (uint8_t)((a >> 24) & 0xFFu);
+        }
+        out->connected_stations = wifi_softap_get_station_num();
+        out->dhcp_leases = wifi_dhcps_lease_count();
+    }
+    out->napt_active = (out->ap_active && wifi_napt_is_active()) ? 1 : 0;
+    uint32_t d1 = 0;
+    wifi_resolve_ap_dns(&d1, NULL);
+    out->dns_ip[0] = (uint8_t)(d1 & 0xFFu);
+    out->dns_ip[1] = (uint8_t)((d1 >> 8) & 0xFFu);
+    out->dns_ip[2] = (uint8_t)((d1 >> 16) & 0xFFu);
+    out->dns_ip[3] = (uint8_t)((d1 >> 24) & 0xFFu);
+    memcpy(out->ap_ssid, s_ap_ssid, s_ap_ssid_len);
+    out->ap_ssid_len = s_ap_ssid_len;
 }
 
 int32_t gienah_sdk_wifi_disconnect(void) {
@@ -1280,7 +1818,7 @@ static void on_sdk_init_done(void) {
 }
 
 void user_init(void) {
-    system_update_cpu_freq(80);
+    system_update_cpu_freq(160);
     uart_div_modify(0, UART_CLK_FREQ / 115200u);
     os_install_putc1((void *)0);
     system_set_os_print(0);

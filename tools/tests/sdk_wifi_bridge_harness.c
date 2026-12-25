@@ -131,7 +131,7 @@ static bool wifi_station_get_config(struct station_config *cfg) {
     return true;
 }
 static bool wifi_station_connect(void) {
-    assert(mode == STATION_MODE);
+    assert((mode & STATION_MODE) != 0);
     if (!operation_ok(OP_CONNECT)) return false;
     /* Accepted asynchronously. No DHCP address is implied. */
     station_status = STATION_CONNECTING;
@@ -191,6 +191,27 @@ static bool wifi_station_scan(void *config, void (*callback)(void *, STATUS)) {
 }
 static unsigned long millis(void) { return fake_ms; }
 
+#define PORTAL_PRIMARY_IP UINT32_C(0x0104A8C0)
+#define PORTAL_NETMASK    UINT32_C(0x00FFFFFF)
+static uint32_t s_desired_ap_ip = PORTAL_PRIMARY_IP;
+static bool fake_napt_active = false;
+static uint8_t fake_ap_clients = 0;
+static uint8_t fake_dhcp_leases = 0;
+static uint32_t fake_dns_ip = UINT32_C(0x0109A8C0);
+
+static bool wifi_napt_sync(bool enable) {
+    fake_napt_active = enable;
+    return true;
+}
+static bool wifi_napt_is_active(void) { return fake_napt_active; }
+static uint8_t wifi_dhcps_lease_count(void) { return fake_dhcp_leases; }
+static uint8_t wifi_softap_get_station_num(void) { return fake_ap_clients; }
+static void wifi_resolve_ap_dns(uint32_t *d1, uint32_t *d2) {
+    if (d1) *d1 = fake_dns_ip;
+    if (d2) *d2 = UINT32_C(0x050505DF);
+}
+static void wifi_ensure_sta_default_route(void) {}
+
 /* Deliberately provide only the SDK _current setters. Any accidental call
  * to the persistent Wi-Fi credential setters fails compilation. */
 #include "sdk_wifi_section.inc"
@@ -221,6 +242,17 @@ static void reset_fixture(void) {
     scan_callback = NULL;
     fake_ms = 0;
     s_station_requested = false;
+    s_relay_enabled = true;
+    s_ap_configured = false;
+    memcpy(s_ap_ssid, "ESP8266-IoT-Setup\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", 32);
+    s_ap_ssid_len = 17;
+    memcpy(s_ap_pass, "esp82661234", 12);
+    memset(s_ap_pass + 12, 0, sizeof(s_ap_pass) - 12);
+    s_ap_pass_len = 11;
+    s_desired_ap_ip = PORTAL_PRIMARY_IP;
+    fake_napt_active = false;
+    fake_ap_clients = 0;
+    fake_dhcp_leases = 0;
     s_scan_phase = SCAN_IDLE;
     s_scan_cached_n = 0;
     s_scan_total_n = 0;
@@ -311,7 +343,8 @@ static void test_boot_and_credentials(void) {
     assert(mode == NULL_MODE);
 
     assert(gienah_sdk_wifi_connect(full_ssid, sizeof(full_ssid), hex_psk, sizeof(hex_psk)) == 0);
-    assert(mode == STATION_MODE && reconnect_policy && auto_connect == 0);
+    assert(mode == STATIONAP_MODE && reconnect_policy && auto_connect == 0);
+    assert(fake_napt_active && portal_dhcp == DHCP_STARTED && portal_ip.ip.addr == PORTAL_IP);
     assert(calls[OP_CONNECT] == 1 && calls[OP_STA_DHCP_START] == 1);
     assert(station_status == STATION_CONNECTING);
     assert_disconnected();  /* Request acceptance is not DHCP completion. */
@@ -446,7 +479,24 @@ static void test_portal_and_failures(void) {
     assert(current_ap.authmode == AUTH_WPA2_PSK && current_ap.password[63] == 0);
     assert(gienah_sdk_wifi_clear() == 0 && mode == STATIONAP_MODE);
     assert(gienah_sdk_wifi_connect(sample_ssid, SSID_LEN, sample_pass, PASS_LEN) == 0);
-    assert(mode == STATION_MODE);  /* Explicit association stops the portal. */
+    assert(mode == STATIONAP_MODE && fake_napt_active);  /* Relay keeps SoftAP + NAPT active during STA connect. */
+    repair(OP_AP_DHCP_STOP);
+    repair(OP_AP_DHCP_START);
+    assert(gienah_sdk_wifi_set_relay(0) == 0);
+    assert(mode == STATION_MODE && !fake_napt_active);   /* Explicit relay disable drops to STA-only mode. */
+    assert(gienah_sdk_wifi_connect(sample_ssid, SSID_LEN, sample_pass, PASS_LEN) == 0);
+    assert(mode == STATION_MODE && !fake_napt_active);
+    fake_ap_clients = 2;
+    fake_dhcp_leases = 2;
+    assert(gienah_sdk_wifi_set_relay_ap((const uint8_t *)"GienahRelay", 11, (const uint8_t *)"relay1234", 9) == 0);
+    assert(mode == STATIONAP_MODE && fake_napt_active);
+    CRelayInfo rinfo;
+    gienah_sdk_wifi_relay_status(&rinfo);
+    assert(rinfo.relay_enabled == 1 && rinfo.ap_active == 1 && rinfo.napt_active == 1);
+    assert(rinfo.connected_stations == 2 && rinfo.dhcp_leases == 2);
+    assert(rinfo.ap_ip[0] == 192 && rinfo.ap_ip[1] == 168 && rinfo.ap_ip[2] == 4 && rinfo.ap_ip[3] == 1);
+    assert(rinfo.ap_ssid_len == 11 && memcmp(rinfo.ap_ssid, "GienahRelay", 11) == 0);
+    assert(gienah_sdk_wifi_disconnect() == 0);
     assert_disconnected();
 
     enum operation failures[] = {

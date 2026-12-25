@@ -284,7 +284,7 @@ pub fn save_config(cfg: &mut DeviceConfig) -> Result<(), ()> {
     Ok(())
 }
 
-/// Seed only missing fields, preserving settings across application changes.
+/// Seed or refresh explicit board defaults, preserving settings when defaults are empty.
 pub fn seed_defaults(
     default_ssid: &str,
     default_pass: &str,
@@ -293,19 +293,24 @@ pub fn seed_defaults(
 ) {
     if let Ok(mut cfg) = load_or_init_config() {
         let mut dirty = false;
-        if valid_wifi_credentials(default_ssid, default_pass) && cfg.wifi_ssid_str().is_empty() {
+        if valid_wifi_credentials(default_ssid, default_pass)
+            && (cfg.wifi_ssid_str() != default_ssid || cfg.wifi_pass_str() != default_pass)
+        {
             cfg.set_wifi_credentials(default_ssid, default_pass);
             dirty = true;
         }
         #[cfg(feature = "mqtt")]
-        if !default_mqtt_host.is_empty() && cfg.mqtt_host_str().is_empty() {
-            cfg.set_mqtt_host(default_mqtt_host);
-            cfg.mqtt_port = if default_mqtt_port == 0 {
+        if !default_mqtt_host.is_empty() {
+            let port = if default_mqtt_port == 0 {
                 1883
             } else {
                 default_mqtt_port
             };
-            dirty = true;
+            if cfg.mqtt_host_str() != default_mqtt_host || cfg.mqtt_port != port {
+                cfg.set_mqtt_host(default_mqtt_host);
+                cfg.mqtt_port = port;
+                dirty = true;
+            }
         }
         #[cfg(not(feature = "mqtt"))]
         let _ = (default_mqtt_host, default_mqtt_port);

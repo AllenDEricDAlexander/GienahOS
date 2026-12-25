@@ -39,7 +39,8 @@ use gienah_os::{console, device, kinfo};
 pub const BOARD_LED_PIN: u8 = 2; // NodeMCU D4 / ESP-12F Blue LED (active-low)
 pub const I2C_SDA_PIN: u8 = 4; // NodeMCU D2
 pub const I2C_SCL_PIN: u8 = 5; // NodeMCU D1
-pub const CPU_HZ: u32 = 80_000_000;
+pub const CPU_HZ: u32 = 160_000_000;
+pub const UART_APB_HZ: u32 = 80_000_000;
 pub const CONSOLE_BAUD: u32 = 115_200;
 
 #[global_allocator]
@@ -66,6 +67,20 @@ struct CScanApItem {
     authmode: u8,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CRelayInfo {
+    relay_enabled: u8,
+    ap_active: u8,
+    napt_active: u8,
+    connected_stations: u8,
+    dhcp_leases: u8,
+    ap_ip: [u8; 4],
+    dns_ip: [u8; 4],
+    ap_ssid: [u8; 32],
+    ap_ssid_len: u8,
+}
+
 extern "C" {
     fn gienah_sdk_wifi_status(out: *mut CStationInfo);
     fn gienah_sdk_wifi_connect(
@@ -82,6 +97,14 @@ extern "C" {
     ) -> i32;
     fn gienah_sdk_wifi_clear() -> i32;
     fn gienah_sdk_wifi_disconnect() -> i32;
+    fn gienah_sdk_wifi_set_relay(enabled: u8) -> i32;
+    fn gienah_sdk_wifi_set_relay_ap(
+        ssid_ptr: *const u8,
+        ssid_len: usize,
+        pass_ptr: *const u8,
+        pass_len: usize,
+    ) -> i32;
+    fn gienah_sdk_wifi_relay_status(out: *mut CRelayInfo);
     fn gienah_sdk_wifi_scan(max_items: usize, out_total: *mut usize) -> usize;
     fn gienah_sdk_scan_item(index: usize, out: *mut CScanApItem) -> i32;
 
@@ -421,7 +444,7 @@ impl SystemControl for OnboardSdkSysControl {
     }
 
     fn cpu_freq_mhz(&self) -> u16 {
-        80
+        160
     }
 
     fn reset_reason(&self) -> &'static str {
@@ -531,6 +554,113 @@ fn cmd_chip(_args: &str, out: &mut dyn Write) {
     );
 }
 
+#[cfg(feature = "shell")]
+fn split_word(s: &str) -> (&str, &str) {
+    let s = s.trim();
+    match s.find(' ') {
+        Some(i) => (&s[..i], s[i + 1..].trim()),
+        None => (s, ""),
+    }
+}
+
+#[cfg(feature = "shell")]
+fn relay_snapshot() -> CRelayInfo {
+    let mut info = CRelayInfo {
+        relay_enabled: 0,
+        ap_active: 0,
+        napt_active: 0,
+        connected_stations: 0,
+        dhcp_leases: 0,
+        ap_ip: [0; 4],
+        dns_ip: [0; 4],
+        ap_ssid: [0; 32],
+        ap_ssid_len: 0,
+    };
+    unsafe {
+        gienah_sdk_wifi_relay_status(&mut info);
+    }
+    info
+}
+
+#[cfg(feature = "shell")]
+fn cmd_relay(args: &str, out: &mut dyn Write) {
+    let (sub, rest) = split_word(args);
+    match sub {
+        "" | "status" => {
+            let r = relay_snapshot();
+            let sl = (r.ap_ssid_len as usize).min(32);
+            let ssid = core::str::from_utf8(&r.ap_ssid[..sl]).unwrap_or("");
+            let _ = writeln!(
+                out,
+                "Wi-Fi Relay: enabled={} ap={} napt={}",
+                r.relay_enabled != 0,
+                if r.ap_active != 0 { "ONLINE" } else { "OFF" },
+                if r.napt_active != 0 { "ACTIVE" } else { "OFF" }
+            );
+            let _ = writeln!(
+                out,
+                "  Hotspot : ssid='{}' ip={}.{}.{}.{}/24 clients={} leases={} dns={}.{}.{}.{}",
+                ssid,
+                r.ap_ip[0],
+                r.ap_ip[1],
+                r.ap_ip[2],
+                r.ap_ip[3],
+                r.connected_stations,
+                r.dhcp_leases,
+                r.dns_ip[0],
+                r.dns_ip[1],
+                r.dns_ip[2],
+                r.dns_ip[3]
+            );
+        }
+        "on" => {
+            if unsafe { gienah_sdk_wifi_set_relay(1) } == 0 {
+                let r = relay_snapshot();
+                let sl = (r.ap_ssid_len as usize).min(32);
+                let ssid = core::str::from_utf8(&r.ap_ssid[..sl]).unwrap_or("");
+                let _ = writeln!(
+                    out,
+                    "Wi-Fi NAPT relay enabled: '{}' @ {}.{}.{}.{}/24",
+                    ssid, r.ap_ip[0], r.ap_ip[1], r.ap_ip[2], r.ap_ip[3]
+                );
+            } else {
+                let _ = writeln!(out, "Failed to enable Wi-Fi relay");
+            }
+        }
+        "off" => {
+            if unsafe { gienah_sdk_wifi_set_relay(0) } == 0 {
+                let _ = writeln!(out, "Wi-Fi NAPT relay disabled (STA-only mode)");
+            } else {
+                let _ = writeln!(out, "Failed to disable Wi-Fi relay");
+            }
+        }
+        "ap" => {
+            let (ssid, pass) = split_word(rest);
+            if ssid.is_empty() {
+                let _ = writeln!(out, "Usage: relay ap <ssid> [password_8_to_63_chars]");
+                return;
+            }
+            let rc = unsafe {
+                gienah_sdk_wifi_set_relay_ap(ssid.as_ptr(), ssid.len(), pass.as_ptr(), pass.len())
+            };
+            if rc == 0 {
+                let _ = writeln!(out, "Relay hotspot updated: ssid='{}'", ssid);
+            } else {
+                let _ = writeln!(
+                    out,
+                    "Invalid AP credentials or mode error (password must be empty or 8..63 ASCII chars)"
+                );
+            }
+        }
+        _ => {
+            let _ = writeln!(
+                out,
+                "Usage: relay [status | on | off | ap <ssid> [password]]"
+            );
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn gienah_rust_init() {
     for (pin, owner) in [
@@ -543,7 +673,7 @@ pub extern "C" fn gienah_rust_init() {
     ] {
         reserve_pin(pin, owner).expect("conflicting board pin");
     }
-    let uart = Uart0::init(CPU_HZ, CONSOLE_BAUD);
+    let uart = Uart0::init(UART_APB_HZ, CONSOLE_BAUD);
     let console_ref: &'static mut Uart0 = unsafe {
         *BOARD_UART0.0.get() = uart;
         &mut *BOARD_UART0.0.get()
@@ -569,7 +699,7 @@ pub extern "C" fn gienah_rust_init() {
         let i2c_ref = (*BOARD_I2C.0.get()).write(SoftI2c::new(
             Esp8266OpenDrainPin::new(I2C_SDA_PIN),
             Esp8266OpenDrainPin::new(I2C_SCL_PIN),
-            40,
+            80,
         ));
         device::register_i2c_named("i2c0", "soft-i2c(SDA=IO4,SCL=IO5)", i2c_ref)
             .expect("register i2c0");
@@ -612,6 +742,13 @@ pub extern "C" fn gienah_rust_init() {
         "Show ESP8266 OTP ChipID, MAC & lwIP free DRAM",
         cmd_chip,
     );
+    #[cfg(feature = "shell")]
+    let _ = shell::register_command_with_secret(
+        "relay",
+        "Control Wi-Fi AP & lwIP2 NAPT relay (status/on/off/ap)",
+        cmd_relay,
+        |prefix| shell::secret_after_subcommand(prefix, b"ap", 1),
+    );
 
     #[cfg(feature = "shell")]
     gienah_os::runtime::diagnostics().expect("system commands");
@@ -647,8 +784,20 @@ pub extern "C" fn gienah_rust_tick(now_ms: u32) {
                 .unwrap_or_else(|_| WifiStationStatus::disconnected());
             let (mqtt_ok, led_mode, visits) =
                 iot::with_iot_state(|s| (s.mqtt_connected, s.led.state_name(), s.page_visits));
+            let mut relay = CRelayInfo {
+                relay_enabled: 0,
+                ap_active: 0,
+                napt_active: 0,
+                connected_stations: 0,
+                dhcp_leases: 0,
+                ap_ip: [0; 4],
+                dns_ip: [0; 4],
+                ap_ssid: [0; 32],
+                ap_ssid_len: 0,
+            };
+            gienah_sdk_wifi_relay_status(&mut relay);
             kinfo!(
-                "up={}s | wifi={}({}.{}.{}.{}, {}dBm) | mqtt={} | led={} | visits={} | dram_free={}B",
+                "up={}s | wifi={}({}.{}.{}.{}, {}dBm) | relay={}({} clients) | mqtt={} | led={} | visits={} | dram_free={}B",
                 now_ms / 1000,
                 if st.connected { "UP" } else { "WAIT" },
                 st.ip[0],
@@ -656,6 +805,8 @@ pub extern "C" fn gienah_rust_tick(now_ms: u32) {
                 st.ip[2],
                 st.ip[3],
                 st.rssi,
+                if relay.napt_active != 0 { "NAPT" } else if relay.ap_active != 0 { "AP" } else { "OFF" },
+                relay.connected_stations,
                 if mqtt_ok { "ONLINE" } else { "WAIT" },
                 led_mode,
                 visits,

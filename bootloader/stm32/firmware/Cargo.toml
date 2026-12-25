@@ -1,0 +1,27 @@
+[package]
+name = "gienah-bootloader-stm32-firmware"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Independent STM32 bootloader and QEMU trial applications"
+
+[features]
+default = []
+qemu = ["gienah-bootloader-stm32/qemu"]
+sample-a = ["qemu"]
+sample-b = ["qemu"]
+sample-fail = ["sample-b"]
+
+[dependencies]
+gienah-bootloader-stm32 = { path = ".." }
+cortex-m = "0.7"
+cortex-m-rt = { version = "0.7", features = ["set-vtor"] }
+
+[[bin]]
+name = "gienah-boot-stm32"
+path = "src/bin/loader.rs"
+
+[[bin]]
+name = "gienah-boot-sample"
+path = "src/bin/sample.rs"
+required-features = ["qemu"]

@@ -1,0 +1,25 @@
+[package]
+name = "gienah-bootloader-stm32"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Cortex-M3 flash image loader and boot confirmation adapter"
+
+[workspace]
+resolver = "2"
+members = ["firmware"]
+
+[features]
+default = []
+qemu = []
+
+[dependencies]
+gienah-bootloader = { path = "../common" }
+cortex-m = "0.7"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = 1

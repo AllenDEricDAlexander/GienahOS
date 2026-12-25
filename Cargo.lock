@@ -182,6 +182,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "gienah-bootloader"
+version = "0.1.0"
+
+[[package]]
 name = "gienah-hal"
 version = "0.1.0"
 

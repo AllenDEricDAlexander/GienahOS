@@ -1,0 +1,13 @@
+[package]
+name = "gienah-bootloader-esp8266-firmware"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Independent QEMU Xtensa LX106 second-stage bootloader"
+
+[dependencies]
+gienah-bootloader-esp8266 = { path = "..", features = ["qemu"] }
+
+[[bin]]
+name = "gienah-boot-esp8266"
+path = "src/main.rs"

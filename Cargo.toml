@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "bootloader/common",
     "hal/gienah-hal",
     "hal/stm32f1-hal",
     "kernel",
@@ -9,6 +10,7 @@ members = [
 ]
 # Host-native crates checked/tested by default when running `cargo check` or `cargo test` on macOS/Linux.
 default-members = [
+    "bootloader/common",
     "hal/gienah-hal",
     "kernel",
     "os",
@@ -16,6 +18,8 @@ default-members = [
 # ESP8266 crates build with the pinned `esp` (Rust 1.80.0.0) Xtensa toolchain,
 # maintaining a v3 Cargo.lock while sharing `gienah-hal`, `gienah-kernel`, and `gienah-os` via path dependencies.
 exclude = [
+    "bootloader/stm32",
+    "bootloader/esp8266",
     "hal/esp8266-hal",
     "boards/esp8266-nodemcu",
     "boards/esp8266-onboard-wifi",

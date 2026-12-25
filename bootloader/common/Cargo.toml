@@ -1,0 +1,9 @@
+[package]
+name = "gienah-bootloader"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Image validation, persistent boot selection and trial rollback for GienahOS"
+
+[lib]
+path = "src/lib.rs"

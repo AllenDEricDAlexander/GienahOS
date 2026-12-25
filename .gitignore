@@ -8,3 +8,7 @@
 .env.*
 *.bin
 *.elf
+
+__pycache__/
+/bootloader/stm32/target/
+/bootloader/esp8266/target/

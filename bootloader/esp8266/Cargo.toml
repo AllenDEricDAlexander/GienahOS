@@ -1,0 +1,24 @@
+[package]
+name = "gienah-bootloader-esp8266"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Xtensa LX106 QEMU boot selection and application confirmation"
+
+[workspace]
+resolver = "2"
+members = ["firmware"]
+
+[features]
+default = []
+qemu = []
+
+[dependencies]
+gienah-bootloader = { path = "../common" }
+
+[profile.release]
+opt-level = "s"
+debug = 1
+lto = true
+codegen-units = 1
+panic = "abort"

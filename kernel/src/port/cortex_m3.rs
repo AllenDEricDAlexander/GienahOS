@@ -53,6 +53,10 @@ pub struct CortexMContextFrame {
 #[derive(Clone, Copy)]
 pub struct CriticalToken(#[allow(dead_code)] u32);
 
+/// # Safety
+/// The range must be one exclusive, writable task stack with space for
+/// the architecture's saved frame, alignment padding and guard band.
+/// The entry argument must remain valid until consumed by the task.
 pub unsafe fn init_task_stack(
     _stack_bottom: *mut u8,
     stack_top: *mut u8,
@@ -121,6 +125,34 @@ pub fn exit_critical(token: CriticalToken) {
 #[inline]
 pub fn exit_critical(_token: CriticalToken) {}
 
+#[inline]
+pub fn in_interrupt() -> bool {
+    #[cfg(target_arch = "arm")]
+    unsafe {
+        let ipsr: u32;
+        core::arch::asm!("mrs {}, IPSR", out(reg) ipsr, options(nomem, nostack, preserves_flags));
+        ipsr != 0
+    }
+    #[cfg(not(target_arch = "arm"))]
+    {
+        false
+    }
+}
+
+#[inline]
+pub fn interrupts_enabled() -> bool {
+    #[cfg(target_arch = "arm")]
+    unsafe {
+        let primask: u32;
+        core::arch::asm!("mrs {}, PRIMASK", out(reg) primask, options(nomem, nostack, preserves_flags));
+        primask & 1 == 0
+    }
+    #[cfg(not(target_arch = "arm"))]
+    {
+        true
+    }
+}
+
 /// Pend `PendSV` for deferred context switching.
 #[inline]
 pub fn request_yield() {
@@ -162,6 +194,9 @@ pub unsafe extern "C" fn SysTick() {
 
 /// Configure `PendSV`/`SysTick` priorities, arm `SysTick`, load `first_sp` into `PSP`,
 /// and launch the first task via `SVC 0`.
+/// # Safety
+/// Only the scheduler may transfer control here, once, after installing
+/// the first valid saved task context and the board's interrupt handlers.
 pub unsafe fn start_first_task(first_sp: *mut u8, cpu_hz: u32, tick_hz: u32) -> ! {
     #[cfg(target_arch = "arm")]
     {

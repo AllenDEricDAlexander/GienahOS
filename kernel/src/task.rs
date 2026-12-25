@@ -1,22 +1,46 @@
 //! Task Control Block (TCB), task states, handles, and stack watermark inspection.
 
-use core::ptr;
+use core::{fmt, num::NonZeroU64, ptr};
 
 use crate::config::{MAX_PRIORITIES, STACK_CANARY_WORD, STACK_FILL_BYTE};
 
 /// Lightweight handle identifying a spawned task (`TaskHandle_t` in FreeRTOS).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct TaskId {
-    pub(crate) slot: u8,
-    pub(crate) generation: u16,
-}
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TaskId(NonZeroU64);
 
 impl TaskId {
+    pub(crate) const MAX_GENERATION: u64 = u64::MAX >> 8;
+
+    pub(crate) fn new(slot: u8, generation: u64) -> Self {
+        debug_assert!(generation > 0 && generation <= Self::MAX_GENERATION);
+        Self(
+            NonZeroU64::new((generation << 8) | u64::from(slot))
+                .expect("task generation must be nonzero"),
+        )
+    }
+
     #[inline]
     pub const fn slot_index(self) -> usize {
-        self.slot as usize
+        (self.0.get() & 0xff) as usize
+    }
+
+    #[inline]
+    pub const fn generation(self) -> u64 {
+        self.0.get() >> 8
     }
 }
+
+impl fmt::Debug for TaskId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TaskId")
+            .field("slot", &self.slot_index())
+            .field("generation", &self.generation())
+            .finish()
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<Option<TaskId>>() == 8);
 
 /// Scheduling priority (`0` = Idle, `MAX_PRIORITIES - 1` = highest real-time priority).
 pub type Priority = u8;
@@ -35,7 +59,7 @@ pub enum Timeout {
 impl Timeout {
     #[inline]
     pub const fn from_ms(ms: u32) -> Self {
-        let ticks = ((ms as u64 * crate::config::TICK_RATE_HZ as u64) + 999) / 1000;
+        let ticks = (ms as u64 * crate::config::TICK_RATE_HZ as u64).div_ceil(1000);
         Self::Ticks(ticks as u32)
     }
 }
@@ -45,7 +69,7 @@ impl Timeout {
 pub enum KernelError {
     /// Maximum number of tasks or timers reached.
     NoFreeSlots,
-    /// Priority value >= `MAX_PRIORITIES`.
+    /// Priority is zero (reserved for Idle) or >= `MAX_PRIORITIES`.
     InvalidPriority,
     /// Stack size is too small to hold architectural context frame + canary.
     StackTooSmall,
@@ -91,6 +115,25 @@ pub struct TaskInfo {
     pub run_ticks: u32,
 }
 
+/// Lightweight aggregate of scheduler and task stack usage, excluding heap
+/// allocator metadata. Terminated tasks still awaiting reclamation occupy
+/// slots and stack space until the reaper runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TaskResourceStats {
+    pub max_tasks: usize,
+    pub active_tasks: usize,
+    pub ready_tasks: usize,
+    pub running_tasks: usize,
+    pub blocked_tasks: usize,
+    pub suspended_tasks: usize,
+    pub terminated_tasks: usize,
+    pub static_stack_bytes: usize,
+    pub dynamic_stack_bytes: usize,
+    pub peak_tasks: usize,
+    pub peak_stack_bytes: usize,
+    pub reaped_tasks: u32,
+}
+
 /// Internal Task Control Block (`tskTCB`).
 pub(crate) struct TaskControlBlock {
     /// Saved top-of-stack pointer (`pxTopOfStack`) — MUST remain readily accessible for context switch.
@@ -103,7 +146,7 @@ pub(crate) struct TaskControlBlock {
     pub state: TaskState,
     pub base_priority: Priority,
     pub effective_priority: Priority,
-    pub generation: u16,
+    pub generation: u64,
     /// Remaining ticks in the current round-robin time slice.
     pub time_slice_remaining: u32,
     /// Cumulative ticks during which this task was active.
@@ -111,6 +154,14 @@ pub(crate) struct TaskControlBlock {
     /// Entry function & opaque user pointer for the C-ABI task trampoline.
     pub entry_fn: Option<fn(*mut ())>,
     pub entry_arg: *mut (),
+    /// Identity of the current wait queue. For a ready/running/suspended
+    /// task, a nonzero value may be a mutex handoff that the task has not
+    /// consumed yet. This value is compared only, never dereferenced.
+    pub wait_queue: usize,
+    /// Mutex owner receiving this task's priority donation, if any.
+    pub wait_owner: Option<TaskId>,
+    /// Number of raw mutexes still owned by this task.
+    pub owned_mutexes: u16,
 }
 
 impl TaskControlBlock {
@@ -129,12 +180,15 @@ impl TaskControlBlock {
             run_ticks: 0,
             entry_fn: None,
             entry_arg: ptr::null_mut(),
+            wait_queue: 0,
+            wait_owner: None,
+            owned_mutexes: 0,
         }
     }
 
     #[inline]
     pub fn validate_priority(prio: Priority) -> Result<(), KernelError> {
-        if (prio as usize) < MAX_PRIORITIES {
+        if prio != 0 && (prio as usize) < MAX_PRIORITIES {
             Ok(())
         } else {
             Err(KernelError::InvalidPriority)

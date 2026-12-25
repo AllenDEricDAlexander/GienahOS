@@ -41,20 +41,34 @@ pub struct HeapStats {
     pub active_allocations: usize,
 }
 
+/// Additional resource diagnostics without changing the existing HeapStats
+/// layout or charging a per-allocation owner record to small MCUs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeapDiagnostics {
+    pub stats: HeapStats,
+    pub free_blocks: usize,
+    pub failed_allocations: usize,
+    pub peak_active_allocations: usize,
+}
+
 /// Core coalescing heap implementation operating over a caller-supplied byte buffer.
 pub struct HeapCore {
     initialized: bool,
+    arena_start: usize,
     head: BlockHeader,
     total_bytes: usize,
     free_bytes: usize,
     min_ever_free_bytes: usize,
     active_allocations: usize,
+    failed_allocations: usize,
+    peak_active_allocations: usize,
 }
 
 impl HeapCore {
     pub const fn uninit() -> Self {
         Self {
             initialized: false,
+            arena_start: 0,
             head: BlockHeader {
                 size: 0,
                 next_free: ptr::null_mut(),
@@ -63,6 +77,8 @@ impl HeapCore {
             free_bytes: 0,
             min_ever_free_bytes: 0,
             active_allocations: 0,
+            failed_allocations: 0,
+            peak_active_allocations: 0,
         }
     }
 
@@ -85,10 +101,13 @@ impl HeapCore {
 
         self.head.size = 0;
         self.head.next_free = first;
+        self.arena_start = start;
         self.total_bytes = usable;
         self.free_bytes = usable;
         self.min_ever_free_bytes = usable;
         self.active_allocations = 0;
+        self.failed_allocations = 0;
+        self.peak_active_allocations = 0;
         self.initialized = true;
     }
 
@@ -98,10 +117,16 @@ impl HeapCore {
     }
 
     pub fn stats(&self) -> HeapStats {
+        self.diagnostics().stats
+    }
+
+    pub fn diagnostics(&self) -> HeapDiagnostics {
         let mut max_raw_block = 0usize;
+        let mut free_blocks = 0usize;
         let mut curr = self.head.next_free;
         unsafe {
             while !curr.is_null() {
+                free_blocks += 1;
                 if (*curr).size > max_raw_block {
                     max_raw_block = (*curr).size;
                 }
@@ -114,19 +139,40 @@ impl HeapCore {
             let ratio = ((max_raw_block as u64) * 100) / (self.free_bytes as u64);
             (100u64.saturating_sub(ratio)).min(100) as u8
         };
-        HeapStats {
-            total_bytes: self.total_bytes,
-            free_bytes: self.free_bytes,
-            used_bytes: self.total_bytes.saturating_sub(self.free_bytes),
-            min_ever_free_bytes: self.min_ever_free_bytes,
-            max_free_block_bytes: max_raw_block.saturating_sub(HEADER_SIZE),
-            fragmentation_pct: frag,
-            active_allocations: self.active_allocations,
+        HeapDiagnostics {
+            stats: HeapStats {
+                total_bytes: self.total_bytes,
+                free_bytes: self.free_bytes,
+                used_bytes: self.total_bytes.saturating_sub(self.free_bytes),
+                min_ever_free_bytes: self.min_ever_free_bytes,
+                max_free_block_bytes: max_raw_block.saturating_sub(HEADER_SIZE),
+                fragmentation_pct: frag,
+                active_allocations: self.active_allocations,
+            },
+            free_blocks,
+            failed_allocations: self.failed_allocations,
+            peak_active_allocations: self.peak_active_allocations,
         }
     }
 
     /// Allocate memory matching `layout`, returning a non-null pointer on success.
+    ///
+    /// # Safety
+    /// After initialization the arena must remain valid and under this
+    /// allocator's exclusive management. Keep it at a stable address while
+    /// any returned allocation is live.
     pub unsafe fn alloc(&mut self, layout: Layout) -> Option<NonNull<u8>> {
+        let allocated = self.alloc_inner(layout);
+        if allocated.is_some() {
+            self.peak_active_allocations =
+                self.peak_active_allocations.max(self.active_allocations);
+        } else {
+            self.failed_allocations = self.failed_allocations.saturating_add(1);
+        }
+        allocated
+    }
+
+    unsafe fn alloc_inner(&mut self, layout: Layout) -> Option<NonNull<u8>> {
         if !self.initialized || layout.size() == 0 {
             return None;
         }
@@ -141,23 +187,24 @@ impl HeapCore {
             let block_size = (*curr).size;
             let block_end = block_start + block_size;
 
-            // Reserve space for a back-pointer right before the aligned user pointer
-            // when alignment > MIN_ALIGN, or directly after BlockHeader when align == MIN_ALIGN.
+            // The block header always lives immediately before the user pointer.
             let min_user_addr = block_start + HEADER_SIZE;
-            let aligned_user_addr = align_up(min_user_addr, align);
+            let aligned_user_addr = min_user_addr.checked_add(align - 1)? & !(align - 1);
             let actual_header_addr = aligned_user_addr - HEADER_SIZE;
             let front_gap = actual_header_addr - block_start;
 
             // If alignment created a small front gap that cannot form a standalone free block,
             // push aligned_user_addr forward by `align` until front_gap == 0 or >= MIN_BLOCK_SIZE.
-            let (aligned_user, header_addr, gap) =
-                if front_gap != 0 && front_gap < MIN_BLOCK_SIZE {
-                    let bumped = align_up(min_user_addr + MIN_BLOCK_SIZE, align);
-                    let hdr = bumped - HEADER_SIZE;
-                    (bumped, hdr, hdr - block_start)
-                } else {
-                    (aligned_user_addr, actual_header_addr, front_gap)
-                };
+            let (aligned_user, header_addr, gap) = if front_gap != 0 && front_gap < MIN_BLOCK_SIZE {
+                let bumped = min_user_addr
+                    .checked_add(MIN_BLOCK_SIZE)?
+                    .checked_add(align - 1)?
+                    & !(align - 1);
+                let hdr = bumped - HEADER_SIZE;
+                (bumped, hdr, hdr - block_start)
+            } else {
+                (aligned_user_addr, actual_header_addr, front_gap)
+            };
 
             let needed_end = aligned_user.checked_add(payload_size)?;
             if needed_end <= block_end {
@@ -210,6 +257,10 @@ impl HeapCore {
     }
 
     /// Free a block previously returned by `alloc`, coalescing with adjacent free blocks.
+    ///
+    /// # Safety
+    /// Pass exactly one live pointer previously returned by this heap.
+    /// The payload may no longer be accessed after the call.
     pub unsafe fn dealloc(&mut self, ptr: NonNull<u8>) {
         let user_addr = ptr.as_ptr() as usize;
         let block = (user_addr - HEADER_SIZE) as *mut BlockHeader;
@@ -265,41 +316,70 @@ impl<const N: usize> GienahHeap<N> {
         }
     }
 
+    /// Keep the mutable allocator reference scoped to the critical section.
+    /// The closure cannot return a reference into HeapCore.
     #[inline]
-    unsafe fn ensure_init(&self) -> &mut HeapCore {
-        let core = &mut *self.core.get();
-        if !core.is_initialized() {
-            let buf = (*self.arena.get()).0.as_mut_ptr();
-            core.init(buf, N);
-        }
-        core
+    fn with_core<R>(&self, f: impl FnOnce(&mut HeapCore) -> R) -> R {
+        port::with_critical_section(|| unsafe {
+            let core = &mut *self.core.get();
+            // Form no reference covering live allocations or a running task's
+            // stack. AlignedArena is repr(C) with the byte array at offset zero.
+            let buf = self.arena.get().cast::<u8>();
+            if !core.is_initialized() {
+                core.init(buf, N);
+            } else if core.arena_start != buf as usize {
+                // A local GienahHeap is movable before the first
+                // allocation or after returning every allocation. Never
+                // traverse free-list pointers into its old location.
+                assert_eq!(
+                    core.active_allocations, 0,
+                    "cannot move a heap with active allocations"
+                );
+                let failed = core.failed_allocations;
+                let peak = core.peak_active_allocations;
+                let min_free = core.min_ever_free_bytes;
+                core.init(buf, N);
+                core.failed_allocations = failed;
+                core.peak_active_allocations = peak;
+                core.min_ever_free_bytes = min_free;
+            }
+            f(core)
+        })
     }
 
     /// Explicitly initialize the heap before starting the scheduler.
     pub fn init(&self) {
-        port::with_critical_section(|| unsafe {
-            let _ = self.ensure_init();
-        });
+        self.with_core(|_| {});
     }
 
     /// Query current heap usage and historical low-water mark.
     pub fn stats(&self) -> HeapStats {
-        port::with_critical_section(|| unsafe { self.ensure_init().stats() })
+        self.with_core(|core| core.stats())
+    }
+
+    /// Snapshot allocator counters and free-list usage in one critical section.
+    pub fn diagnostics(&self) -> HeapDiagnostics {
+        self.with_core(|core| core.diagnostics())
     }
 
     /// Allocate memory directly from this heap instance.
     pub fn allocate(&self, layout: Layout) -> Option<NonNull<u8>> {
-        port::with_critical_section(|| unsafe { self.ensure_init().alloc(layout) })
+        self.with_core(|core| unsafe { core.alloc(layout) })
     }
 
     /// Deallocate memory directly back to this heap instance.
     ///
     /// # Safety
-    /// `ptr` must have been allocated from this `GienahHeap` instance.
+    /// `ptr` must have been allocated from this `GienahHeap` instance, which
+    /// must remain at its original address until all allocations are freed.
     pub unsafe fn deallocate(&self, ptr: NonNull<u8>) {
-        port::with_critical_section(|| {
-            self.ensure_init().dealloc(ptr);
-        });
+        self.with_core(|core| core.dealloc(ptr));
+    }
+}
+
+impl<const N: usize> Default for GienahHeap<N> {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

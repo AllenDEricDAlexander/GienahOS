@@ -1,13 +1,11 @@
-//! # `gienah-kernel` — Pure Microkernel Core of GienahOS
+//! GienahOS single-core preemptive real-time kernel.
 //!
-//! Strictly minimal, zero-dependency real-time microkernel providing ONLY core mechanisms:
-//! - **Arch Portable Layer** (`port`: `xtensa-lx106`, `cortex-m3`, `host-mock`)
-//! - **O(1) Preemptive Priority + Round-Robin Scheduler** (`scheduler`, `task`)
-//! - **Core IPC & Synchronization** (`sync`: `Queue`, `Semaphore`, Priority-Inheriting `Mutex`)
-//! - **Coalescing `heap_4` Dynamic Memory Allocator** (`heap`)
+//! The port supplies IRQ masking, context switches and the tick. Ready tasks
+//! use priority queues with time slicing among peers. Tasks share one address
+//! space and use statically allocated IPC objects or a coalescing heap.
 //!
-//! Higher-level OS services (Console/Logging, Interactive Shell, Software Timers, EventGroups)
-//! live in the chip-agnostic `gienah-os` crate layered above `gienah-kernel` and `gienah-hal`.
+//! Device management, timers and events live in gienah-os-core. Optional
+//! software services such as the interactive shell live in gienah-service.
 
 #![cfg_attr(not(test), no_std)]
 #![cfg_attr(target_arch = "xtensa", feature(asm_experimental_arch))]
@@ -22,19 +20,22 @@ pub mod scheduler;
 pub mod sync;
 pub mod task;
 
-pub use heap::{GienahHeap, HeapStats, SystemHeapProxy, SYSTEM_HEAP};
-#[cfg(feature = "alloc")]
-pub use scheduler::{spawn, spawn_closure};
+pub use heap::{GienahHeap, HeapDiagnostics, HeapStats, SystemHeapProxy, SYSTEM_HEAP};
+#[cfg(any(feature = "sdk-hosted", feature = "std-mock", test))]
+pub use scheduler::advance_external_ticks;
 pub use scheduler::{
     context_switch_count, current_task_id, delay_ms, delay_ticks, delay_until, exit_current_task,
     list_tasks, resume, resume_scheduler, set_external_tick_count, set_idle_hook,
-    set_stack_overflow_hook, set_task_priority, set_tick_hook, spawn_static, start_scheduler,
-    suspend, suspend_scheduler, task_info, tick_count, yield_now,
+    set_idle_wait_hook, set_stack_overflow_hook, set_task_priority, set_tick_hook, spawn_static,
+    start_scheduler, suspend, suspend_scheduler, task_info, task_resource_stats, tick_count,
+    try_exit_current_task, yield_now,
 };
+#[cfg(feature = "alloc")]
+pub use scheduler::{spawn, spawn_closure};
 pub use sync::mutex::{Mutex, MutexGuard, RawMutex};
 pub use sync::queue::Queue;
 pub use sync::semaphore::{BinarySemaphore, CountingSemaphore};
-pub use task::{KernelError, Priority, TaskId, TaskInfo, TaskState, Timeout};
+pub use task::{KernelError, Priority, TaskId, TaskInfo, TaskResourceStats, TaskState, Timeout};
 
 #[cfg(test)]
 mod tests {
@@ -45,9 +46,9 @@ mod tests {
 
     static TEST_LOCK: StdMutex<()> = StdMutex::new(());
 
-    struct KernelTestGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+    pub(crate) struct KernelTestGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
 
-    fn setup_kernel() -> KernelTestGuard {
+    pub(crate) fn setup_kernel() -> KernelTestGuard {
         let guard = TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -55,7 +56,7 @@ mod tests {
         KernelTestGuard(guard)
     }
 
-    fn dummy_task(_arg: *mut ()) {}
+    pub(crate) fn dummy_task(_arg: *mut ()) {}
 
     #[test]
     fn heap_alloc_dealloc_and_full_coalescing() {
@@ -90,6 +91,57 @@ mod tests {
         let p_big = heap.allocate(big).expect("coalesced full-arena allocation");
         unsafe { heap.deallocate(p_big) };
         assert_eq!(heap.stats().free_bytes, initial.total_bytes);
+    }
+
+    #[test]
+    fn heap_diagnostics_track_failures_peak_and_free_blocks() {
+        let heap: GienahHeap<1024> = GienahHeap::new();
+        let layout = Layout::from_size_align(96, 32).unwrap();
+        let a = heap.allocate(layout).unwrap();
+        let b = heap.allocate(layout).unwrap();
+        assert!(heap
+            .allocate(Layout::from_size_align(2048, 16).unwrap())
+            .is_none());
+        let used = heap.diagnostics();
+        assert_eq!(used.failed_allocations, 1);
+        assert_eq!(used.peak_active_allocations, 2);
+        unsafe {
+            heap.deallocate(a);
+            heap.deallocate(b);
+        }
+        let free = heap.diagnostics();
+        assert_eq!(free.free_blocks, 1);
+        assert_eq!(free.stats.total_bytes, free.stats.free_bytes);
+        assert_eq!(free.peak_active_allocations, 2);
+        assert_eq!(free.failed_allocations, 1);
+    }
+
+    #[test]
+    fn host_critical_sections_serialize_concurrent_heap_requests() {
+        let heap: GienahHeap<8192> = GienahHeap::new();
+        let initial = heap.stats();
+        std::thread::scope(|scope| {
+            let heap = &heap;
+            for value in 1..=4u8 {
+                scope.spawn(move || {
+                    for _ in 0..1000 {
+                        let layout = Layout::from_size_align(80, 16).unwrap();
+                        let p = heap.allocate(layout).unwrap();
+                        unsafe {
+                            ptr::write_bytes(p.as_ptr(), value, layout.size());
+                        }
+                        std::thread::yield_now();
+                        unsafe {
+                            let bytes = core::slice::from_raw_parts(p.as_ptr(), layout.size());
+                            assert!(bytes.iter().all(|&b| b == value));
+                            heap.deallocate(p);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(heap.stats().free_bytes, initial.total_bytes);
+        assert_eq!(heap.stats().active_allocations, 0);
     }
 
     #[test]
@@ -159,6 +211,57 @@ mod tests {
         delay_ticks(3);
         assert_eq!(tick_count(), 3);
         assert_eq!(current_task_id(), Some(t_worker));
+    }
+
+    #[test]
+    fn external_clock_updates_once_and_refuses_to_change_native_scheduler_time() {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        let _g = setup_kernel();
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        static LAST: AtomicU32 = AtomicU32::new(0);
+        CALLS.store(0, Ordering::Relaxed);
+        LAST.store(0, Ordering::Relaxed);
+        set_tick_hook(Some(|now| {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            LAST.store(now, Ordering::Relaxed);
+            false
+        }));
+        set_external_tick_count(u32::MAX - 2);
+        assert_eq!(advance_external_ticks(5), Ok(2));
+        assert_eq!(CALLS.load(Ordering::Relaxed), 2);
+        assert_eq!(LAST.load(Ordering::Relaxed), 2);
+        spawn("native", 3, 512, dummy_task, ptr::null_mut()).unwrap();
+        scheduler::test_start_simulated();
+        assert_eq!(advance_external_ticks(9), Err(KernelError::WouldBlock));
+        set_external_tick_count(1024);
+        assert_eq!(tick_count(), 2);
+        assert_eq!(CALLS.load(Ordering::Relaxed), 2);
+        scheduler::on_tick_isr();
+        assert_eq!(tick_count(), 3);
+        assert_eq!(CALLS.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn task_priority_zero_is_reserved_and_exit_while_scheduler_suspended_is_rejected() {
+        let _g = setup_kernel();
+        assert_eq!(
+            spawn("invalid", 0, 512, dummy_task, ptr::null_mut()),
+            Err(KernelError::InvalidPriority)
+        );
+        assert_eq!(
+            spawn("overflow", 1, usize::MAX, dummy_task, ptr::null_mut()),
+            Err(KernelError::StackTooSmall)
+        );
+        let t = spawn("active", 3, 512, dummy_task, ptr::null_mut()).unwrap();
+        scheduler::test_start_simulated();
+        suspend_scheduler();
+        assert_eq!(try_exit_current_task(), Err(KernelError::NotInTaskContext));
+        assert_eq!(current_task_id(), Some(t));
+        resume_scheduler();
+        assert_eq!(try_exit_current_task(), Ok(()));
+        assert_eq!(current_task_id().unwrap().slot_index(), 0);
+        assert_eq!(scheduler::reap_terminated_tasks(), 1);
+        assert_eq!(task_resource_stats().dynamic_stack_bytes, 0);
     }
 
     #[test]
@@ -254,8 +357,8 @@ mod tests {
         static mut TEST_STACK: [u8; 256] = [0; 256];
         let (tid, bogus_sp) = unsafe {
             let stack_ptr = ptr::addr_of_mut!(TEST_STACK);
-            let id = spawn_static("guarded", 5, &mut *stack_ptr, dummy_task, ptr::null_mut())
-                .unwrap();
+            let id =
+                spawn_static("guarded", 5, &mut *stack_ptr, dummy_task, ptr::null_mut()).unwrap();
             (id, stack_ptr as *const u8)
         };
         assert_eq!(scheduler::test_start_simulated(), tid);

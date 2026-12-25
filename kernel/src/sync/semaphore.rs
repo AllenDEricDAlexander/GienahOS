@@ -64,6 +64,7 @@ impl CountingSemaphore {
     /// Acquire a token, blocking up to `timeout` if count is 0 (`xSemaphoreTake`).
     pub fn take(&self, timeout: Timeout) -> Result<(), KernelError> {
         let start_tick = scheduler::tick_count();
+        let blocking_allowed = scheduler::can_block();
         loop {
             let poll = port::with_critical_section(|| unsafe {
                 let s = &mut *self.inner.get();
@@ -73,21 +74,12 @@ impl CountingSemaphore {
                 }
                 let now = scheduler::tick_count();
                 match remaining_wait_ticks(timeout, start_tick, now) {
-                    Err(()) => {
-                        if timeout == Timeout::Immediate {
-                            TakePoll::Failed(KernelError::WouldBlock)
-                        } else {
-                            TakePoll::Failed(KernelError::Timeout)
-                        }
-                    }
-                    Ok(rem) => match scheduler::current_task_id() {
-                        Some(cur) => {
-                            s.waiters.insert(cur);
-                            scheduler::block_current_task_locked(rem);
-                            TakePoll::Blocked(cur)
-                        }
-                        None => TakePoll::Failed(KernelError::NotInTaskContext),
+                    Err(error) => TakePoll::Failed(error),
+                    Ok(rem) if blocking_allowed => match s.waiters.block_current_locked(rem) {
+                        Ok(cur) => TakePoll::Blocked(cur),
+                        Err(err) => TakePoll::Failed(err),
                     },
+                    Ok(_) => TakePoll::Failed(KernelError::NotInTaskContext),
                 }
             });
 
@@ -136,6 +128,12 @@ impl CountingSemaphore {
 /// Binary Semaphore (`xSemaphoreCreateBinary`) for task-to-task and ISR-to-task signaling.
 pub struct BinarySemaphore {
     inner: CountingSemaphore,
+}
+
+impl Default for BinarySemaphore {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl BinarySemaphore {

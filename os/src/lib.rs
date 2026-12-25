@@ -274,18 +274,26 @@ mod tests {
         gienah_kernel::port::host_mock::set_yield_hook(Some(alloc::boxed::Box::new(|| {
             gienah_kernel::scheduler::test_step_switch();
             gienah_kernel::scheduler::on_tick_isr();
-            let _ = EVENTS.set_bits_from_isr(0b01);
-            gienah_kernel::port::host_mock::set_yield_hook(Some(alloc::boxed::Box::new(|| {
-                gienah_kernel::scheduler::test_step_switch();
-                gienah_kernel::scheduler::on_tick_isr();
-                let _ = EVENTS.set_bits_from_isr(0b10);
-            })));
+            let (_, should_switch) = EVENTS.set_bits_from_isr(0b01);
+            assert!(!should_switch, "wait-all must remain blocked");
+            gienah_kernel::scheduler::on_tick_isr();
+            let (_, should_switch) = EVENTS.set_bits_from_isr(0b10);
+            assert!(should_switch);
+            assert_eq!(EVENTS.get_bits(), 0);
+            // An interrupt occurring before the original waiter returns
+            // must not change its result or clear the subsequent event.
+            EVENTS.set_bits_from_isr(0b01);
         })));
 
         let matched = EVENTS
             .wait_bits(0b11, EventWaitMode::All, true, Timeout::Ticks(10))
             .unwrap();
+        gienah_kernel::port::host_mock::set_yield_hook(None);
         assert_eq!(matched, 0b11);
+        assert_eq!(
+            EVENTS.wait_bits(0b01, EventWaitMode::Any, true, Timeout::Immediate),
+            Ok(1)
+        );
         assert_eq!(EVENTS.get_bits(), 0);
     }
 

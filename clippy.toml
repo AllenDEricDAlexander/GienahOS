@@ -1,0 +1,2 @@
+# Shared no_std code is cross-compiled with the Rust 1.80 Xtensa toolchain.
+msrv = "1.80.0"

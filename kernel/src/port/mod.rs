@@ -37,10 +37,12 @@ pub use host_mock as active;
 #[inline]
 pub fn with_critical_section<R>(f: impl FnOnce() -> R) -> R {
     let token = active::enter_critical();
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     struct Guard(active::CriticalToken);
     impl Drop for Guard {
         #[inline]
         fn drop(&mut self) {
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
             active::exit_critical(self.0);
         }
     }
@@ -48,10 +50,27 @@ pub fn with_critical_section<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// True while executing a hardware interrupt or exception handler.
+#[inline]
+pub fn in_interrupt() -> bool {
+    active::in_interrupt()
+}
+
+/// Whether normal interrupt delivery is currently enabled. Blocking a task
+/// with interrupts masked cannot safely hand control to the scheduler.
+#[inline]
+pub fn interrupts_enabled() -> bool {
+    active::interrupts_enabled()
+}
+
 /// Prepare a newly created task stack so that restoring its context begins execution
 /// at `entry(arg)` with interrupts enabled.
 ///
 /// Returns the initial saved stack pointer (`sp`) to store in the task's TCB.
+/// # Safety
+/// The range must be one exclusive, writable task stack with space for
+/// the architecture's saved frame, alignment padding and guard band.
+/// The entry argument must remain valid until consumed by the task.
 #[inline]
 pub unsafe fn init_task_stack(
     stack_bottom: *mut u8,
@@ -82,6 +101,9 @@ pub fn wait_for_interrupt() {
 }
 
 /// Transfer CPU control to the first scheduled task (`first_sp`) and start the hardware tick timer.
+/// # Safety
+/// Only the scheduler may transfer control here, once, after installing
+/// the first valid saved task context and the board's interrupt handlers.
 #[inline]
 pub unsafe fn start_first_task(first_sp: *mut u8, cpu_hz: u32, tick_hz: u32) -> ! {
     active::start_first_task(first_sp, cpu_hz, tick_hz)

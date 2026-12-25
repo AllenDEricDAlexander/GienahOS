@@ -4,6 +4,7 @@
 
 use core::cell::UnsafeCell;
 
+use gienah_kernel::config::MAX_TASKS;
 use gienah_kernel::port;
 use gienah_kernel::scheduler;
 use gienah_kernel::sync::{remaining_wait_ticks, WaitQueue};
@@ -21,6 +22,12 @@ pub enum EventWaitMode {
 struct EventInner {
     bits: u32,
     waiters: WaitQueue,
+    // A blocked task needs its mask; a released one needs the snapshot
+    // from the exact moment the condition was satisfied. Reuse the slot.
+    values: [u32; MAX_TASKS],
+    all: u32,
+    clear: u32,
+    delivered: u32,
 }
 
 /// Multi-task & ISR-safe 32-bit Event Flag Group.
@@ -37,12 +44,18 @@ enum WaitPoll {
     Blocked(TaskId),
 }
 
+const _: () = assert!(MAX_TASKS <= u32::BITS as usize);
+
 impl EventGroup {
     pub const fn new(initial_bits: u32) -> Self {
         Self {
             inner: UnsafeCell::new(EventInner {
                 bits: initial_bits,
                 waiters: WaitQueue::new(),
+                values: [0; MAX_TASKS],
+                all: 0,
+                clear: 0,
+                delivered: 0,
             }),
         }
     }
@@ -74,7 +87,7 @@ impl EventGroup {
     pub fn set_bits(&self, mask: u32) -> u32 {
         let (bits, preempt) = self.set_bits_from_isr(mask);
         if preempt {
-            port::yield_cpu();
+            port::request_yield();
         }
         bits
     }
@@ -86,13 +99,28 @@ impl EventGroup {
             eg.bits |= mask;
             let cur_bits = eg.bits;
 
-            // Wake all waiters in priority order without allocating a temporary array on the ISR stack.
+            // Deliver one shared snapshot before clearing the union of masks.
+            // A waiter with a different mask must stay asleep.
             let mut woken_higher = false;
-            while let Some(id) = eg.waiters.pop_highest_priority_locked() {
-                if scheduler::unblock_task_locked(id) {
-                    woken_higher = true;
+            let mut clear_mask = 0;
+            while let Some(id) = eg.waiters.pop_matching_locked(|id| {
+                let i = id.slot_index();
+                let mode = if eg.all & (1 << i) != 0 {
+                    EventWaitMode::All
+                } else {
+                    EventWaitMode::Any
+                };
+                Self::matches(cur_bits, eg.values[i], mode)
+            }) {
+                let i = id.slot_index();
+                if eg.clear & (1 << i) != 0 {
+                    clear_mask |= eg.values[i];
                 }
+                eg.values[i] = cur_bits;
+                eg.delivered |= 1 << i;
+                woken_higher |= scheduler::unblock_task_locked(id);
             }
+            eg.bits &= !clear_mask;
             (cur_bits, woken_higher)
         })
     }
@@ -109,6 +137,7 @@ impl EventGroup {
         if mask == 0 {
             return Ok(self.get_bits());
         }
+        let can_block = scheduler::can_block();
         let start_tick = scheduler::tick_count();
         loop {
             let poll = port::with_critical_section(|| unsafe {
@@ -123,20 +152,20 @@ impl EventGroup {
 
                 let now = scheduler::tick_count();
                 match remaining_wait_ticks(timeout, start_tick, now) {
-                    Err(()) => {
-                        if timeout == Timeout::Immediate {
-                            WaitPoll::Failed(KernelError::WouldBlock)
-                        } else {
-                            WaitPoll::Failed(KernelError::Timeout)
-                        }
-                    }
-                    Ok(rem) => match scheduler::current_task_id() {
-                        Some(cur) => {
-                            eg.waiters.insert(cur);
-                            scheduler::block_current_task_locked(rem);
+                    Err(error) => WaitPoll::Failed(error),
+                    Ok(_) if !can_block => WaitPoll::Failed(KernelError::NotInTaskContext),
+                    Ok(rem) => match eg.waiters.block_current_locked(rem) {
+                        Ok(cur) => {
+                            let i = cur.slot_index();
+                            let flag = 1u32 << i;
+                            eg.values[i] = mask;
+                            eg.all = (eg.all & !flag)
+                                | if mode == EventWaitMode::All { flag } else { 0 };
+                            eg.clear = (eg.clear & !flag) | if clear_on_exit { flag } else { 0 };
+                            eg.delivered &= !flag;
                             WaitPoll::Blocked(cur)
                         }
-                        None => WaitPoll::Failed(KernelError::NotInTaskContext),
+                        Err(e) => WaitPoll::Failed(e),
                     },
                 }
             });
@@ -146,9 +175,24 @@ impl EventGroup {
                 WaitPoll::Failed(e) => return Err(e),
                 WaitPoll::Blocked(cur) => {
                     port::yield_cpu();
-                    port::with_critical_section(|| unsafe {
-                        (*self.inner.get()).waiters.remove(cur);
+                    let delivered = port::with_critical_section(|| unsafe {
+                        let eg = &mut *self.inner.get();
+                        eg.waiters.remove(cur);
+                        let i = cur.slot_index();
+                        let flag = 1u32 << i;
+                        if eg.delivered & flag != 0 {
+                            eg.delivered &= !flag;
+                            Some(eg.values[i])
+                        } else {
+                            None
+                        }
                     });
+                    if let Some(bits) = delivered {
+                        return Ok(bits);
+                    }
+                    if remaining_wait_ticks(timeout, start_tick, scheduler::tick_count()).is_err() {
+                        return Err(KernelError::Timeout);
+                    }
                 }
             }
         }

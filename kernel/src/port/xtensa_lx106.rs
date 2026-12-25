@@ -138,6 +138,10 @@ unsafe fn paint_isr_stack_guard() {
     }
 }
 
+/// # Safety
+/// The range must be one exclusive, writable task stack with space for
+/// the architecture's saved frame, alignment padding and guard band.
+/// The entry argument must remain valid until consumed by the task.
 pub unsafe fn init_task_stack(
     _stack_bottom: *mut u8,
     stack_top: *mut u8,
@@ -211,6 +215,34 @@ pub fn exit_critical(token: CriticalToken) {
 #[cfg(not(target_arch = "xtensa"))]
 #[inline]
 pub fn exit_critical(_token: CriticalToken) {}
+
+#[inline]
+pub fn in_interrupt() -> bool {
+    #[cfg(target_arch = "xtensa")]
+    unsafe {
+        let ps: u32;
+        core::arch::asm!("rsr {0}, ps", out(reg) ps, options(nomem, nostack));
+        ps & PS_EXCM != 0
+    }
+    #[cfg(not(target_arch = "xtensa"))]
+    {
+        false
+    }
+}
+
+#[inline]
+pub fn interrupts_enabled() -> bool {
+    #[cfg(target_arch = "xtensa")]
+    unsafe {
+        let ps: u32;
+        core::arch::asm!("rsr {0}, ps", out(reg) ps, options(nomem, nostack));
+        ps & (PS_EXCM | 0xf) == 0
+    }
+    #[cfg(not(target_arch = "xtensa"))]
+    {
+        true
+    }
+}
 
 #[cfg(target_arch = "xtensa")]
 #[inline]
@@ -295,6 +327,10 @@ unsafe fn write_intclear(mask: u32) {
 
 #[inline]
 pub fn request_yield() {
+    if cfg!(feature = "sdk-hosted") {
+        // The SDK owns exception vectors and scheduling on this target.
+        return;
+    }
     YIELD_FLAG.store(true, Ordering::Release);
     #[cfg(target_arch = "xtensa")]
     unsafe {
@@ -304,6 +340,9 @@ pub fn request_yield() {
 
 #[inline]
 pub fn yield_cpu() {
+    if cfg!(feature = "sdk-hosted") {
+        return;
+    }
     request_yield();
     #[cfg(target_arch = "xtensa")]
     unsafe {
@@ -410,6 +449,9 @@ pub unsafe extern "C" fn __gienah_xtensa_trap_dispatch(saved_sp: *mut u8) -> *mu
     }
 }
 
+/// # Safety
+/// Only the scheduler may transfer control here, once, after installing
+/// the first valid saved task context and the board's interrupt handlers.
 pub unsafe fn start_first_task(first_sp: *mut u8, cpu_hz: u32, tick_hz: u32) -> ! {
     let cycles = (cpu_hz / tick_hz.max(1)).max(1_000);
     CYCLES_PER_TICK.store(cycles, Ordering::SeqCst);

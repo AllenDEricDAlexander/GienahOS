@@ -83,6 +83,12 @@ enum RecvPoll<T> {
     Blocked(TaskId),
 }
 
+impl<T, const N: usize> Default for Queue<T, N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<T, const N: usize> Queue<T, N> {
     /// Construct a new empty queue (`xQueueCreate`). `const`-evaluatable for static globals!
     pub const fn new() -> Self {
@@ -150,37 +156,33 @@ impl<T, const N: usize> Queue<T, N> {
             return Err((item, KernelError::WouldBlock));
         }
         let start_tick = scheduler::tick_count();
+        let blocking_allowed = scheduler::can_block();
         loop {
             let poll = port::with_critical_section(|| unsafe {
                 let q = &mut *self.inner.get();
                 match q.push(item) {
                     Ok(()) => {
-                        let preempt = if let Some(waiter) = q.rx_waiters.pop_highest_priority_locked() {
-                            scheduler::unblock_task_locked(waiter)
-                        } else {
-                            false
-                        };
+                        let preempt =
+                            if let Some(waiter) = q.rx_waiters.pop_highest_priority_locked() {
+                                scheduler::unblock_task_locked(waiter)
+                            } else {
+                                false
+                            };
                         SendPoll::Sent { preempt }
                     }
                     Err(returned_item) => {
                         let now = scheduler::tick_count();
                         match remaining_wait_ticks(timeout, start_tick, now) {
-                            Err(()) => {
-                                let err = if timeout == Timeout::Immediate {
-                                    KernelError::WouldBlock
-                                } else {
-                                    KernelError::Timeout
-                                };
-                                SendPoll::Full(returned_item, Err(err))
-                            }
-                            Ok(rem) => match scheduler::current_task_id() {
-                                Some(cur) => {
-                                    q.tx_waiters.insert(cur);
-                                    scheduler::block_current_task_locked(rem);
-                                    SendPoll::Blocked(cur, returned_item)
+                            Err(error) => SendPoll::Full(returned_item, Err(error)),
+                            Ok(rem) if blocking_allowed => {
+                                match q.tx_waiters.block_current_locked(rem) {
+                                    Ok(cur) => SendPoll::Blocked(cur, returned_item),
+                                    Err(err) => SendPoll::Full(returned_item, Err(err)),
                                 }
-                                None => SendPoll::Full(returned_item, Err(KernelError::NotInTaskContext)),
-                            },
+                            }
+                            Ok(_) => {
+                                SendPoll::Full(returned_item, Err(KernelError::NotInTaskContext))
+                            }
                         }
                     }
                 }
@@ -240,7 +242,11 @@ impl<T, const N: usize> Queue<T, N> {
 
     /// Dequeue an item, blocking up to `timeout` if the queue is currently empty (`xQueueReceive`).
     pub fn receive(&self, timeout: Timeout) -> Result<T, KernelError> {
+        if N == 0 {
+            return Err(KernelError::WouldBlock);
+        }
         let start_tick = scheduler::tick_count();
+        let blocking_allowed = scheduler::can_block();
         loop {
             let poll = port::with_critical_section(|| unsafe {
                 let q = &mut *self.inner.get();
@@ -255,21 +261,12 @@ impl<T, const N: usize> Queue<T, N> {
 
                 let now = scheduler::tick_count();
                 match remaining_wait_ticks(timeout, start_tick, now) {
-                    Err(()) => {
-                        if timeout == Timeout::Immediate {
-                            RecvPoll::Failed(KernelError::WouldBlock)
-                        } else {
-                            RecvPoll::Failed(KernelError::Timeout)
-                        }
-                    }
-                    Ok(rem) => match scheduler::current_task_id() {
-                        Some(cur) => {
-                            q.rx_waiters.insert(cur);
-                            scheduler::block_current_task_locked(rem);
-                            RecvPoll::Blocked(cur)
-                        }
-                        None => RecvPoll::Failed(KernelError::NotInTaskContext),
+                    Err(error) => RecvPoll::Failed(error),
+                    Ok(rem) if blocking_allowed => match q.rx_waiters.block_current_locked(rem) {
+                        Ok(cur) => RecvPoll::Blocked(cur),
+                        Err(err) => RecvPoll::Failed(err),
                     },
+                    Ok(_) => RecvPoll::Failed(KernelError::NotInTaskContext),
                 }
             });
 
@@ -303,5 +300,120 @@ impl<T: Copy, const N: usize> Queue<T, N> {
                 Some(q.buf[q.head].assume_init_read())
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{dummy_task, setup_kernel};
+    use crate::{spawn, task_info, TaskState};
+    use core::ptr;
+
+    #[test]
+    fn expired_high_priority_receiver_does_not_steal_the_next_wakeup() {
+        let _guard = setup_kernel();
+        let queue: Queue<u8, 1> = Queue::new();
+        let high = spawn("high", 9, 512, dummy_task, ptr::null_mut()).unwrap();
+        let low = spawn("low", 6, 512, dummy_task, ptr::null_mut()).unwrap();
+        scheduler::test_start_simulated();
+        port::with_critical_section(|| unsafe {
+            assert_eq!(
+                (*queue.inner.get())
+                    .rx_waiters
+                    .block_current_locked(Some(1)),
+                Ok(high)
+            );
+        });
+        scheduler::test_step_switch();
+        port::with_critical_section(|| unsafe {
+            assert_eq!(
+                (*queue.inner.get()).rx_waiters.block_current_locked(None),
+                Ok(low)
+            );
+        });
+        scheduler::test_step_switch();
+        scheduler::on_tick_isr();
+        assert_eq!(task_info(high).unwrap().state, TaskState::Ready);
+        assert!(matches!(
+            task_info(low).unwrap().state,
+            TaskState::Blocked { .. }
+        ));
+
+        assert_eq!(queue.send_from_isr(23), Ok(true));
+        assert_eq!(task_info(low).unwrap().state, TaskState::Ready);
+        assert_eq!(queue.try_receive(), Some(23));
+    }
+
+    #[test]
+    fn suspended_sender_does_not_consume_the_next_available_slot_notification() {
+        let _guard = setup_kernel();
+        let queue: Queue<u8, 1> = Queue::new();
+        queue.try_send(1).unwrap();
+        let high = spawn("high", 9, 512, dummy_task, ptr::null_mut()).unwrap();
+        let low = spawn("low", 6, 512, dummy_task, ptr::null_mut()).unwrap();
+        scheduler::test_start_simulated();
+        port::with_critical_section(|| unsafe {
+            assert_eq!(
+                (*queue.inner.get()).tx_waiters.block_current_locked(None),
+                Ok(high)
+            );
+        });
+        scheduler::test_step_switch();
+        port::with_critical_section(|| unsafe {
+            assert_eq!(
+                (*queue.inner.get()).tx_waiters.block_current_locked(None),
+                Ok(low)
+            );
+        });
+        scheduler::test_step_switch();
+        scheduler::suspend(high).unwrap();
+
+        assert_eq!(queue.receive_from_isr(), Some((1, true)));
+        assert_eq!(task_info(high).unwrap().state, TaskState::Suspended);
+        assert_eq!(task_info(low).unwrap().state, TaskState::Ready);
+        assert_eq!(queue.try_send(2), Ok(()));
+    }
+
+    #[test]
+    fn blocking_api_rejects_isr_and_masked_context_instead_of_suspending_a_task() {
+        let _guard = setup_kernel();
+        let queue: Queue<u8, 1> = Queue::new();
+        let semaphore = crate::BinarySemaphore::new();
+        let mutex = crate::RawMutex::new();
+        let task = spawn("app", 5, 512, dummy_task, ptr::null_mut()).unwrap();
+        scheduler::test_start_simulated();
+        port::host_mock::with_interrupt(|| {
+            assert_eq!(scheduler::current_task_id(), None);
+            assert!(!scheduler::can_block());
+            assert_eq!(mutex.try_lock(), Err(KernelError::NotInTaskContext));
+            assert_eq!(
+                queue.receive(Timeout::Never),
+                Err(KernelError::NotInTaskContext)
+            );
+            assert_eq!(
+                semaphore.take(Timeout::Never),
+                Err(KernelError::NotInTaskContext)
+            );
+            assert_eq!(
+                scheduler::try_exit_current_task(),
+                Err(KernelError::NotInTaskContext)
+            );
+            assert_eq!(queue.send_from_isr(1), Ok(false));
+        });
+        assert_eq!(task_info(task).unwrap().state, TaskState::Running);
+        assert_eq!(queue.try_receive(), Some(1));
+        port::with_critical_section(|| {
+            assert!(!scheduler::can_block());
+            assert_eq!(
+                queue.receive(Timeout::Ticks(1)),
+                Err(KernelError::NotInTaskContext)
+            );
+        });
+        assert_eq!(task_info(task).unwrap().state, TaskState::Running);
+        assert_eq!(
+            Queue::<u8, 0>::new().receive(Timeout::Never),
+            Err(KernelError::WouldBlock)
+        );
     }
 }

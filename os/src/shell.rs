@@ -651,6 +651,62 @@ fn shell_task_main(_arg: *mut ()) {
     }
 }
 
+struct NbShellState {
+    buf: [u8; LINE_BUF_CAP],
+    len: usize,
+}
+
+struct SyncNbShell(UnsafeCell<NbShellState>);
+unsafe impl Sync for SyncNbShell {}
+
+static NB_SHELL: SyncNbShell = SyncNbShell(UnsafeCell::new(NbShellState {
+    buf: [0; LINE_BUF_CAP],
+    len: 0,
+}));
+
+/// Print initial `gienah> ` prompt for non-blocking event-driven / SDK-hosted boards.
+pub fn start_nonblocking_shell() {
+    unsafe {
+        (*NB_SHELL.0.get()).len = 0;
+    }
+    console::write_fmt(format_args!("\ngienah> "));
+}
+
+/// Drain any available UART bytes and execute completed commands without blocking.
+pub fn poll_nonblocking_shell() {
+    unsafe {
+        let st = &mut *NB_SHELL.0.get();
+        while let Some(b) = console::try_read_byte() {
+            match b {
+                b'\r' | b'\n' => {
+                    console::write_fmt(format_args!("\n"));
+                    if let Ok(line) = core::str::from_utf8(&st.buf[..st.len]) {
+                        execute_line(line);
+                    }
+                    st.len = 0;
+                    console::write_fmt(format_args!("gienah> "));
+                }
+                0x08 | 0x7F => {
+                    if st.len > 0 {
+                        st.len -= 1;
+                        console::write_byte(0x08);
+                        console::write_byte(b' ');
+                        console::write_byte(0x08);
+                    }
+                }
+                0x20..=0x7E => {
+                    if st.len < LINE_BUF_CAP {
+                        st.buf[st.len] = b;
+                        st.len += 1;
+                        console::write_byte(b);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 #[cfg(feature = "alloc")]
 pub fn spawn_shell_task(priority: Priority, stack_bytes: usize) -> Result<TaskId, KernelError> {
     gienah_kernel::spawn("os_shell", priority, stack_bytes, shell_task_main, ptr::null_mut())

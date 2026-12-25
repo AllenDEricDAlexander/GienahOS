@@ -18,6 +18,8 @@ pub mod demo;
 pub mod device;
 pub mod drivers;
 pub mod event_group;
+#[cfg(feature = "iot")]
+pub mod iot;
 pub mod qemu_sim;
 pub mod shell;
 pub mod timer;
@@ -406,5 +408,236 @@ mod tests {
         out.clear();
         shell::execute_line_to("dev list", &mut out);
         assert!(out.contains("disp0   Display   OFFLINE"));
+    }
+
+    #[cfg(feature = "iot")]
+    #[test]
+    fn iot_crypto_sha256_kdf_and_md5_rfc_vectors() {
+        use crate::iot::crypto::{
+            constant_time_eq_32, derive_password, hex_encode_lower, Md5, Sha256,
+        };
+
+        // FIPS 180-4 SHA-256("abc")
+        let mut sha = Sha256::new();
+        sha.update(b"abc");
+        let digest = sha.finalize();
+        let mut hex = [0u8; 64];
+        hex_encode_lower(&digest, &mut hex);
+        assert_eq!(
+            core::str::from_utf8(&hex).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        // RFC 1321 MD5("The quick brown fox jumps over the lazy dog")
+        let mut md5 = Md5::new();
+        md5.update(b"The quick brown fox jumps over the lazy dog");
+        let md5_hex = md5.finalize_hex();
+        assert_eq!(
+            core::str::from_utf8(&md5_hex).unwrap(),
+            "9e107d9d372bb6826bd81d3542a419d6"
+        );
+
+        // 4096-round salted SHA-256 password derivation & constant-time comparison
+        let salt = *b"0123456789abcdef";
+        let d1 = derive_password(b"123456", &salt);
+        let d2 = derive_password(b"123456", &salt);
+        let d_wrong = derive_password(b"123457", &salt);
+        assert!(constant_time_eq_32(&d1, &d2));
+        assert!(!constant_time_eq_32(&d1, &d_wrong));
+    }
+
+    #[cfg(feature = "iot")]
+    #[test]
+    fn iot_ab_flash_config_web_auth_mqtt_commands_and_ota() {
+        use crate::drivers::AtNetStack;
+        use crate::iot::config::TOPIC_COMMANDS;
+        use crate::iot::http::try_parse_http_request;
+        use crate::iot::{handle_http_request, init_iot_state, process_mqtt_command, with_iot_state, HttpAction};
+        use crate::qemu_sim::iot_sim::VirtualIotAtModem;
+        use gienah_hal::{FlashStorage, SystemControl};
+
+        struct MockNorFlash {
+            mem: Vec<u8>,
+        }
+        impl FlashStorage for MockNorFlash {
+            fn driver_name(&self) -> &'static str {
+                "mock-nor-flash"
+            }
+            fn flash_capacity_bytes(&self) -> u32 {
+                4 * 1024 * 1024
+            }
+            fn config_sector_offsets(&self) -> (u32, u32) {
+                (0x0000, 0x1000)
+            }
+            fn ota_region(&self) -> (u32, u32) {
+                (0x2000, 512 * 1024)
+            }
+            fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), HalError> {
+                let s = offset as usize;
+                buf.copy_from_slice(&self.mem[s..s + buf.len()]);
+                Ok(())
+            }
+            fn erase_sector(&mut self, sector_offset: u32) -> Result<(), HalError> {
+                let s = sector_offset as usize;
+                self.mem[s..s + 4096].fill(0xFF);
+                Ok(())
+            }
+            fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), HalError> {
+                let s = offset as usize;
+                for (i, &b) in data.iter().enumerate() {
+                    self.mem[s + i] &= b;
+                }
+                Ok(())
+            }
+        }
+
+        struct MockSys(u32);
+        impl SystemControl for MockSys {
+            fn random_u32(&mut self) -> u32 {
+                self.0 = self.0.wrapping_mul(1664525).wrapping_add(1013904223);
+                self.0
+            }
+            fn chip_id(&self) -> u32 {
+                0x8266EE
+            }
+            fn cpu_freq_mhz(&self) -> u16 {
+                80
+            }
+            fn reset_reason(&self) -> &'static str {
+                "Power-On"
+            }
+            fn firmware_size_bytes(&self) -> u32 {
+                81_920
+            }
+            fn apply_ota_and_reboot(&mut self, _off: u32, _sz: u32) -> Result<(), HalError> {
+                Ok(())
+            }
+            fn reboot(&mut self) -> Result<(), HalError> {
+                Ok(())
+            }
+        }
+
+        let _g = OS_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        gienah_kernel::scheduler::test_reset_kernel();
+        device::reset_for_test();
+        shell::reset_for_test();
+
+        let _t = spawn("iot_test", 5, 2048, dummy_task, ptr::null_mut()).unwrap();
+        gienah_kernel::scheduler::test_start_simulated();
+
+        let flash = alloc::boxed::Box::leak(alloc::boxed::Box::new(MockNorFlash {
+            mem: alloc::vec![0xFFu8; 32 * 1024],
+        }));
+        let sys = alloc::boxed::Box::leak(alloc::boxed::Box::new(MockSys(0x1234_5678)));
+        let net = alloc::boxed::Box::leak(alloc::boxed::Box::new(AtNetStack::new(
+            VirtualIotAtModem::new(),
+            128,
+        )));
+
+        device::register_flash(flash);
+        device::register_sys_control(sys);
+        device::register_net(net);
+        assert_eq!(device::probe_net(), PlugState::Online);
+
+        init_iot_state();
+
+        // 1. 5 failed logins trigger 60-second 429 lockout
+        let mut resp_body = crate::iot::json::FixedStr::<704>::new();
+        for i in 0..5 {
+            let raw = b"POST /api/login HTTP/1.1\r\nContent-Length: 27\r\n\r\nusername=admin&password=bad";
+            let req = try_parse_http_request(raw).unwrap();
+            match handle_http_request(&req, 1_000 + i * 10, &mut resp_body) {
+                HttpAction::Json { status, .. } => assert_eq!(status, 401),
+                _ => panic!("expected 401"),
+            }
+        }
+        let locked_req = try_parse_http_request(
+            b"POST /api/login HTTP/1.1\r\nContent-Length: 30\r\n\r\nusername=admin&password=123456",
+        )
+        .unwrap();
+        match handle_http_request(&locked_req, 2_000, &mut resp_body) {
+            HttpAction::Json { status, .. } => assert_eq!(status, 429),
+            _ => panic!("expected 429 lockout"),
+        }
+
+        // 2. After 60s lockout expires, default login succeeds and redirects to /change-password
+        let (sess_tok, csrf_tok) = match handle_http_request(&locked_req, 70_000, &mut resp_body) {
+            HttpAction::Json {
+                status: 200,
+                set_session_cookies: Some((s, c)),
+                ..
+            } => {
+                assert!(resp_body.as_str().contains("/change-password"));
+                (
+                    String::from(core::str::from_utf8(&s).unwrap()),
+                    String::from(core::str::from_utf8(&c).unwrap()),
+                )
+            }
+            _ => panic!("expected 200 login"),
+        };
+
+        // 3. Change password (persisted to alternate ping-pong Flash sector!)
+        let pwd_body = "old=123456&newpass=RustRtos2026&confirm=RustRtos2026";
+        let pwd_raw = alloc::format!(
+            "POST /api/password HTTP/1.1\r\nCookie: ESPSESSID={}\r\nX-CSRF-Token: {}\r\nContent-Length: {}\r\n\r\n{}",
+            sess_tok,
+            csrf_tok,
+            pwd_body.len(),
+            pwd_body
+        );
+        match handle_http_request(
+            &try_parse_http_request(pwd_raw.as_bytes()).unwrap(),
+            70_100,
+            &mut resp_body,
+        ) {
+            HttpAction::Json { status: 200, .. } => {}
+            _ => panic!("password change failed"),
+        }
+
+        // 4. Simulate power-cycle reload from NOR Flash: new password & seq=2 must survive!
+        init_iot_state();
+        with_iot_state(|st| {
+            assert!(st.config_ready);
+            assert_eq!(st.config.password_changed, 1);
+            assert_eq!(st.config.seq, 2);
+            assert!(st.config.verify_password("RustRtos2026"));
+            st.mqtt_connected = true;
+        });
+
+        // 5. Verify MQTT downlink commands (LED, WIFI_SCAN, SELF_TEST, and duplicate commandId dedup!)
+        let mut ack_b = crate::iot::json::FixedStr::<320>::new();
+        let mut evt_b = crate::iot::json::FixedStr::<320>::new();
+        let out1 = process_mqtt_command(
+            TOPIC_COMMANDS,
+            b"{\"commandId\":\"c-1\",\"type\":\"LED\",\"action\":\"SOS\"}",
+            80_000,
+            &mut ack_b,
+            &mut evt_b,
+        )
+        .unwrap();
+        assert!(out1.publish_status);
+        assert!(ack_b.as_str().contains("\"success\":true"));
+        assert!(ack_b.as_str().contains("\"ledState\":\"SOS\""));
+
+        // Duplicate commandId `c-1` must be ignored!
+        assert!(process_mqtt_command(
+            TOPIC_COMMANDS,
+            b"{\"commandId\":\"c-1\",\"type\":\"LED\",\"action\":\"OFF\"}",
+            80_010,
+            &mut ack_b,
+            &mut evt_b,
+        )
+        .is_none());
+
+        let _out2 = process_mqtt_command(
+            TOPIC_COMMANDS,
+            b"{\"commandId\":\"c-2\",\"type\":\"SELF_TEST\"}",
+            80_050,
+            &mut ack_b,
+            &mut evt_b,
+        )
+        .unwrap();
+        assert!(ack_b.as_str().contains("\"success\":true"));
+        assert!(ack_b.as_str().contains("WiFi=OK,MQTT=OK"));
     }
 }

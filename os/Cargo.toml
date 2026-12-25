@@ -8,8 +8,10 @@ description = "Chip-agnostic OS Services Layer for GienahOS (Console/Logging, In
 [features]
 default = ["alloc"]
 alloc = ["gienah-kernel/alloc"]
+iot = ["alloc"]
 xtensa-lx106 = ["gienah-kernel/xtensa-lx106"]
 cortex-m3 = ["gienah-kernel/cortex-m3"]
+sdk-hosted = ["gienah-kernel/sdk-hosted"]
 
 [dependencies]
 gienah-kernel = { path = "../kernel", default-features = false }

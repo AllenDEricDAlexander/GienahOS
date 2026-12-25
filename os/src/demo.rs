@@ -156,7 +156,11 @@ where
     spawn("worker_rx", 5, 1152, consumer_task, ptr::null_mut())?;
     spawn("sensor_tx", 4, 768, producer_task, ptr::null_mut())?;
     shell::register_command("stats", "Show demo queue/event/LED counters", cmd_stats)?;
-    shell::spawn_shell_task(2, 1920)?;
+    #[cfg(target_arch = "xtensa")]
+    let shell_stack = 2688usize;
+    #[cfg(not(target_arch = "xtensa"))]
+    let shell_stack = 1920usize;
+    shell::spawn_shell_task(2, shell_stack)?;
 
     let tmr = timer::create(
         "hb_1s",

@@ -12,8 +12,8 @@
 use core::cell::UnsafeCell;
 
 use gienah_hal::{
-    AdcController, BluetoothModule, DeviceClass, DisplayModule, GpioController, HalError, I2cBus,
-    PlugState, PwmController, SpiBus, WifiModule,
+    AdcController, BluetoothModule, DeviceClass, DisplayModule, FlashStorage, GpioController,
+    HalError, I2cBus, NetStack, PlugState, PwmController, SpiBus, SystemControl, WifiModule,
 };
 use gienah_kernel::{port, Mutex, Timeout};
 
@@ -64,6 +64,9 @@ static SPI_SLOT: SyncSlot<dyn SpiBus + Send> = empty_sync_slot!();
 static DISP_SLOT: SyncSlot<dyn DisplayModule + Send> = empty_sync_slot!();
 static WIFI_SLOT: SyncSlot<dyn WifiModule + Send> = empty_sync_slot!();
 static BLE_SLOT: SyncSlot<dyn BluetoothModule + Send> = empty_sync_slot!();
+static NET_SLOT: SyncSlot<dyn NetStack + Send> = empty_sync_slot!();
+static FLASH_SLOT: SyncSlot<dyn FlashStorage + Send> = empty_sync_slot!();
+static SYS_SLOT: SyncSlot<dyn SystemControl + Send> = empty_sync_slot!();
 
 // Per-subsystem Priority-Inheriting Mutexes (Lock hierarchy: Expansion -> Bus)
 static GPIO_LOCK: Mutex<()> = Mutex::new(());
@@ -74,6 +77,9 @@ static SPI_LOCK: Mutex<()> = Mutex::new(());
 static DISP_LOCK: Mutex<()> = Mutex::new(());
 static WIFI_LOCK: Mutex<()> = Mutex::new(());
 static BLE_LOCK: Mutex<()> = Mutex::new(());
+static NET_LOCK: Mutex<()> = Mutex::new(());
+static FLASH_LOCK: Mutex<()> = Mutex::new(());
+static SYS_LOCK: Mutex<()> = Mutex::new(());
 
 fn with_subsys_lock<R>(lock: &Mutex<()>, f: impl FnOnce() -> Result<R, HalError>) -> Result<R, HalError> {
     if gienah_kernel::current_task_id().is_some() {
@@ -166,6 +172,38 @@ pub fn register_bluetooth(dev: &'static mut (dyn BluetoothModule + Send)) {
     });
 }
 
+/// Mount a hot-pluggable Multi-Socket TCP/IP + Wi-Fi `NetStack` driver (`net0`).
+pub fn register_net(dev: &'static mut (dyn NetStack + Send)) {
+    let name = dev.driver_name();
+    port::with_critical_section(|| unsafe {
+        let s = &mut *NET_SLOT.0.get();
+        s.driver_name = name;
+        s.state = PlugState::Offline;
+        s.dev = Some(dev);
+    });
+}
+
+/// Mount onboard SPI NOR Flash storage (`flash0`).
+pub fn register_flash(dev: &'static mut (dyn FlashStorage + Send)) {
+    let name = dev.driver_name();
+    port::with_critical_section(|| unsafe {
+        let s = &mut *FLASH_SLOT.0.get();
+        s.driver_name = name;
+        s.state = PlugState::Online;
+        s.dev = Some(dev);
+    });
+}
+
+/// Mount chip-level `SystemControl` (TRNG, Reset Reason, `eboot` OTA handoff & reboot).
+pub fn register_sys_control(dev: &'static mut (dyn SystemControl + Send)) {
+    port::with_critical_section(|| unsafe {
+        let s = &mut *SYS_SLOT.0.get();
+        s.driver_name = "soc-sysctrl";
+        s.state = PlugState::Online;
+        s.dev = Some(dev);
+    });
+}
+
 pub fn detach_display() {
     let _ = with_subsys_lock(&DISP_LOCK, || {
         port::with_critical_section(|| unsafe {
@@ -251,13 +289,33 @@ pub fn probe_bluetooth() -> PlugState {
     .unwrap_or(PlugState::Offline)
 }
 
+/// Probe the hot-pluggable `NetStack` co-processor (`net0`), transitioning to `Online` if responsive.
+pub fn probe_net() -> PlugState {
+    with_subsys_lock(&NET_LOCK, || unsafe {
+        let s = &mut *NET_SLOT.0.get();
+        match s.dev.as_mut() {
+            None => {
+                s.state = PlugState::Unmounted;
+                Ok(PlugState::Unmounted)
+            }
+            Some(drv) => {
+                let ok = drv.probe();
+                s.state = if ok { PlugState::Online } else { PlugState::Offline };
+                Ok(s.state)
+            }
+        }
+    })
+    .unwrap_or(PlugState::Offline)
+}
+
 /// Probe all mounted hot-pluggable expansion peripherals, returning `(display, wifi, bluetooth)` states.
 pub fn probe_all() -> (PlugState, PlugState, PlugState) {
+    let _ = probe_net();
     (probe_display(), probe_wifi(), probe_bluetooth())
 }
 
 /// Number of managed peripheral slots in the OS Device Manager.
-pub const DEVICE_SLOT_COUNT: usize = 8;
+pub const DEVICE_SLOT_COUNT: usize = 10;
 
 /// Stream a single device descriptor by slot index (`0 .. DEVICE_SLOT_COUNT`),
 /// avoiding copying a 256-byte `[DeviceDescriptor; 8]` array onto small task stacks (e.g. in `os_shell`).
@@ -296,12 +354,20 @@ pub fn device_by_index(index: usize) -> Option<DeviceDescriptor> {
                 let s = &*BLE_SLOT.0.get();
                 Some(DeviceDescriptor { slot_name: "ble0", class: DeviceClass::Bluetooth, driver_name: s.driver_name, state: s.state })
             }
+            8 => {
+                let s = &*NET_SLOT.0.get();
+                Some(DeviceDescriptor { slot_name: "net0", class: DeviceClass::NetStack, driver_name: s.driver_name, state: s.state })
+            }
+            9 => {
+                let s = &*FLASH_SLOT.0.get();
+                Some(DeviceDescriptor { slot_name: "flash0", class: DeviceClass::Flash, driver_name: s.driver_name, state: s.state })
+            }
             _ => None,
         }
     })
 }
 
-/// Snapshot all 8 onboard & expansion peripheral slots.
+/// Snapshot all onboard & expansion peripheral slots.
 pub fn snapshot_devices() -> [DeviceDescriptor; DEVICE_SLOT_COUNT] {
     [
         device_by_index(0).unwrap(),
@@ -312,6 +378,8 @@ pub fn snapshot_devices() -> [DeviceDescriptor; DEVICE_SLOT_COUNT] {
         device_by_index(5).unwrap(),
         device_by_index(6).unwrap(),
         device_by_index(7).unwrap(),
+        device_by_index(8).unwrap(),
+        device_by_index(9).unwrap(),
     ]
 }
 
@@ -406,6 +474,36 @@ pub fn with_bluetooth<R>(f: impl FnOnce(&mut dyn BluetoothModule) -> Result<R, H
     })
 }
 
+pub fn with_net<R>(f: impl FnOnce(&mut dyn NetStack) -> Result<R, HalError>) -> Result<R, HalError> {
+    with_subsys_lock(&NET_LOCK, || unsafe {
+        let s = &mut *NET_SLOT.0.get();
+        match (s.state, s.dev.as_mut()) {
+            (PlugState::Online, Some(d)) => f(&mut **d),
+            _ => Err(HalError::NotAttached),
+        }
+    })
+}
+
+pub fn with_flash<R>(f: impl FnOnce(&mut dyn FlashStorage) -> Result<R, HalError>) -> Result<R, HalError> {
+    with_subsys_lock(&FLASH_LOCK, || unsafe {
+        let s = &mut *FLASH_SLOT.0.get();
+        match (s.state, s.dev.as_mut()) {
+            (PlugState::Online, Some(d)) => f(&mut **d),
+            _ => Err(HalError::NotAttached),
+        }
+    })
+}
+
+pub fn with_sys_control<R>(f: impl FnOnce(&mut dyn SystemControl) -> Result<R, HalError>) -> Result<R, HalError> {
+    with_subsys_lock(&SYS_LOCK, || unsafe {
+        let s = &mut *SYS_SLOT.0.get();
+        match (s.state, s.dev.as_mut()) {
+            (PlugState::Online, Some(d)) => f(&mut **d),
+            _ => Err(HalError::NotAttached),
+        }
+    })
+}
+
 #[cfg(test)]
 pub(crate) fn reset_for_test() {
     port::with_critical_section(|| unsafe {
@@ -417,5 +515,8 @@ pub(crate) fn reset_for_test() {
         (*DISP_SLOT.0.get()).clear();
         (*WIFI_SLOT.0.get()).clear();
         (*BLE_SLOT.0.get()).clear();
+        (*NET_SLOT.0.get()).clear();
+        (*FLASH_SLOT.0.get()).clear();
+        (*SYS_SLOT.0.get()).clear();
     });
 }

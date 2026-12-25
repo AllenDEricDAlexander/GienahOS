@@ -186,6 +186,15 @@ name = "gienah-bootloader"
 version = "0.1.0"
 
 [[package]]
+name = "gienah-drivers"
+version = "0.1.0"
+dependencies = [
+ "gienah-hal",
+ "gienah-kernel",
+ "gienah-os-core",
+]
+
+[[package]]
 name = "gienah-hal"
 version = "0.1.0"
 
@@ -208,6 +217,15 @@ dependencies = [
  "gienah-bootloader",
  "gienah-hal",
  "gienah-kernel",
+]
+
+[[package]]
+name = "gienah-service"
+version = "0.1.0"
+dependencies = [
+ "gienah-hal",
+ "gienah-kernel",
+ "gienah-os-core",
 ]
 
 [[package]]

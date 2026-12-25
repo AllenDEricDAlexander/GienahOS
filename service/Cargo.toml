@@ -1,0 +1,28 @@
+[package]
+name = "gienah-service"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Optional RTOS services and protocol codecs"
+
+[lib]
+path = "lib.rs"
+
+[features]
+default = []
+alloc = ["gienah-kernel/alloc"]
+fs = ["gienah-os-core/fs"]
+iot-base = []
+mqtt = ["iot-base"]
+web = ["iot-base"]
+ota = ["iot-base"]
+sdk-hosted = ["gienah-os-core/sdk-hosted", "gienah-kernel/sdk-hosted"]
+test-hooks = ["gienah-os-core/test-hooks"]
+
+[dependencies]
+gienah-os-core = { path = "../os/core" }
+gienah-hal = { path = "../hal/gienah-hal" }
+gienah-kernel = { path = "../kernel", default-features = false }
+
+[dev-dependencies]
+gienah-kernel = { path = "../kernel", features = ["std-mock"] }

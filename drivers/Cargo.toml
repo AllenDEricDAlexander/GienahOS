@@ -1,0 +1,13 @@
+[package]
+name = "gienah-drivers"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+gienah-os-core = { path = "../os/core" }
+gienah-hal = { path = "../hal/gienah-hal" }
+gienah-kernel = { path = "../kernel", default-features = false }

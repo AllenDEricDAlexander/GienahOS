@@ -8,6 +8,7 @@ use gienah_service::json::{extract_json_bool, extract_json_i64, extract_json_str
 #[derive(Debug, Clone, Copy)]
 pub struct MqttCmdFlags {
     pub publish_status: bool,
+    pub publish_diagnostics: bool,
     pub has_event: bool,
     pub reboot_after: bool,
 }
@@ -46,6 +47,7 @@ pub fn process_mqtt_command(
         evt_out.clear();
         let mut has_event = false;
         let mut publish_status = false;
+        let mut publish_diagnostics = false;
         let mut reboot_after = false;
 
         match cmd_type {
@@ -146,6 +148,17 @@ pub fn process_mqtt_command(
                 );
                 has_event = true;
             }
+            "DIAG_SYNC" => {
+                telemetry::build_ack_json(
+                    ack_out,
+                    command_id,
+                    "DIAG_SYNC",
+                    true,
+                    st.led.state_name(),
+                    "Diagnostics snapshot queued",
+                );
+                publish_diagnostics = true;
+            }
             "REBOOT" => {
                 telemetry::build_ack_json(
                     ack_out,
@@ -173,6 +186,7 @@ pub fn process_mqtt_command(
 
         Some(MqttCmdFlags {
             publish_status,
+            publish_diagnostics,
             has_event,
             reboot_after,
         })

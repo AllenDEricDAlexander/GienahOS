@@ -51,6 +51,7 @@ struct OtaReport {
 const CMD_ACK: u8 = 1;
 const CMD_STATUS: u8 = 2;
 const CMD_EVENT: u8 = 4;
+const CMD_DIAG: u8 = 8;
 const SYNC_VISIT: u8 = 1;
 const SYNC_DIAG: u8 = 2;
 const BIRTH_STATUS: u8 = 1;
@@ -117,6 +118,14 @@ impl ProductSession {
         if self.command_reply & CMD_EVENT != 0 {
             writer.publish(TOPIC_EVENTS, buf.event.as_bytes(), false)?;
             self.command_reply &= !CMD_EVENT;
+            return Ok(());
+        }
+        if self.command_reply & CMD_DIAG != 0 {
+            p.clear();
+            let led = with_iot_state(|st| st.led.state_name());
+            telemetry::build_diagnostics_json(p, boot_id, led, rssi);
+            writer.publish(TOPIC_DIAGNOSTICS, p.as_bytes(), false)?;
+            self.command_reply &= !CMD_DIAG;
             return Ok(());
         }
         if self.birth != 0 {
@@ -263,7 +272,12 @@ impl Application for ProductCallbacks<'_> {
         ) {
             self.state.command_reply = CMD_ACK
                 | if flags.publish_status { CMD_STATUS } else { 0 }
-                | if flags.has_event { CMD_EVENT } else { 0 };
+                | if flags.has_event { CMD_EVENT } else { 0 }
+                | if flags.publish_diagnostics {
+                    CMD_DIAG
+                } else {
+                    0
+                };
             if flags.reboot_after {
                 // Try to deliver ACK and event first, but a stalled peer
                 // cannot suppress an accepted command forever.

@@ -216,7 +216,7 @@ fn server_retries_bind_preserves_deferred_request_and_closes_once_after_send() {
         now += 10;
         assert!(now < accepted_at + 1_000);
     }
-    server.poll(accepted_at + 5_000, ip, &mut buffers, &mut handler);
+    server.poll(accepted_at + 15_000, ip, &mut buffers, &mut handler);
     let network = state.lock().unwrap();
     assert_eq!(network.bind_count, 3);
     assert_eq!(network.close_count, 2);

@@ -2,10 +2,11 @@
 use crate::{
     config::{BUILD_TIME, DEVICE_ID, FIRMWARE_TAG, FIRMWARE_VERSION, TARGET_MODEL},
     diagnostics::collect_metrics,
+    try_with_iot_state,
 };
 use core::fmt::Write;
 use gienah_hal::{HalError, WifiApInfo, WifiStationStatus};
-use gienah_os_core::kernel::tick_count;
+use gienah_os_core::{device, kernel::tick_count};
 use gienah_service::{
     json::{write_json_escaped, FixedStr},
     wifi_probe::try_scan,
@@ -37,6 +38,7 @@ pub fn build_device_status_json(
         out,
         "{{\"deviceId\":\"{}\",\"online\":{},\"bootId\":\"{}\",\"targetModel\":\"{}\",\
          \"firmwareVersion\":\"{}\",\"firmwareTag\":\"{}\",\"buildTime\":\"{}\",\
+         \"runtimeMode\":\"{}\",\"cpuFreqMHz\":{},\"freeHeap\":{},\
          \"ledState\":\"{}\",\"freeSketchSpace\":{},\"rssi\":{}}}",
         DEVICE_ID,
         if online { "true" } else { "false" },
@@ -45,40 +47,133 @@ pub fn build_device_status_json(
         FIRMWARE_VERSION,
         FIRMWARE_TAG,
         BUILD_TIME,
+        m.runtime_mode,
+        m.cpu_mhz,
+        m.free_heap,
         led_state,
         m.free_ota_space,
         rssi
     );
 }
 
+fn write_u32(out: &mut dyn Write, mut val: u32) {
+    let mut digits = [0u8; 10];
+    let mut i = digits.len();
+    loop {
+        i -= 1;
+        digits[i] = b'0' + (val % 10) as u8;
+        val /= 10;
+        if val == 0 {
+            break;
+        }
+    }
+    if let Ok(s) = core::str::from_utf8(&digits[i..]) {
+        let _ = out.write_str(s);
+    }
+}
+
+fn write_i32(out: &mut dyn Write, val: i32) {
+    if val < 0 {
+        let _ = out.write_str("-");
+        write_u32(out, val.wrapping_neg() as u32);
+    } else {
+        write_u32(out, val as u32);
+    }
+}
+
+fn kv_u32(out: &mut dyn Write, key: &str, val: u32) {
+    let _ = out.write_str(",\"");
+    let _ = out.write_str(key);
+    let _ = out.write_str("\":");
+    write_u32(out, val);
+}
+
+fn kv_str(out: &mut dyn Write, key: &str, val: &str) {
+    let _ = out.write_str(",\"");
+    let _ = out.write_str(key);
+    let _ = out.write_str("\":\"");
+    write_json_escaped(out, val);
+    let _ = out.write_str("\"");
+}
+
 /// Format `DiagnosticsMessage` JSON (`iot/devices/esp8266-001/diagnostics`).
 pub fn build_diagnostics_json(out: &mut dyn Write, boot_id: &str, led_state: &str, rssi: i8) {
     let m = collect_metrics();
+    let station = device::with_net(|n| Ok(n.station_status()))
+        .unwrap_or_else(|_| WifiStationStatus::disconnected());
+    let (page_visits, config_seq, sector_b, ota_status, last_ap_count) = try_with_iot_state(|st| {
+        (
+            st.page_visits,
+            st.config.seq,
+            st.config.active_sector_b,
+            st.ota_status(),
+            st.probe.last_ap_count,
+        )
+    })
+    .unwrap_or((0, 0, false, "IDLE", -1));
+    let effective_rssi = if station.connected {
+        station.rssi
+    } else {
+        rssi
+    };
+
     let _ = write!(
         out,
         "{{\"deviceId\":\"{}\",\"bootId\":\"{}\",\"targetModel\":\"{}\",\
          \"firmwareVersion\":\"{}\",\"firmwareTag\":\"{}\",\"buildTime\":\"{}\",\
-         \"cpuFreqMHz\":{},\"freeHeap\":{},\"maxFreeBlockSize\":{},\"heapFragmentation\":{},\
-         \"flashSize\":{},\"sketchSize\":{},\"freeSketchSpace\":{},\"uptimeMs\":{},\
-         \"rssi\":{},\"ledState\":\"{}\",\"resetReason\":\"{}\"}}",
+         \"chipId\":\"0x{:06X}\",\"ip\":\"{}.{}.{}.{}\"",
         DEVICE_ID,
         boot_id,
         TARGET_MODEL,
         FIRMWARE_VERSION,
         FIRMWARE_TAG,
         BUILD_TIME,
-        m.cpu_mhz,
-        m.free_heap,
-        m.max_free_block,
-        m.heap_frag,
-        m.flash_size,
-        m.sketch_size,
-        m.free_ota_space,
-        tick_count(),
-        rssi,
-        led_state,
-        m.reset_reason
+        m.chip_id,
+        station.ip[0],
+        station.ip[1],
+        station.ip[2],
+        station.ip[3],
     );
+    kv_str(out, "runtimeMode", m.runtime_mode);
+    kv_u32(out, "cpuFreqMHz", m.cpu_mhz as u32);
+    kv_str(out, "heapSource", m.heap_source);
+    kv_u32(out, "heapTotal", m.heap_capacity as u32);
+    kv_u32(out, "freeHeap", m.free_heap as u32);
+    kv_u32(out, "minFreeHeap", m.min_free_heap as u32);
+    kv_u32(out, "maxFreeBlockSize", m.max_free_block as u32);
+    kv_u32(out, "heapFragmentation", m.heap_frag as u32);
+    kv_u32(out, "heapAllocFailures", m.heap_alloc_failures);
+    kv_u32(out, "kernelHeapTotal", m.kernel_heap_total as u32);
+    kv_u32(out, "kernelHeapFree", m.kernel_heap_free as u32);
+    kv_u32(out, "kernelActiveAllocs", m.kernel_active_allocs as u32);
+    kv_u32(out, "activeTasks", m.active_tasks as u32);
+    kv_u32(out, "maxTasks", m.max_tasks as u32);
+    kv_u32(out, "taskStackBytes", m.task_stack_bytes as u32);
+    kv_u32(out, "contextSwitches", m.context_switches);
+    kv_u32(out, "activeTimers", m.active_timers as u32);
+    kv_u32(out, "maxTimers", m.max_timers as u32);
+    kv_u32(out, "watchdogFeeds", m.watchdog_feeds);
+    kv_u32(out, "idleWaits", m.idle_waits);
+    kv_u32(out, "onlineDevices", m.online_devices as u32);
+    kv_u32(out, "mountedDevices", m.mounted_devices as u32);
+    kv_u32(out, "flashSize", m.flash_size);
+    kv_u32(out, "sketchSize", m.sketch_size);
+    kv_u32(out, "freeSketchSpace", m.free_ota_space);
+    kv_u32(out, "otaOffset", m.ota_offset);
+    kv_str(out, "otaStatus", ota_status);
+    kv_u32(out, "configSeq", config_seq);
+    kv_str(out, "configSector", if sector_b { "B" } else { "A" });
+    kv_str(out, "wifiSsid", station.ssid_str());
+    kv_u32(out, "wifiChannel", station.channel as u32);
+    let _ = out.write_str(",\"wifiScanCount\":");
+    write_i32(out, last_ap_count);
+    kv_u32(out, "pageVisits", page_visits);
+    kv_u32(out, "uptimeMs", tick_count());
+    let _ = out.write_str(",\"rssi\":");
+    write_i32(out, effective_rssi as i32);
+    kv_str(out, "ledState", led_state);
+    kv_str(out, "resetReason", m.reset_reason);
+    let _ = out.write_str("}");
 }
 
 /// Format `DeviceEventMessage` JSON (`iot/devices/esp8266-001/events`).
@@ -221,5 +316,20 @@ mod tests {
         assert!((1..12).contains(&n));
         assert_eq!(n, body.matches(r#""encryption":"WPA2_PSK"}"#).count());
         assert!(body.ends_with("}]}"));
+    }
+
+    #[test]
+    fn diagnostics_json_fits_within_fixed_mqtt_payload_buffer() {
+        let mut out = FixedStr::<PAYLOAD_BYTES>::new();
+        build_diagnostics_json(&mut out, "boot-ffffffff", "SLOW_BLINK", -58);
+        let json = out.as_str();
+        assert!(json.starts_with("{\"deviceId\":\""));
+        assert!(json.ends_with('}'));
+        assert!(json.contains("\"runtimeMode\":\""));
+        assert!(json.contains("\"heapSource\":\""));
+        assert!(json.contains("\"minFreeHeap\":"));
+        assert!(json.contains("\"kernelHeapTotal\":"));
+        assert!(json.contains("\"contextSwitches\":"));
+        assert!(out.as_bytes().len() < PAYLOAD_BYTES - 128);
     }
 }

@@ -523,7 +523,7 @@ fn iot_ab_flash_config_web_auth_mqtt_commands_and_ota() {
     init_iot_state();
 
     // 1. 5 failed logins trigger 60-second 429 lockout
-    let mut resp_body = crate::iot::json::FixedStr::<704>::new();
+    let mut resp_body = crate::iot::json::FixedStr::<768>::new();
     for i in 0..5 {
         let raw =
             b"POST /api/login HTTP/1.1\r\nContent-Length: 27\r\n\r\nusername=admin&password=bad";
@@ -1102,7 +1102,7 @@ fn iot_sdk_http_auth_is_incremental_and_bound_to_one_client() {
     IO.lock().unwrap().live = false;
     poll(&mut now);
     request(login("admin"));
-    for _ in 0..63 {
+    for _ in 0..15 {
         poll(&mut now);
         assert!(IO.lock().unwrap().response.is_empty());
     }
@@ -1124,11 +1124,11 @@ fn iot_sdk_http_auth_is_incremental_and_bound_to_one_client() {
             session, csrf, body.len(), body).into_bytes()
     }
     request(password_change());
-    for _ in 0..20 {
+    for _ in 0..5 {
         poll(&mut now);
     }
     with_iot_state(|st| st.session_active = false);
-    for _ in 20..64 {
+    for _ in 5..16 {
         poll(&mut now);
     }
     assert!(response_contains("401 Unauthorized"));
@@ -1136,13 +1136,13 @@ fn iot_sdk_http_auth_is_incremental_and_bound_to_one_client() {
     assert_eq!(load_or_init_config().unwrap().seq, 1);
 
     request(login("admin"));
-    for _ in 0..64 {
+    for _ in 0..16 {
         poll(&mut now);
     }
     assert!(response_contains("200 OK"));
     drain(&mut now);
     request(password_change());
-    for _ in 0..127 {
+    for _ in 0..31 {
         poll(&mut now);
         assert!(IO.lock().unwrap().response.is_empty());
     }

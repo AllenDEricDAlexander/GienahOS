@@ -17,11 +17,11 @@ const TX_STEPS_PER_POLL: usize = 2;
 const TX_STALL_TIMEOUT_MS: u32 = 3_000;
 const TX_TOTAL_TIMEOUT_MS: u32 = 15_000;
 const RX_TIMEOUT_MS: u32 = 1_800;
-const HANDLER_TIMEOUT_MS: u32 = 5_000;
+const HANDLER_TIMEOUT_MS: u32 = 15_000;
 const BIND_RETRY_MS: u32 = 1_000;
 
 pub type HeaderBuffer = FixedStr<768>;
-pub type BodyBuffer = FixedStr<704>;
+pub type BodyBuffer = FixedStr<768>;
 
 /// An immutable word-aligned byte stream, suitable for Flash-XIP data.
 /// The final word may contain padding after byte_len.
@@ -103,7 +103,7 @@ pub trait RequestHandler {
 }
 
 pub struct HttpBuffers {
-    rx: [u8; 768],
+    rx: [u8; 1152],
     hdr: HeaderBuffer,
     body: BodyBuffer,
 }
@@ -111,7 +111,7 @@ pub struct HttpBuffers {
 impl HttpBuffers {
     pub const fn new() -> Self {
         Self {
-            rx: [0; 768],
+            rx: [0; 1152],
             hdr: HeaderBuffer::new(),
             body: BodyBuffer::new(),
         }

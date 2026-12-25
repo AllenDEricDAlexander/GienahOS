@@ -15,7 +15,7 @@ use gienah_os_core::{device, kinfo};
 use gienah_service::{
     crypto,
     http::{extract_form_field, HttpMethod, ParsedHttpRequest},
-    json::FixedStr,
+    http_server::BodyBuffer,
 };
 
 pub enum HttpAction {
@@ -59,7 +59,7 @@ fn verify_password(config: &DeviceConfig, password: &str, proof: Option<&AuthPro
 pub fn handle_http_request(
     req: &ParsedHttpRequest<'_>,
     now_ms: u32,
-    body_out: &mut FixedStr<704>,
+    body_out: &mut BodyBuffer,
 ) -> HttpAction {
     handle_http_request_with_proof(req, now_ms, body_out, None)
 }
@@ -68,7 +68,7 @@ pub fn handle_http_request(
 pub(super) fn handle_http_request_with_proof(
     req: &ParsedHttpRequest<'_>,
     now_ms: u32,
-    body_out: &mut FixedStr<704>,
+    body_out: &mut BodyBuffer,
     proof: Option<&AuthProof>,
 ) -> HttpAction {
     body_out.clear();
@@ -144,9 +144,10 @@ pub(super) fn handle_http_request_with_proof(
                 "{{\"deviceId\":\"{}\",\"bootId\":\"{}\",\"count\":{},\"uptimeMs\":{},\
                  \"ip\":\"{}.{}.{}.{}\",\"wifiConnected\":{},\"rssi\":{},\
                  \"mqttEnabled\":{},\"mqttConnected\":{},\"mqttHost\":\"{}\",\"mqttPort\":{},\
+                 \"runtimeMode\":\"{}\",\"cpuFreqMHz\":{},\"heapTotal\":{},\
                  \"freeHeap\":{},\"maxFreeBlockSize\":{},\"heapFragmentation\":{},\
                  \"firmwareVersion\":\"{}\",\"firmwareTag\":\"{}\",\"buildTime\":\"{}\",\
-                 \"sketchSize\":{},\"freeSketchSpace\":{},\"ledState\":\"{}\",\
+                 \"sketchSize\":{},\"freeSketchSpace\":{},\"resetReason\":\"{}\",\"ledState\":\"{}\",\
                  \"otaEnabled\":{},\"otaStatus\":\"{}\",\"otaProgress\":{},\
                  \"wifiProbeEnabled\":{},\"wifiProbeInterval\":{},\"wifiScanCount\":{},\"wifiScanning\":{}}}",
                 DEVICE_ID,
@@ -163,6 +164,9 @@ pub(super) fn handle_http_request_with_proof(
                 cfg!(feature = "mqtt") && st.mqtt_connected,
                 st.config.mqtt_host_str(),
                 st.config.mqtt_port,
+                m.runtime_mode,
+                m.cpu_mhz,
+                m.heap_capacity,
                 m.free_heap,
                 m.max_free_block,
                 m.heap_frag,
@@ -171,6 +175,7 @@ pub(super) fn handle_http_request_with_proof(
                 BUILD_TIME,
                 m.sketch_size,
                 m.free_ota_space,
+                m.reset_reason,
                 st.led.state_name(),
                 cfg!(feature = "ota"),
                 st.ota_status(),
@@ -450,7 +455,7 @@ fn save_wifi(
     st: &mut IotState,
     req: &ParsedHttpRequest<'_>,
     now: u32,
-    out: &mut FixedStr<704>,
+    out: &mut BodyBuffer,
 ) -> HttpAction {
     if !st.has_valid_session(req.cookie, now) {
         return json_err_into(out, 401, "请先登录");
@@ -499,7 +504,7 @@ fn save_wifi(
     json_ok_into(out)
 }
 
-fn json_ok_into(body_out: &mut FixedStr<704>) -> HttpAction {
+fn json_ok_into(body_out: &mut BodyBuffer) -> HttpAction {
     body_out.set_str("{\"ok\":true}");
     HttpAction::Json {
         status: 200,
@@ -508,7 +513,7 @@ fn json_ok_into(body_out: &mut FixedStr<704>) -> HttpAction {
     }
 }
 
-fn json_err_into(body_out: &mut FixedStr<704>, status: u16, msg: &str) -> HttpAction {
+fn json_err_into(body_out: &mut BodyBuffer, status: u16, msg: &str) -> HttpAction {
     body_out.clear();
     let _ = write!(body_out, "{{\"error\":\"{}\"}}", msg);
     HttpAction::Json {
@@ -599,7 +604,7 @@ impl PendingAuth {
         req: &ParsedHttpRequest<'_>,
         now_ms: u32,
     ) -> Option<AuthProof> {
-        const ROUNDS_PER_POLL: u16 = 64;
+        const ROUNDS_PER_POLL: u16 = 256;
         let digest = self.kdf.advance(ROUNDS_PER_POLL)?;
         if let Some((old, new_salt)) = self.replacement {
             return Some(AuthProof {
@@ -687,7 +692,7 @@ mod tests {
             state.page_visits = u32::MAX;
             record
         });
-        let mut body = FixedStr::<704>::new();
+        let mut body = BodyBuffer::new();
         let change = "host=192.168.5.20&port=1883";
         let unauthorized = request(HttpMethod::Post, "/api/mqtt", "", "", change);
         assert!(matches!(

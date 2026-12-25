@@ -1,11 +1,13 @@
-//! # GienahOS Firmware Entry for STM32F103C8 BluePill
-//!
-//! Runs the **exact same** `gienah_os` Console, Interactive Shell (`ps`, `free`, `uptime`, `stats`),
-//! `EventGroup`, `Queue`, `SoftwareTimer`, and LED Blinky suite as ESP8266!
+//! Cortex-M3 entry shared by BluePill and the QEMU LM3S target.
+//! The board owns clocks and pin reservations. The optional second stage
+//! validates the application before handing off to this reset vector.
 
 #![no_std]
 #![no_main]
 
+#[cfg(feature = "bootloader")]
+#[path = "../../boot_check.rs"]
+mod boot;
 mod bsp;
 
 use bsp::BluePillBoard;
@@ -29,8 +31,17 @@ fn main() -> ! {
     );
     kinfo!("USART1 ready on PA9(TX)/PA10(RX) @ 115200 8N1");
 
-    // Identical portable OS task suite & interactive Shell as ESP8266!
-    gienah_os::demo::spawn_portable_suite(board.led).expect("spawn portable OS suite");
+    gienah_os::runtime::probe();
+    #[cfg(feature = "shell")]
+    gienah_os::runtime::start_shell().expect("start shell");
+    #[cfg(not(feature = "demo"))]
+    let _led = board.led;
+    #[cfg(feature = "demo")]
+    gienah_os::demo::spawn_portable_suite(board.led).expect("spawn demo");
+    #[cfg(feature = "bootloader")]
+    boot::init();
+    #[cfg(feature = "watchdog")]
+    bsp::enable_watchdog();
 
     start_scheduler(cpu_hz)
 }

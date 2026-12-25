@@ -317,6 +317,13 @@ impl PwmController for Stm32Tim2Pwm {
             return Err(HalError::InvalidChannel);
         }
         let duty = duty_permille.min(1_000);
+        // TIM2's prescaler and auto-reload are common to all four channels.
+        // Other active channels must retain their configured frequency.
+        if self.active.iter().enumerate().any(|(i, active)| {
+            i != channel as usize && active.is_some_and(|(freq, _)| freq != freq_hz)
+        }) {
+            return Err(HalError::Busy);
+        }
         unsafe {
             // Enable TIM2 on APB1 (bit 0) and PA0..PA3 AF push-pull (CNF=0b10, MODE=0b10 => 0b1010)
             reg_write(RCC_APB1ENR, reg_read(RCC_APB1ENR) | 1);
@@ -360,6 +367,11 @@ impl PwmController for Stm32Tim2Pwm {
         }
         let _ = Stm32GpioPin::into_push_pull_output(GpioPort::A, channel, false);
         self.active[channel as usize] = None;
+        if self.active.iter().all(Option::is_none) {
+            unsafe {
+                reg_write(TIM2_CR1, reg_read(TIM2_CR1) & !1);
+            }
+        }
         Ok(())
     }
 
@@ -409,6 +421,14 @@ impl AdcController for Stm32Adc1 {
     #[inline]
     fn resolution_bits(&self) -> u8 {
         12
+    }
+
+    fn gpio_pin(&self, channel: u8) -> Option<u8> {
+        match channel {
+            0..=7 => Some(channel),
+            8..=9 => Some(channel + 8),
+            _ => None,
+        }
     }
 
     fn read_raw(&mut self, channel: u8) -> Result<u16, HalError> {

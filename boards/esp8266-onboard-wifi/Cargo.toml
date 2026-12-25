@@ -9,11 +9,24 @@ description = "GienahOS Onboard 2.4GHz Wi-Fi BSP for ESP8266 NodeMCU (Pure-Rust 
 name = "gienah_esp8266_onboard_wifi"
 crate-type = ["staticlib"]
 
+[features]
+default = ["shell", "iot", "ext-oled"]
+ext-oled = []
+shell = ["gienah-os/shell"]
+fs = ["gienah-os/fs"]
+iot-base = ["gienah-os/iot-base"]
+web = ["iot-base", "gienah-os/web"]
+mqtt = ["iot-base", "gienah-os/mqtt"]
+ota = ["iot-base", "gienah-os/ota"]
+iot = ["web", "mqtt", "ota", "gienah-os/iot"]
+flash-fs = ["fs", "esp8266-hal/flash-fs"]
+
 [dependencies]
+gienah-bootloader = { path = "../../bootloader/common" }
 gienah-hal = { path = "../../hal/gienah-hal" }
 esp8266-hal = { path = "../../hal/esp8266-hal", features = ["sdk-hosted"] }
 gienah-kernel = { path = "../../kernel", features = ["alloc", "xtensa-lx106", "sdk-hosted"] }
-gienah-os = { path = "../../os", features = ["alloc", "xtensa-lx106", "sdk-hosted", "iot"] }
+gienah-os = { path = "../../os", default-features = false, features = ["alloc", "xtensa-lx106", "sdk-hosted"] }
 
 [profile.dev]
 opt-level = "s"
@@ -23,6 +36,6 @@ panic = "abort"
 [profile.release]
 opt-level = "s"
 debug = 1
-lto = false
+lto = true
 codegen-units = 1
 panic = "abort"

@@ -78,6 +78,8 @@ pub(crate) mod rom {
         pub fn rom_ets_delay_us(us: u32);
         pub fn rom_ets_update_cpu_frequency(mhz: u32);
         pub fn rom_ets_wdt_disable();
+        #[cfg(not(feature = "qemu"))]
+        pub fn rom_ets_wdt_enable();
     }
 }
 

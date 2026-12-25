@@ -3,19 +3,20 @@
 use core::cell::UnsafeCell;
 #[cfg(not(feature = "qemu"))]
 use core::mem::MaybeUninit;
+use gienah_os::resource::{reserve_pin, Owner};
 
 #[cfg(not(feature = "qemu"))]
 use gienah_hal::{ActiveLowLed, BluetoothModule, SoftI2c, WifiModule};
 #[cfg(feature = "qemu")]
 use gienah_hal::{BluetoothModule, Led, WifiModule};
+use gienah_kernel::TaskId;
 #[cfg(feature = "ext-oled")]
 use gienah_os::drivers::Ssd1306SharedI2c;
 #[cfg(feature = "qemu")]
 use gienah_os::drivers::{AtBleDriver, AtWifiDriver};
-use gienah_kernel::TaskId;
-use gienah_os::{console, device};
 #[cfg(feature = "qemu")]
 use gienah_os::qemu_sim::{self, VirtualAtUart, VirtualI2cBus};
+use gienah_os::{console, device};
 #[cfg(not(feature = "qemu"))]
 use gienah_stm32f1_hal::stm32f1xx_hal::{pac, prelude::*, rcc::Config};
 #[cfg(not(feature = "qemu"))]
@@ -72,21 +73,33 @@ impl gienah_hal::GpioController for QemuSimIo {
     fn is_pin_valid(&self, pin: u8) -> bool {
         pin < 32
     }
-    fn set_pin_mode(&mut self, pin: u8, _mode: gienah_hal::PinMode) -> Result<(), gienah_hal::HalError> {
-        if pin >= 32 { return Err(gienah_hal::HalError::InvalidChannel); }
+    fn set_pin_mode(
+        &mut self,
+        pin: u8,
+        _mode: gienah_hal::PinMode,
+    ) -> Result<(), gienah_hal::HalError> {
+        if pin >= 32 {
+            return Err(gienah_hal::HalError::InvalidChannel);
+        }
         Ok(())
     }
     fn write_pin(&mut self, pin: u8, high: bool) -> Result<(), gienah_hal::HalError> {
-        if pin >= 32 { return Err(gienah_hal::HalError::InvalidChannel); }
+        if pin >= 32 {
+            return Err(gienah_hal::HalError::InvalidChannel);
+        }
         self.pins[pin as usize] = high;
         Ok(())
     }
     fn read_pin(&self, pin: u8) -> Result<bool, gienah_hal::HalError> {
-        if pin >= 32 { return Err(gienah_hal::HalError::InvalidChannel); }
+        if pin >= 32 {
+            return Err(gienah_hal::HalError::InvalidChannel);
+        }
         Ok(self.pins[pin as usize])
     }
     fn toggle_pin(&mut self, pin: u8) -> Result<bool, gienah_hal::HalError> {
-        if pin >= 32 { return Err(gienah_hal::HalError::InvalidChannel); }
+        if pin >= 32 {
+            return Err(gienah_hal::HalError::InvalidChannel);
+        }
         self.pins[pin as usize] = !self.pins[pin as usize];
         Ok(self.pins[pin as usize])
     }
@@ -94,50 +107,75 @@ impl gienah_hal::GpioController for QemuSimIo {
 
 #[cfg(feature = "qemu")]
 impl gienah_hal::PwmController for QemuSimIo {
-    fn max_channel(&self) -> u8 { 3 }
+    fn max_channel(&self) -> u8 {
+        3
+    }
     fn set_pwm(&mut self, ch: u8, f: u32, d: u16) -> Result<(), gienah_hal::HalError> {
-        if ch > 3 { return Err(gienah_hal::HalError::InvalidChannel); }
+        if ch > 3 {
+            return Err(gienah_hal::HalError::InvalidChannel);
+        }
         self.pwm[ch as usize] = Some((f, d));
         Ok(())
     }
     fn disable_pwm(&mut self, ch: u8) -> Result<(), gienah_hal::HalError> {
-        if ch > 3 { return Err(gienah_hal::HalError::InvalidChannel); }
+        if ch > 3 {
+            return Err(gienah_hal::HalError::InvalidChannel);
+        }
         self.pwm[ch as usize] = None;
         Ok(())
     }
     fn get_pwm(&self, ch: u8) -> Result<Option<(u32, u16)>, gienah_hal::HalError> {
-        if ch > 3 { return Err(gienah_hal::HalError::InvalidChannel); }
+        if ch > 3 {
+            return Err(gienah_hal::HalError::InvalidChannel);
+        }
         Ok(self.pwm[ch as usize])
     }
 }
 
 #[cfg(feature = "qemu")]
 impl gienah_hal::AdcController for QemuSimIo {
-    fn resolution_bits(&self) -> u8 { 12 }
+    fn resolution_bits(&self) -> u8 {
+        12
+    }
     fn read_raw(&mut self, ch: u8) -> Result<u16, gienah_hal::HalError> {
-        if ch > 9 { return Err(gienah_hal::HalError::InvalidChannel); }
+        if ch > 9 {
+            return Err(gienah_hal::HalError::InvalidChannel);
+        }
         Ok(2048)
     }
     fn read_millivolts(&mut self, ch: u8) -> Result<u16, gienah_hal::HalError> {
-        if ch > 9 { return Err(gienah_hal::HalError::InvalidChannel); }
+        if ch > 9 {
+            return Err(gienah_hal::HalError::InvalidChannel);
+        }
         Ok(1650)
     }
 }
 
 #[cfg(feature = "qemu")]
-static QEMU_GPIO: SyncStatic<QemuSimIo> = SyncStatic(UnsafeCell::new(QemuSimIo { pins: [false; 32], pwm: [None; 4] }));
+static QEMU_GPIO: SyncStatic<QemuSimIo> = SyncStatic(UnsafeCell::new(QemuSimIo {
+    pins: [false; 32],
+    pwm: [None; 4],
+}));
 #[cfg(feature = "qemu")]
-static QEMU_PWM: SyncStatic<QemuSimIo> = SyncStatic(UnsafeCell::new(QemuSimIo { pins: [false; 32], pwm: [None; 4] }));
+static QEMU_PWM: SyncStatic<QemuSimIo> = SyncStatic(UnsafeCell::new(QemuSimIo {
+    pins: [false; 32],
+    pwm: [None; 4],
+}));
 #[cfg(feature = "qemu")]
-static QEMU_ADC: SyncStatic<QemuSimIo> = SyncStatic(UnsafeCell::new(QemuSimIo { pins: [false; 32], pwm: [None; 4] }));
+static QEMU_ADC: SyncStatic<QemuSimIo> = SyncStatic(UnsafeCell::new(QemuSimIo {
+    pins: [false; 32],
+    pwm: [None; 4],
+}));
 #[cfg(feature = "qemu")]
 static QEMU_I2C: SyncStatic<VirtualI2cBus> = SyncStatic(UnsafeCell::new(VirtualI2cBus::new()));
 #[cfg(feature = "qemu")]
-static QEMU_WIFI: SyncStatic<AtWifiDriver<VirtualAtUart>> =
-    SyncStatic(UnsafeCell::new(AtWifiDriver::new(VirtualAtUart::new_wifi(), 64)));
+static QEMU_WIFI: SyncStatic<AtWifiDriver<VirtualAtUart>> = SyncStatic(UnsafeCell::new(
+    AtWifiDriver::new(VirtualAtUart::new_wifi(), 64),
+));
 #[cfg(feature = "qemu")]
-static QEMU_BLE: SyncStatic<AtBleDriver<VirtualAtUart>> =
-    SyncStatic(UnsafeCell::new(AtBleDriver::new(VirtualAtUart::new_ble(), 64)));
+static QEMU_BLE: SyncStatic<AtBleDriver<VirtualAtUart>> = SyncStatic(UnsafeCell::new(
+    AtBleDriver::new(VirtualAtUart::new_ble(), 64),
+));
 
 #[cfg(not(feature = "qemu"))]
 pub type BoardLedType = ActiveLowLed<Stm32GpioPin>;
@@ -152,9 +190,22 @@ pub struct BluePillBoard {
 
 impl BluePillBoard {
     pub fn init() -> Self {
+        for (pin, owner) in [
+            (9, Owner::CONSOLE),
+            (10, Owner::CONSOLE),
+            (22, Owner::I2C),
+            (23, Owner::I2C),
+            (45, Owner::LED),
+        ] {
+            reserve_pin(pin, owner).expect("conflicting board pin");
+        }
         #[cfg(not(feature = "qemu"))]
         {
             let dp = pac::Peripherals::take().unwrap();
+            #[cfg(feature = "watchdog")]
+            unsafe {
+                *WATCHDOG.0.get() = Some(IndependentWatchdog::new(dp.IWDG));
+            }
             let mut flash = dp.FLASH.constrain();
             let rcc = dp.RCC.freeze(Config::hsi().sysclk(8.MHz()), &mut flash.acr);
 
@@ -173,20 +224,29 @@ impl BluePillBoard {
             let led = ActiveLowLed(Stm32GpioPin::into_push_pull_output(GpioPort::C, 13, true));
 
             unsafe {
-                device::register_gpio("stm32-gpio(PA..PC)", &mut *BOARD_GPIO.0.get());
+                device::register_gpio_named(
+                    "gpio0",
+                    "stm32-gpio(PA..PC)",
+                    &mut *BOARD_GPIO.0.get(),
+                )
+                .expect("register gpio0");
                 let pwm_ref = (*BOARD_PWM.0.get()).write(Stm32Tim2Pwm::new(clock.pclk1_hz));
-                device::register_pwm("stm32-tim2-pwm(PA0..3)", pwm_ref);
-                device::register_adc("stm32-adc1-12bit", &mut *BOARD_ADC.0.get());
+                device::register_pwm_named("pwm0", "stm32-tim2-pwm(PA0..3)", pwm_ref)
+                    .expect("register pwm0");
+                device::register_adc_named("adc0", "stm32-adc1-12bit", &mut *BOARD_ADC.0.get())
+                    .expect("register adc0");
 
                 let i2c_ref = (*BOARD_I2C.0.get()).write(SoftI2c::new(
                     Stm32OpenDrainPin::new(GpioPort::B, 7),
                     Stm32OpenDrainPin::new(GpioPort::B, 6),
                     16,
                 ));
-                device::register_i2c("soft-i2c(SDA=PB7,SCL=PB6)", i2c_ref);
+                device::register_i2c_named("i2c0", "soft-i2c(SDA=PB7,SCL=PB6)", i2c_ref)
+                    .expect("register i2c0");
 
                 #[cfg(feature = "ext-oled")]
-                device::register_display(&mut *BOARD_OLED.0.get());
+                device::register_display_named("disp0", &mut *BOARD_OLED.0.get())
+                    .expect("register disp0");
             }
 
             gienah_kernel::set_stack_overflow_hook(Some(on_stack_overflow));
@@ -213,14 +273,29 @@ impl BluePillBoard {
             };
 
             unsafe {
-                device::register_gpio("qemu-cm3-gpio(0..31)", &mut *QEMU_GPIO.0.get());
-                device::register_pwm("qemu-cm3-pwm(0..3)", &mut *QEMU_PWM.0.get());
-                device::register_adc("qemu-cm3-adc(12bit)", &mut *QEMU_ADC.0.get());
-                device::register_i2c("qemu-virtual-i2c(0x3C,0x76)", &mut *QEMU_I2C.0.get());
-                device::register_wifi(&mut *QEMU_WIFI.0.get());
-                device::register_bluetooth(&mut *QEMU_BLE.0.get());
+                device::register_gpio_named(
+                    "gpio0",
+                    "qemu-cm3-gpio(0..31)",
+                    &mut *QEMU_GPIO.0.get(),
+                )
+                .expect("register gpio0");
+                device::register_pwm_named("pwm0", "qemu-cm3-pwm(0..3)", &mut *QEMU_PWM.0.get())
+                    .expect("register pwm0");
+                device::register_adc_named("adc0", "qemu-cm3-adc(12bit)", &mut *QEMU_ADC.0.get())
+                    .expect("register adc0");
+                device::register_i2c_named(
+                    "i2c0",
+                    "qemu-virtual-i2c(0x3C,0x76)",
+                    &mut *QEMU_I2C.0.get(),
+                )
+                .expect("register i2c0");
+                device::register_wifi_named("wifi0", &mut *QEMU_WIFI.0.get())
+                    .expect("register wifi0");
+                device::register_bluetooth_named("ble0", &mut *QEMU_BLE.0.get())
+                    .expect("register ble0");
                 #[cfg(feature = "ext-oled")]
-                device::register_display(&mut *BOARD_OLED.0.get());
+                device::register_display_named("disp0", &mut *BOARD_OLED.0.get())
+                    .expect("register disp0");
                 qemu_sim::register_qemu_plug_command();
             }
 
@@ -254,4 +329,30 @@ fn on_stack_overflow(id: TaskId, name: &'static str) {
     loop {
         core::hint::spin_loop();
     }
+}
+
+#[cfg(all(feature = "watchdog", not(feature = "qemu")))]
+use gienah_stm32f1_hal::stm32f1xx_hal::watchdog::IndependentWatchdog;
+
+#[cfg(all(feature = "watchdog", not(feature = "qemu")))]
+static WATCHDOG: SyncStatic<Option<IndependentWatchdog>> = SyncStatic(UnsafeCell::new(None));
+
+#[cfg(feature = "watchdog")]
+pub fn enable_watchdog() {
+    // Board init and the subsequent idle hook are the only accessors.
+    #[cfg(not(feature = "qemu"))]
+    unsafe {
+        (*WATCHDOG.0.get())
+            .as_mut()
+            .unwrap()
+            .start(8000u32.millis());
+    }
+    gienah_os::watchdog::enable(|| {
+        #[cfg(all(feature = "qemu", feature = "bootloader"))]
+        gienah_bootloader_stm32::service_watchdog();
+        #[cfg(not(feature = "qemu"))]
+        unsafe {
+            (*WATCHDOG.0.get()).as_mut().unwrap().feed()
+        };
+    });
 }

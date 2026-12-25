@@ -3,19 +3,33 @@ name = "gienah-os"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Chip-agnostic OS Services Layer for GienahOS (Console/Logging, Interactive Shell, EventGroups, Software Timers)"
+description = "Board-facing GienahOS facade and firmware feature selection"
 
 [features]
-default = ["alloc"]
-alloc = ["gienah-kernel/alloc"]
-iot = ["alloc"]
+default = ["alloc", "shell"]
+shell = ["gienah-iot-node?/shell"]
+demo = ["alloc", "shell"]
+qemu = []
+alloc = ["gienah-kernel/alloc", "gienah-os-core/alloc", "gienah-service/alloc"]
+fs = ["gienah-os-core/fs", "gienah-service/fs"]
+iot-base = ["alloc", "dep:gienah-iot-node"]
+web = ["iot-base", "gienah-iot-node/web"]
+mqtt = ["iot-base", "gienah-iot-node/mqtt"]
+ota = ["iot-base", "gienah-iot-node/ota"]
+iot = ["web", "mqtt", "ota"]
 xtensa-lx106 = ["gienah-kernel/xtensa-lx106"]
 cortex-m3 = ["gienah-kernel/cortex-m3"]
-sdk-hosted = ["gienah-kernel/sdk-hosted"]
+sdk-hosted = ["gienah-os-core/sdk-hosted", "gienah-kernel/sdk-hosted", "gienah-service/sdk-hosted", "gienah-iot-node?/sdk-hosted"]
 
 [dependencies]
 gienah-kernel = { path = "../kernel", default-features = false }
 gienah-hal = { path = "../hal/gienah-hal" }
+gienah-os-core = { path = "core" }
+gienah-service = { path = "../service" }
+gienah-drivers = { path = "../drivers" }
+gienah-iot-node = { path = "../firmware/iot-node", optional = true }
 
 [dev-dependencies]
 gienah-kernel = { path = "../kernel", features = ["alloc", "std-mock"] }
+gienah-os-core = { path = "core", features = ["test-hooks"] }
+gienah-service = { path = "../service", features = ["test-hooks"] }

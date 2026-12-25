@@ -129,19 +129,16 @@ fn cmd_stats(_args: &str, out: &mut dyn Write) {
 }
 
 #[cfg(feature = "alloc")]
-pub fn spawn_portable_suite<L>(mut led: L) -> Result<(), KernelError>
+pub fn spawn_portable_suite<L>(led: L) -> Result<(), KernelError>
 where
     L: Led + Send + 'static,
 {
-    // Probe all mounted hot-pluggable expansion slots before spawning tasks!
-    let (disp_st, wifi_st, ble_st) = device::probe_all();
-    kinfo!(
-        "Peripheral discovery: disp0={} | wifi0={} | ble0={}",
-        disp_st.as_str(),
-        wifi_st.as_str(),
-        ble_st.as_str()
-    );
-
+    // The product effect service is the sole owner of the LED when enabled.
+    #[cfg(feature = "iot-base")]
+    let _ = led;
+    #[cfg(not(feature = "iot-base"))]
+    let mut led = led;
+    #[cfg(not(feature = "iot-base"))]
     spawn_closure("led_blinky", 6, 768, move || {
         led.turn_on();
         let mut last_wake = tick_count();
@@ -153,15 +150,15 @@ where
         }
     })?;
 
-    spawn("worker_rx", 5, 1152, consumer_task, ptr::null_mut())?;
+    // The LX106 display and logging call path needs more stack than Thumb.
+    let worker_bytes = if cfg!(target_arch = "xtensa") {
+        1408
+    } else {
+        1152
+    };
+    spawn("worker_rx", 5, worker_bytes, consumer_task, ptr::null_mut())?;
     spawn("sensor_tx", 4, 768, producer_task, ptr::null_mut())?;
     shell::register_command("stats", "Show demo queue/event/LED counters", cmd_stats)?;
-    #[cfg(target_arch = "xtensa")]
-    let shell_stack = 2688usize;
-    #[cfg(not(target_arch = "xtensa"))]
-    let shell_stack = 1920usize;
-    shell::spawn_shell_task(2, shell_stack)?;
-
     let tmr = timer::create(
         "hb_1s",
         1_000,

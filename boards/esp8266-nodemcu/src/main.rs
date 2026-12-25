@@ -1,12 +1,23 @@
-//! # GienahOS Firmware Entry for ESP8266 NodeMCU / Wemos D1 Mini
-//!
-//! Assembles the 5-layer stack:
-//! `esp8266-hal` -> `gienah-kernel` (`xtensa-lx106`) -> `gienah-os` -> `NodeMcuBoard` -> `demo::spawn_portable_suite`.
+//! Native Xtensa entry for the physical NodeMCU or the QEMU LX106 machine.
+//! The selected profile determines which drivers and services start before
+//! the scheduler takes over.
 
 #![no_std]
 #![no_main]
 #![cfg_attr(target_arch = "xtensa", feature(asm_experimental_arch))]
 
+#[cfg(all(feature = "ext-at-net", feature = "onboard-hspi"))]
+compile_error!("HSPI and the AT UART both require GPIO12 and GPIO14");
+#[cfg(all(
+    feature = "iot-base",
+    not(any(feature = "ext-at-net", feature = "qemu"))
+))]
+compile_error!("IoT services require a network driver (ext-at-net)");
+#[cfg(all(feature = "bootloader", not(feature = "qemu")))]
+compile_error!("The LX106 dual-slot loader is available only on the QEMU board");
+#[cfg(feature = "bootloader")]
+#[path = "../../boot_check.rs"]
+mod boot;
 mod bsp;
 
 use bsp::NodeMcuBoard;
@@ -38,9 +49,22 @@ fn main() -> ! {
         board.chip.mac[5]
     );
 
-    // Launch portable OS task suite, interactive UART Shell, AND migrated Web/MQTT/OTA IoT Console!
-    gienah_os::demo::spawn_portable_suite(board.led).expect("spawn portable OS suite");
-    gienah_os::iot::spawn_iot_suite().expect("spawn migrated IoT Console suite");
+    gienah_os::runtime::probe();
+    #[cfg(feature = "shell")]
+    gienah_os::runtime::start_shell().expect("start shell");
+    #[cfg(not(feature = "demo"))]
+    let _led = board.led;
+    #[cfg(feature = "demo")]
+    gienah_os::demo::spawn_portable_suite(board.led).expect("spawn demo");
+    #[cfg(feature = "iot-base")]
+    gienah_os::iot::spawn_iot_suite().expect("start IoT services");
 
+    #[cfg(feature = "bootloader")]
+    boot::init();
+    #[cfg(feature = "watchdog")]
+    {
+        esp8266_hal::Esp8266Wdt::enable();
+        gienah_os::watchdog::enable(esp8266_hal::Esp8266Wdt::feed_static);
+    }
     start_scheduler(cpu_hz)
 }

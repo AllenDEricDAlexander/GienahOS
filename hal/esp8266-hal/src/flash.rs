@@ -3,6 +3,7 @@
 //! ## 4 MB (`32 Mbit`) Flash Partition Safety Map
 //! - `0x00_0000 .. 0x0F_FFFF` (`  1 MB`): Active Boot Header + Slot 0 `.irom0.text` XIP (**Write-Protected**)
 //! - `0x10_0000 .. 0x1E_FFFF` (`960 KB`): OTA Download Staging Slot 1 (`Esp8266Flash::ota_region`)
+//! - `0x1F_0000 .. 0x1F_1FFF` (opt-in): two copy-on-write file sectors
 //! - `0x3F_9000 .. 0x3F_9FFF` (`  4 KB`): Persistent `DeviceConfig` Ping-Pong Sector A
 //! - `0x3F_A000 .. 0x3F_AFFF` (`  4 KB`): Persistent `DeviceConfig` Ping-Pong Sector B
 //! - `0x3F_B000 .. 0x3F_FFFF` (` 20 KB`): ESP8266 `RF_CAL` & Wi-Fi Calibration Sectors (**Write-Protected**)
@@ -17,6 +18,12 @@ pub const FLASH_TOTAL_BYTES: u32 = 4 * 1024 * 1024;
 pub const FLASH_SECTOR_BYTES: u32 = 4096;
 pub const OTA_SLOT1_OFFSET: u32 = 0x10_0000;
 pub const OTA_SLOT1_CAPACITY: u32 = 960 * 1024;
+/// Reserved only in the flash-fs profile. Never auto-format unknown data.
+pub const FILE_SECTORS: Option<(u32, u32)> = if cfg!(feature = "flash-fs") {
+    Some((0x1F_0000, 0x1F_1000))
+} else {
+    None
+};
 pub const CONFIG_SECTOR_A: u32 = 0x3F_9000;
 pub const CONFIG_SECTOR_B: u32 = 0x3F_A000;
 /// Boundary above which ESP8266 RF calibration & SDK parameters live — never overwrite!
@@ -30,11 +37,17 @@ const EBOOT_MAGIC: u32 = 0xEB00_1000;
 const EBOOT_ACTION_COPY_RAW: u32 = 0x0000_0001;
 
 #[inline]
-fn is_writable_range(offset: u32, len: u32) -> bool {
+pub fn is_writable_range(offset: u32, len: u32) -> bool {
     let Some(end) = offset.checked_add(len) else {
         return false;
     };
-    offset >= OTA_SLOT1_OFFSET && end <= PROTECTED_RF_CAL_START
+    let within = |start, size| offset >= start && end <= start + size;
+    within(OTA_SLOT1_OFFSET, OTA_SLOT1_CAPACITY)
+        || within(CONFIG_SECTOR_A, FLASH_SECTOR_BYTES)
+        || within(CONFIG_SECTOR_B, FLASH_SECTOR_BYTES)
+        || FILE_SECTORS.map_or(false, |(a, b)| {
+            within(a, FLASH_SECTOR_BYTES) || within(b, FLASH_SECTOR_BYTES)
+        })
 }
 
 /// Compute `eboot_command.c`-compatible MSB-first CRC-32 (`poly = 0x04C11DB7`, init `0xFFFFFFFF`, no final XOR).
@@ -129,11 +142,11 @@ unsafe fn iram_spi_erase_sector(sector: u16) -> i32 {
 #[cfg(all(target_arch = "xtensa", not(feature = "qemu")))]
 #[link_section = ".iram1.text"]
 #[inline(never)]
-unsafe fn iram_spi_read_word(addr: u32, out_word: *mut u32) -> i32 {
+unsafe fn iram_spi_read_aligned(addr: u32, out_words: *mut u32, len: u32) -> i32 {
     let prev_ps: u32;
     core::arch::asm!("rsil {0}, 15", out(reg) prev_ps, options(nomem, nostack));
     let fc = iram_cache_suspend();
-    let rc = crate::rom::rom_SPIRead(addr, out_word, 4);
+    let rc = crate::rom::rom_SPIRead(addr, out_words, len);
     iram_cache_resume(fc);
     core::arch::asm!("wsr {0}, ps", "rsync", in(reg) prev_ps, options(nomem, nostack));
     rc
@@ -169,6 +182,8 @@ pub struct Esp8266Flash {
     cfg_b: [u8; QEMU_CFG_WINDOW],
     #[cfg(feature = "qemu")]
     ota_win: [u8; QEMU_OTA_WINDOW],
+    #[cfg(all(feature = "qemu", feature = "flash-fs"))]
+    files: [[u8; 512]; 2],
 }
 
 impl Esp8266Flash {
@@ -180,7 +195,31 @@ impl Esp8266Flash {
             cfg_b: [0xFF; QEMU_CFG_WINDOW],
             #[cfg(feature = "qemu")]
             ota_win: [0xFF; QEMU_OTA_WINDOW],
+            #[cfg(all(feature = "qemu", feature = "flash-fs"))]
+            files: [[0xFF; 512]; 2],
         }
+    }
+}
+
+// The emulator stores just the programmable prefix of each NOR sector.
+// Writes beyond the window are rejected. The remaining read-only bytes
+// are erased (0xff), so mount can inspect the complete reserved sector.
+#[cfg(feature = "qemu")]
+impl Esp8266Flash {
+    fn emulated_window(&mut self, at: u32) -> Result<(&mut [u8], usize), HalError> {
+        let base = at & !(FLASH_SECTOR_BYTES - 1);
+        let within = (at - base) as usize;
+        let win: &mut [u8] = match base {
+            CONFIG_SECTOR_A => &mut self.cfg_a,
+            CONFIG_SECTOR_B => &mut self.cfg_b,
+            OTA_SLOT1_OFFSET => &mut self.ota_win,
+            #[cfg(feature = "flash-fs")]
+            x if Some(x) == FILE_SECTORS.map(|p| p.0) => &mut self.files[0],
+            #[cfg(feature = "flash-fs")]
+            x if Some(x) == FILE_SECTORS.map(|p| p.1) => &mut self.files[1],
+            _ => return Err(HalError::InvalidChannel),
+        };
+        Ok((win, within))
     }
 }
 
@@ -206,6 +245,10 @@ impl FlashStorage for Esp8266Flash {
         FLASH_TOTAL_BYTES
     }
 
+    fn file_sectors(&self) -> Option<(u32, u32)> {
+        FILE_SECTORS
+    }
+
     fn config_sector_offsets(&self) -> (u32, u32) {
         (CONFIG_SECTOR_A, CONFIG_SECTOR_B)
     }
@@ -225,17 +268,20 @@ impl FlashStorage for Esp8266Flash {
         #[cfg(all(target_arch = "xtensa", not(feature = "qemu")))]
         unsafe {
             let mut pos = 0usize;
+            // The ROM driver requires four-byte alignment. Batch at most 128
+            // bytes per cache suspension and preserve unaligned user ranges.
+            let mut scratch = [0u32; 32];
             while pos < buf.len() {
                 let cur_addr = offset + (pos as u32);
                 let aligned = cur_addr & !3;
-                let byte_in_word = (cur_addr & 3) as usize;
-                let mut word = 0u32;
-                if iram_spi_read_word(aligned, ptr::addr_of_mut!(word)) != 0 {
+                let start = (cur_addr & 3) as usize;
+                let copy_n = (128 - start).min(buf.len() - pos);
+                let raw_len = (copy_n + start + 3) & !3;
+                if iram_spi_read_aligned(aligned, scratch.as_mut_ptr(), raw_len as u32) != 0 {
                     return Err(HalError::ProtocolError);
                 }
-                let bytes = word.to_le_bytes();
-                let copy_n = (4 - byte_in_word).min(buf.len() - pos);
-                buf[pos..pos + copy_n].copy_from_slice(&bytes[byte_in_word..byte_in_word + copy_n]);
+                let bytes = core::slice::from_raw_parts(scratch.as_ptr().cast::<u8>(), raw_len);
+                buf[pos..pos + copy_n].copy_from_slice(&bytes[start..start + copy_n]);
                 pos += copy_n;
             }
             return Ok(());
@@ -243,18 +289,15 @@ impl FlashStorage for Esp8266Flash {
 
         #[cfg(feature = "qemu")]
         {
-            for (i, dst) in buf.iter_mut().enumerate() {
-                let addr = offset + (i as u32);
-                *dst = if addr >= CONFIG_SECTOR_A && addr < CONFIG_SECTOR_A + (QEMU_CFG_WINDOW as u32) {
-                    self.cfg_a[(addr - CONFIG_SECTOR_A) as usize]
-                } else if addr >= CONFIG_SECTOR_B && addr < CONFIG_SECTOR_B + (QEMU_CFG_WINDOW as u32) {
-                    self.cfg_b[(addr - CONFIG_SECTOR_B) as usize]
-                } else if addr >= OTA_SLOT1_OFFSET && addr < OTA_SLOT1_OFFSET + (QEMU_OTA_WINDOW as u32) {
-                    self.ota_win[(addr - OTA_SLOT1_OFFSET) as usize]
-                } else {
-                    0xFF
-                };
+            let (win, pos) = self.emulated_window(offset)?;
+            if buf.len() > FLASH_SECTOR_BYTES as usize - pos {
+                return Err(HalError::InvalidChannel);
             }
+            let n = win.len().saturating_sub(pos).min(buf.len());
+            if n > 0 {
+                buf[..n].copy_from_slice(&win[pos..pos + n]);
+            }
+            buf[n..].fill(0xff);
             return Ok(());
         }
 
@@ -283,17 +326,8 @@ impl FlashStorage for Esp8266Flash {
 
         #[cfg(feature = "qemu")]
         {
-            if sector_offset == CONFIG_SECTOR_A {
-                self.cfg_a.fill(0xFF);
-            } else if sector_offset == CONFIG_SECTOR_B {
-                self.cfg_b.fill(0xFF);
-            } else if sector_offset >= OTA_SLOT1_OFFSET
-                && sector_offset < OTA_SLOT1_OFFSET + (QEMU_OTA_WINDOW as u32)
-            {
-                let start = (sector_offset - OTA_SLOT1_OFFSET) as usize;
-                let end = (start + FLASH_SECTOR_BYTES as usize).min(QEMU_OTA_WINDOW);
-                self.ota_win[start..end].fill(0xFF);
-            }
+            let (win, _) = self.emulated_window(sector_offset)?;
+            win.fill(0xff);
             return Ok(());
         }
 
@@ -329,16 +363,12 @@ impl FlashStorage for Esp8266Flash {
 
         #[cfg(feature = "qemu")]
         {
-            for (i, &src) in data.iter().enumerate() {
-                let addr = offset + (i as u32);
-                // Real NOR Flash bit semantics: programming can only clear 1 -> 0 bits until erased!
-                if addr >= CONFIG_SECTOR_A && addr < CONFIG_SECTOR_A + (QEMU_CFG_WINDOW as u32) {
-                    self.cfg_a[(addr - CONFIG_SECTOR_A) as usize] &= src;
-                } else if addr >= CONFIG_SECTOR_B && addr < CONFIG_SECTOR_B + (QEMU_CFG_WINDOW as u32) {
-                    self.cfg_b[(addr - CONFIG_SECTOR_B) as usize] &= src;
-                } else if addr >= OTA_SLOT1_OFFSET && addr < OTA_SLOT1_OFFSET + (QEMU_OTA_WINDOW as u32) {
-                    self.ota_win[(addr - OTA_SLOT1_OFFSET) as usize] &= src;
-                }
+            let (win, pos) = self.emulated_window(offset)?;
+            let dst = win
+                .get_mut(pos..pos + data.len())
+                .ok_or(HalError::InvalidChannel)?;
+            for (d, src) in dst.iter_mut().zip(data) {
+                *d &= *src;
             }
             return Ok(());
         }
@@ -426,7 +456,11 @@ impl SystemControl for Esp8266SysControl {
         }
         #[cfg(any(not(target_arch = "xtensa"), feature = "qemu"))]
         {
-            "Power-On"
+            if self.reboot_count == 0 {
+                "Power-On"
+            } else {
+                "Simulated reboot requested"
+            }
         }
     }
 
@@ -458,8 +492,27 @@ impl SystemControl for Esp8266SysControl {
     }
 
     fn apply_ota_and_reboot(&mut self, ota_offset: u32, image_size: u32) -> Result<(), HalError> {
-        if image_size == 0 || image_size > OTA_SLOT1_CAPACITY {
+        if ota_offset != OTA_SLOT1_OFFSET || image_size == 0 || image_size > OTA_SLOT1_CAPACITY {
             return Err(HalError::InvalidChannel);
+        }
+
+        #[cfg(all(target_arch = "xtensa", not(feature = "qemu")))]
+        {
+            // Physical eboot copies this image over flash address zero. Refuse
+            // direct-ROM, SDK, truncated or corrupt update containers first.
+            use gienah_bootloader::esp8266::{validate_baremetal_eboot_update, EspImageError};
+            let mut flash = Esp8266Flash::new();
+            validate_baremetal_eboot_update(
+                |address, bytes| flash.read(address, bytes),
+                ota_offset,
+                image_size,
+            )
+            .map_err(|error| match error {
+                EspImageError::Read(error) => error,
+                EspImageError::Size => HalError::InvalidChannel,
+                EspImageError::Bootloader => HalError::Unsupported,
+                _ => HalError::ProtocolError,
+            })?;
         }
         self.last_ota_applied = Some((ota_offset, image_size));
 
@@ -480,9 +533,15 @@ impl SystemControl for Esp8266SysControl {
 
         #[cfg(all(target_arch = "xtensa", not(feature = "qemu")))]
         unsafe {
-            for (i, &w) in words.iter().enumerate() {
+            // Publish the magic only after the command body and CRC are durable
+            // in RTC memory. eboot ignores a partially published command.
+            ptr::write_volatile(RTC_MEM_BASE, 0);
+            for (i, &w) in words.iter().enumerate().skip(1) {
                 ptr::write_volatile(RTC_MEM_BASE.add(i), w);
             }
+            core::arch::asm!("memw", options(nostack));
+            ptr::write_volatile(RTC_MEM_BASE, words[0]);
+            core::arch::asm!("memw", options(nostack));
             let fc = crate::rom::flashchip_ptr();
             if !fc.is_null() {
                 crate::rom::rom_Wait_SPI_Idle(fc);

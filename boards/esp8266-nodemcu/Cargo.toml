@@ -6,7 +6,20 @@ license = "MIT"
 description = "GienahOS Board Support Package (BSP) & Pluggable-IO Firmware for ESP8266 NodeMCU / Wemos D1 Mini"
 
 [features]
-default = ["ext-oled", "ext-at-net"]
+default = ["shell", "ext-oled", "ext-at-net", "iot", "watchdog"]
+shell = ["gienah-os/shell"]
+fs = ["gienah-os/fs"]
+demo = ["shell", "gienah-os/demo"]
+watchdog = []
+# QEMU native second stage only. Hardware boot is selected by the packer.
+bootloader = ["dep:gienah-bootloader-esp8266"]
+iot-base = ["gienah-os/iot-base"]
+web = ["iot-base", "gienah-os/web"]
+mqtt = ["iot-base", "gienah-os/mqtt"]
+ota = ["iot-base", "gienah-os/ota"]
+iot = ["web", "mqtt", "ota", "gienah-os/iot"]
+flash-fs = ["fs", "esp8266-hal/flash-fs"]
+
 # Auto-probe I2C SSD1306 128x64 OLED on D2(GPIO4 SDA)/D1(GPIO5 SCL); safely OFFLINE if absent
 ext-oled = []
 # Auto-probe external ESP-AT Wi-Fi TCP/IP co-processor on SoftUART D5(GPIO14 TX)/D6(GPIO12 RX); safely OFFLINE if absent
@@ -14,13 +27,14 @@ ext-at-net = []
 # Enable hardware HSPI master on GPIO12(MISO)/GPIO13(MOSI)/GPIO14(SCK) (mutually exclusive with D5/D6 SoftUART)
 onboard-hspi = []
 # Build for `qemu-system-xtensa -M lx60-nommu -cpu lx106` with NS16550A console & virtual hot-plug devices
-qemu = ["esp8266-hal/qemu"]
+qemu = ["gienah-os/qemu", "esp8266-hal/qemu"]
 
 [dependencies]
+gienah-bootloader-esp8266 = { path = "../../bootloader/esp8266", features = ["qemu"], optional = true }
 gienah-hal = { path = "../../hal/gienah-hal" }
 esp8266-hal = { path = "../../hal/esp8266-hal" }
 gienah-kernel = { path = "../../kernel", features = ["alloc", "xtensa-lx106"] }
-gienah-os = { path = "../../os", features = ["alloc", "xtensa-lx106", "iot"] }
+gienah-os = { path = "../../os", default-features = false, features = ["alloc", "xtensa-lx106"] }
 
 [profile.dev]
 opt-level = "s"
@@ -30,6 +44,6 @@ panic = "abort"
 [profile.release]
 opt-level = "s"
 debug = 2
-lto = false
+lto = true
 codegen-units = 1
 panic = "abort"

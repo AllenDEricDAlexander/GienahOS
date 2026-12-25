@@ -99,6 +99,7 @@ SECTIONS
     } > DRAM
 
     _stack_top = ORIGIN(DRAM) + LENGTH(DRAM);
+    ASSERT(_stack_top - _bss_end >= 3072, "ESP8266 DRAM exhausted: reserve at least 3 KiB for startup")
 
     /DISCARD/ :
     {

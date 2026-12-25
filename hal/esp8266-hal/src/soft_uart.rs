@@ -2,8 +2,8 @@
 //!
 //! Because ESP8266's `UART0` (`GPIO1/GPIO3`) is wired to the NodeMCU USB-Serial bridge for the
 //! GienahOS console & shell and `UART1` (`GPIO2`) is TX-only, `Esp8266SoftUart` provides a clean
-//! full-duplex 8N1 UART on any two safe user GPIOs (default `TX = GPIO14/D5`, `RX = GPIO12/D6`),
-//! timed via the hardware `CCOUNT` cycle counter!
+//! polled 8N1 UART on two GPIOs (default `TX = GPIO14/D5`, `RX = GPIO12/D6`).
+//! CCOUNT supplies bit timing. There is no hardware RX FIFO during transmit.
 
 use gienah_hal::{InputPin, OutputPin, SerialRead, SerialWrite};
 
@@ -13,6 +13,7 @@ pub struct Esp8266SoftUart {
     tx: GpioPin,
     rx: GpioPin,
     cycles_per_bit: u32,
+    cycles_per_ms: u32,
 }
 
 impl Esp8266SoftUart {
@@ -25,6 +26,7 @@ impl Esp8266SoftUart {
             tx,
             rx,
             cycles_per_bit,
+            cycles_per_ms: (cpu_hz / 1_000).max(1),
         }
     }
 
@@ -99,6 +101,10 @@ impl SerialWrite for Esp8266SoftUart {
 }
 
 impl SerialRead for Esp8266SoftUart {
+    fn rx_clock(&self) -> Option<(u32, u32)> {
+        cfg!(target_arch = "xtensa").then(|| (Self::read_ccount(), self.cycles_per_ms))
+    }
+
     fn try_read_byte(&mut self) -> Option<u8> {
         // Non-blocking start-bit check: idle UART line sits HIGH (pull-up).
         if self.rx.is_high() {

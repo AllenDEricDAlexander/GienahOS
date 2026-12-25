@@ -111,7 +111,12 @@ impl GpioPin {
                 reg_write(iomux, val);
                 reg_write(GPIO_ENABLE_W1TC, 1u32 << pin);
                 #[cfg(feature = "qemu")]
-                reg_write(GPIO_ENABLE, reg_read(GPIO_ENABLE) & !(1u32 << pin));
+                {
+                    reg_write(GPIO_ENABLE, reg_read(GPIO_ENABLE) & !(1u32 << pin));
+                    // QEMU backs these registers with RAM. Model the weak
+                    // pull-up so an unwired active-low button stays released.
+                    mirror_level(pin, pull_up);
+                }
             }
         }
         Self { pin }
@@ -121,6 +126,30 @@ impl GpioPin {
     pub const fn pin_number(&self) -> u8 {
         self.pin
     }
+}
+
+#[cfg(feature = "qemu")]
+unsafe fn mirror_level(pin: u8, high: bool) {
+    // Writing an unrelated output must not replace the whole input bank.
+    let mask = 1u32 << pin;
+    let old = reg_read(GPIO_IN);
+    reg_write(GPIO_IN, if high { old | mask } else { old & !mask });
+}
+
+/// QEMU external signal injection. The caller must serialize access to the
+/// simulated bank with other GPIO operations, just as for the HAL methods.
+#[cfg(feature = "qemu")]
+pub fn simulate_input(pin: u8, high: bool) -> Result<(), HalError> {
+    if pin >= 16 || !is_safe_user_gpio(pin) {
+        return Err(HalError::InvalidChannel);
+    }
+    unsafe {
+        if reg_read(GPIO_ENABLE) & (1u32 << pin) != 0 {
+            return Err(HalError::Busy);
+        }
+        mirror_level(pin, high);
+    }
+    Ok(())
 }
 
 impl OutputPin for GpioPin {
@@ -135,7 +164,7 @@ impl OutputPin for GpioPin {
                 {
                     let next = reg_read(GPIO_OUT) | (1u32 << self.pin);
                     reg_write(GPIO_OUT, next);
-                    reg_write(GPIO_IN, next);
+                    mirror_level(self.pin, true);
                 }
             }
         }
@@ -152,7 +181,7 @@ impl OutputPin for GpioPin {
                 {
                     let next = reg_read(GPIO_OUT) & !(1u32 << self.pin);
                     reg_write(GPIO_OUT, next);
-                    reg_write(GPIO_IN, next);
+                    mirror_level(self.pin, false);
                 }
             }
         }

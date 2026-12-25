@@ -1044,6 +1044,18 @@ pub unsafe extern "C" fn switch_context(current_sp: *mut u8) -> *mut u8 {
     })
 }
 
+/// Synchronize kernel millisecond tick counter from an external hardware/SDK timer (`sdk-hosted`).
+pub fn set_external_tick_count(ms: u32) {
+    let hook = port::with_critical_section(|| unsafe {
+        let s = state_mut();
+        s.tick_count = ms;
+        s.tick_hook
+    });
+    if let Some(h) = hook {
+        let _ = h(ms);
+    }
+}
+
 /// Start the RTOS scheduler (`vTaskStartScheduler`) on hardware with CPU clock `cpu_hz`.
 /// Never returns once started.
 pub fn start_scheduler(cpu_hz: u32) -> ! {

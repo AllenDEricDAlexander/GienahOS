@@ -27,9 +27,9 @@ pub use heap::{GienahHeap, HeapStats, SystemHeapProxy, SYSTEM_HEAP};
 pub use scheduler::{spawn, spawn_closure};
 pub use scheduler::{
     context_switch_count, current_task_id, delay_ms, delay_ticks, delay_until, exit_current_task,
-    list_tasks, resume, resume_scheduler, set_idle_hook, set_stack_overflow_hook, set_task_priority,
-    set_tick_hook, spawn_static, start_scheduler, suspend, suspend_scheduler, task_info,
-    tick_count, yield_now,
+    list_tasks, resume, resume_scheduler, set_external_tick_count, set_idle_hook,
+    set_stack_overflow_hook, set_task_priority, set_tick_hook, spawn_static, start_scheduler,
+    suspend, suspend_scheduler, task_info, tick_count, yield_now,
 };
 pub use sync::mutex::{Mutex, MutexGuard, RawMutex};
 pub use sync::queue::Queue;

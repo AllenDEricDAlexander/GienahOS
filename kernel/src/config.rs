@@ -26,7 +26,10 @@ pub const STACK_CANARY_WORD: u32 = 0xA5A5_A5A5;
 pub const IDLE_TASK_STACK_SIZE: usize = 1024;
 
 /// Default kernel heap size in bytes per target architecture.
-#[cfg(all(feature = "xtensa-lx106", not(test)))]
+#[cfg(all(feature = "xtensa-lx106", feature = "sdk-hosted", not(test)))]
+pub const KERNEL_HEAP_SIZE: usize = 1024;
+
+#[cfg(all(feature = "xtensa-lx106", not(feature = "sdk-hosted"), not(test)))]
 pub const KERNEL_HEAP_SIZE: usize = 24 * 1024;
 
 #[cfg(all(

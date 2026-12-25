@@ -36,6 +36,8 @@ pub struct HeapStats {
     pub free_bytes: usize,
     pub used_bytes: usize,
     pub min_ever_free_bytes: usize,
+    pub max_free_block_bytes: usize,
+    pub fragmentation_pct: u8,
     pub active_allocations: usize,
 }
 
@@ -96,11 +98,29 @@ impl HeapCore {
     }
 
     pub fn stats(&self) -> HeapStats {
+        let mut max_raw_block = 0usize;
+        let mut curr = self.head.next_free;
+        unsafe {
+            while !curr.is_null() {
+                if (*curr).size > max_raw_block {
+                    max_raw_block = (*curr).size;
+                }
+                curr = (*curr).next_free;
+            }
+        }
+        let frag = if self.free_bytes == 0 || max_raw_block >= self.free_bytes {
+            0u8
+        } else {
+            let ratio = ((max_raw_block as u64) * 100) / (self.free_bytes as u64);
+            (100u64.saturating_sub(ratio)).min(100) as u8
+        };
         HeapStats {
             total_bytes: self.total_bytes,
             free_bytes: self.free_bytes,
             used_bytes: self.total_bytes.saturating_sub(self.free_bytes),
             min_ever_free_bytes: self.min_ever_free_bytes,
+            max_free_block_bytes: max_raw_block.saturating_sub(HEADER_SIZE),
+            fragmentation_pct: frag,
             active_allocations: self.active_allocations,
         }
     }

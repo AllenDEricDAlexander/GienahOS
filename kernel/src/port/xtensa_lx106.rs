@@ -17,6 +17,7 @@ use core::cell::UnsafeCell;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+#[cfg(all(target_arch = "xtensa", not(feature = "sdk-hosted")))]
 use crate::config::STACK_CANARY_WORD;
 
 /// Processor Status (`PS`, SR 230) bit definitions (`xtensa/corebits.h`).
@@ -105,7 +106,7 @@ fn with_masked<R>(f: impl FnOnce() -> R) -> R {
 }
 
 /// Check whether the 16-byte ISR stack bottom guard band is still intact.
-#[cfg(target_arch = "xtensa")]
+#[cfg(all(target_arch = "xtensa", not(feature = "sdk-hosted")))]
 #[inline]
 pub fn is_isr_stack_intact() -> bool {
     extern "C" {
@@ -120,7 +121,13 @@ pub fn is_isr_stack_intact() -> bool {
     }
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(all(target_arch = "xtensa", feature = "sdk-hosted"))]
+#[inline]
+pub fn is_isr_stack_intact() -> bool {
+    true
+}
+
+#[cfg(all(target_arch = "xtensa", not(feature = "sdk-hosted")))]
 unsafe fn paint_isr_stack_guard() {
     extern "C" {
         static mut __gienah_isr_stack_bottom: u32;
@@ -408,7 +415,7 @@ pub unsafe fn start_first_task(first_sp: *mut u8, cpu_hz: u32, tick_hz: u32) -> 
     CYCLES_PER_TICK.store(cycles, Ordering::SeqCst);
     YIELD_FLAG.store(false, Ordering::SeqCst);
 
-    #[cfg(target_arch = "xtensa")]
+    #[cfg(all(target_arch = "xtensa", not(feature = "sdk-hosted")))]
     {
         let _ = enter_critical();
         paint_isr_stack_guard();
@@ -442,7 +449,7 @@ pub unsafe fn start_first_task(first_sp: *mut u8, cpu_hz: u32, tick_hz: u32) -> 
         );
     }
 
-    #[cfg(not(target_arch = "xtensa"))]
+    #[cfg(any(not(target_arch = "xtensa"), feature = "sdk-hosted"))]
     {
         let _ = first_sp;
         loop {
@@ -451,7 +458,7 @@ pub unsafe fn start_first_task(first_sp: *mut u8, cpu_hz: u32, tick_hz: u32) -> 
     }
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(all(target_arch = "xtensa", not(feature = "sdk-hosted")))]
 core::arch::global_asm!(
     r#"
     # Link-time 2 KiB 16-byte-aligned ISR stack in DRAM (valid from cycle 0, never NULL!)

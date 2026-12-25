@@ -38,8 +38,9 @@ fn main() -> ! {
         board.chip.mac[5]
     );
 
-    // Launch the exact same portable OS task suite & interactive UART Shell used on STM32!
+    // Launch portable OS task suite, interactive UART Shell, AND migrated Web/MQTT/OTA IoT Console!
     gienah_os::demo::spawn_portable_suite(board.led).expect("spawn portable OS suite");
+    gienah_os::iot::spawn_iot_suite().expect("spawn migrated IoT Console suite");
 
     start_scheduler(cpu_hz)
 }

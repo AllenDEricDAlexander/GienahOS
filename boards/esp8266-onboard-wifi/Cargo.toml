@@ -1,0 +1,28 @@
+[package]
+name = "gienah-esp8266-onboard-wifi"
+version = "0.3.0"
+edition = "2021"
+license = "MIT"
+description = "GienahOS Onboard 2.4GHz Wi-Fi BSP for ESP8266 NodeMCU (Pure-Rust gienah-os IoT/Shell + ESP8266 RF/lwIP2 NetStack)"
+
+[lib]
+name = "gienah_esp8266_onboard_wifi"
+crate-type = ["staticlib"]
+
+[dependencies]
+gienah-hal = { path = "../../hal/gienah-hal" }
+esp8266-hal = { path = "../../hal/esp8266-hal", features = ["sdk-hosted"] }
+gienah-kernel = { path = "../../kernel", features = ["alloc", "xtensa-lx106", "sdk-hosted"] }
+gienah-os = { path = "../../os", features = ["alloc", "xtensa-lx106", "sdk-hosted", "iot"] }
+
+[profile.dev]
+opt-level = "s"
+debug = 1
+panic = "abort"
+
+[profile.release]
+opt-level = "s"
+debug = 1
+lto = false
+codegen-units = 1
+panic = "abort"

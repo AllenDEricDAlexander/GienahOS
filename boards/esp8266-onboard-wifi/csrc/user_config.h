@@ -1,0 +1,4 @@
+#ifndef GIENAH_ESP8266_USER_CONFIG_H
+#define GIENAH_ESP8266_USER_CONFIG_H
+/* Required by ESP8266 NONOS-SDK osapi.h */
+#endif

@@ -1,0 +1,617 @@
+//! GienahOS Onboard 2.4 GHz Wi-Fi Firmware for **ESP8266 NodeMCU (`ESP-12F`)**.
+//!
+//! Runs 100% of GienahOS's pure-Rust OS & IoT services (`gienah-os::iot` Web Console `:80`,
+//! MQTT 3.1.1 client `:1883`, 4096-round Salted SHA-256, A/B Dual-Sector SPI Flash `DeviceConfig`,
+//! 6-mode Sigma-Delta PWM `LedFx`, `GPIO0` 5s reset button, `DeviceRegistry`, and interactive
+//! `115200 8N1` UART `gienah>` Shell) on top of the ESP8266's **internal 2.4 GHz Wi-Fi transceiver**
+//! via [`OnboardWifiNetStack`] (`impl gienah_hal::NetStack`).
+
+#![no_std]
+#![cfg_attr(target_arch = "xtensa", feature(asm_experimental_arch))]
+
+use core::cell::UnsafeCell;
+use core::fmt::Write;
+use core::mem::MaybeUninit;
+use core::panic::PanicInfo;
+
+use esp8266_hal::flash::{
+    eboot_crc32, CONFIG_SECTOR_A, CONFIG_SECTOR_B, FLASH_SECTOR_BYTES, FLASH_TOTAL_BYTES,
+    OTA_SLOT1_CAPACITY, OTA_SLOT1_OFFSET, PROTECTED_RF_CAL_START,
+};
+use esp8266_hal::{
+    ChipInfo, Esp8266Adc, Esp8266GpioBank, Esp8266OpenDrainPin, Esp8266Pwm, GpioPin, Uart0,
+};
+use gienah_hal::{
+    FlashStorage, HalError, NetStack, SoftI2c, SocketId, SystemControl, WifiApInfo,
+    WifiEncryption, WifiStationStatus,
+};
+use gienah_os::drivers::Ssd1306SharedI2c;
+use gienah_os::prelude::SystemHeapProxy;
+use gienah_os::{console, device, iot, kinfo, shell};
+
+pub const BOARD_LED_PIN: u8 = 2; // NodeMCU D4 / ESP-12F Blue LED (active-low)
+pub const I2C_SDA_PIN: u8 = 4;   // NodeMCU D2
+pub const I2C_SCL_PIN: u8 = 5;   // NodeMCU D1
+pub const CPU_HZ: u32 = 80_000_000;
+pub const CONSOLE_BAUD: u32 = 115_200;
+
+#[global_allocator]
+static ALLOCATOR: SystemHeapProxy = SystemHeapProxy;
+
+#[repr(C)]
+struct CStationInfo {
+    connected: u8,
+    ip: [u8; 4],
+    ssid: [u8; 32],
+    ssid_len: u8,
+    rssi: i8,
+    channel: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CScanApItem {
+    ssid: [u8; 32],
+    ssid_len: u8,
+    bssid: [u8; 6],
+    rssi: i8,
+    channel: u8,
+    authmode: u8,
+}
+
+extern "C" {
+    fn gienah_sdk_wifi_status(out: *mut CStationInfo);
+    fn gienah_sdk_wifi_connect(ssid_ptr: *const u8, ssid_len: usize, pass_ptr: *const u8, pass_len: usize) -> i32;
+    fn gienah_sdk_wifi_start_ap(ssid_ptr: *const u8, ssid_len: usize, pass_ptr: *const u8, pass_len: usize) -> i32;
+    fn gienah_sdk_wifi_clear() -> i32;
+    fn gienah_sdk_wifi_scan(out_items: *mut CScanApItem, max_items: usize, out_total: *mut usize) -> usize;
+
+    fn gienah_sdk_tcp_listen(port: u16) -> i32;
+    fn gienah_sdk_tcp_accept() -> i32;
+    fn gienah_sdk_tcp_connect(ip4: *const u8, port: u16) -> i32;
+    fn gienah_sdk_tcp_is_connected(sock: u8) -> i32;
+    fn gienah_sdk_tcp_send(sock: u8, data: *const u8, len: usize) -> i32;
+    fn gienah_sdk_tcp_recv(sock: u8, buf: *mut u8, max_len: usize) -> i32;
+    fn gienah_sdk_tcp_close(sock: u8) -> i32;
+
+    fn gienah_sdk_flash_read(addr: u32, dst: *mut u32, size: u32) -> i32;
+    fn gienah_sdk_flash_write(addr: u32, src: *const u32, size: u32) -> i32;
+    fn gienah_sdk_flash_erase_sector(sec: u16) -> i32;
+
+    fn gienah_sdk_random_u32() -> u32;
+    fn gienah_sdk_reset_reason() -> u32;
+    fn gienah_sdk_reboot() -> !;
+    fn gienah_sdk_rtc_write(words32: *const u32, count: usize);
+    fn gienah_sdk_free_heap() -> u32;
+}
+
+// ============================================================================
+// Pluggable `NetStack` Driver Over Onboard ESP8266 2.4 GHz Radio & lwIP2
+// ============================================================================
+
+pub struct OnboardWifiNetStack;
+
+impl OnboardWifiNetStack {
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+fn parse_ipv4_str(s: &str) -> Option<[u8; 4]> {
+    let mut octets = [0u8; 4];
+    let mut idx = 0usize;
+    for part in s.trim().split('.') {
+        if idx >= 4 {
+            return None;
+        }
+        octets[idx] = part.parse::<u8>().ok()?;
+        idx += 1;
+    }
+    if idx == 4 {
+        Some(octets)
+    } else {
+        None
+    }
+}
+
+fn map_sdk_authmode(auth: u8) -> WifiEncryption {
+    match auth {
+        0 => WifiEncryption::Open,
+        1 => WifiEncryption::Wep,
+        2 => WifiEncryption::WpaPsk,
+        3 => WifiEncryption::Wpa2Psk,
+        4 => WifiEncryption::WpaWpa2Psk,
+        _ => WifiEncryption::Unknown,
+    }
+}
+
+impl NetStack for OnboardWifiNetStack {
+    fn driver_name(&self) -> &'static str {
+        "esp8266-onboard-wifi(lwip2)"
+    }
+
+    fn probe(&mut self) -> bool {
+        true
+    }
+
+    fn poll(&mut self) -> Result<(), HalError> {
+        Ok(())
+    }
+
+    fn station_status(&self) -> WifiStationStatus {
+        let mut raw = CStationInfo {
+            connected: 0,
+            ip: [0; 4],
+            ssid: [0; 32],
+            ssid_len: 0,
+            rssi: -100,
+            channel: 0,
+        };
+        unsafe {
+            gienah_sdk_wifi_status(&mut raw);
+        }
+        WifiStationStatus {
+            connected: raw.connected != 0,
+            ip: raw.ip,
+            ssid: raw.ssid,
+            ssid_len: raw.ssid_len.min(32),
+            rssi: raw.rssi,
+            channel: raw.channel,
+        }
+    }
+
+    fn connect_ap(&mut self, ssid: &str, password: &str) -> Result<[u8; 4], HalError> {
+        let rc = unsafe {
+            gienah_sdk_wifi_connect(
+                ssid.as_ptr(),
+                ssid.len(),
+                password.as_ptr(),
+                password.len(),
+            )
+        };
+        if rc == 0 {
+            Ok(self.station_status().ip)
+        } else {
+            Err(HalError::ProtocolError)
+        }
+    }
+
+    fn start_config_portal(
+        &mut self,
+        ap_ssid: &str,
+        ap_password: &str,
+    ) -> Result<[u8; 4], HalError> {
+        let rc = unsafe {
+            gienah_sdk_wifi_start_ap(
+                ap_ssid.as_ptr(),
+                ap_ssid.len(),
+                ap_password.as_ptr(),
+                ap_password.len(),
+            )
+        };
+        if rc == 0 {
+            Ok([192, 168, 4, 1])
+        } else {
+            Err(HalError::ProtocolError)
+        }
+    }
+
+    fn clear_wifi_credentials(&mut self) -> Result<(), HalError> {
+        unsafe {
+            let _ = gienah_sdk_wifi_clear();
+        }
+        Ok(())
+    }
+
+    fn scan_networks(&mut self, out: &mut [WifiApInfo]) -> Result<(usize, usize), HalError> {
+        let mut raw_items = [CScanApItem {
+            ssid: [0; 32],
+            ssid_len: 0,
+            bssid: [0; 6],
+            rssi: -100,
+            channel: 1,
+            authmode: 0,
+        }; 16];
+        let mut total_found = 0usize;
+        let max_n = out.len().min(raw_items.len());
+        let stored =
+            unsafe { gienah_sdk_wifi_scan(raw_items.as_mut_ptr(), max_n, &mut total_found) };
+
+        for i in 0..stored {
+            let r = &raw_items[i];
+            let sl = (r.ssid_len as usize).min(32);
+            let ssid_s = core::str::from_utf8(&r.ssid[..sl]).unwrap_or("");
+            let mut bssid_str = [0u8; 17];
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            for (bi, &b) in r.bssid.iter().enumerate() {
+                bssid_str[bi * 3] = HEX[(b >> 4) as usize];
+                bssid_str[bi * 3 + 1] = HEX[(b & 0xF) as usize];
+                if bi < 5 {
+                    bssid_str[bi * 3 + 2] = b':';
+                }
+            }
+            let bs = core::str::from_utf8(&bssid_str).unwrap_or("00:00:00:00:00:00");
+            out[i] = WifiApInfo::from_parts(
+                ssid_s,
+                bs,
+                r.rssi,
+                r.channel,
+                map_sdk_authmode(r.authmode),
+            );
+        }
+        Ok((stored, total_found.max(stored)))
+    }
+
+    fn tcp_listen(&mut self, port: u16) -> Result<(), HalError> {
+        if unsafe { gienah_sdk_tcp_listen(port) } == 0 {
+            Ok(())
+        } else {
+            Err(HalError::ProtocolError)
+        }
+    }
+
+    fn tcp_accept(&mut self) -> Result<Option<SocketId>, HalError> {
+        let rc = unsafe { gienah_sdk_tcp_accept() };
+        if rc >= 0 {
+            Ok(Some(rc as SocketId))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn tcp_connect(&mut self, host: &str, port: u16) -> Result<SocketId, HalError> {
+        let ip = parse_ipv4_str(host).ok_or(HalError::InvalidChannel)?;
+        let rc = unsafe { gienah_sdk_tcp_connect(ip.as_ptr(), port) };
+        if rc >= 0 {
+            Ok(rc as SocketId)
+        } else {
+            Err(HalError::ProtocolError)
+        }
+    }
+
+    fn tcp_is_connected(&mut self, sock: SocketId) -> bool {
+        unsafe { gienah_sdk_tcp_is_connected(sock) != 0 }
+    }
+
+    fn tcp_send(&mut self, sock: SocketId, data: &[u8]) -> Result<usize, HalError> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let rc = unsafe { gienah_sdk_tcp_send(sock, data.as_ptr(), data.len()) };
+        if rc >= 0 {
+            Ok(rc as usize)
+        } else {
+            Err(HalError::ProtocolError)
+        }
+    }
+
+    fn tcp_recv(&mut self, sock: SocketId, buf: &mut [u8]) -> Result<usize, HalError> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let rc = unsafe { gienah_sdk_tcp_recv(sock, buf.as_mut_ptr(), buf.len()) };
+        if rc >= 0 {
+            Ok(rc as usize)
+        } else {
+            Err(HalError::ProtocolError)
+        }
+    }
+
+    fn tcp_close(&mut self, sock: SocketId) -> Result<(), HalError> {
+        unsafe {
+            let _ = gienah_sdk_tcp_close(sock);
+        }
+        Ok(())
+    }
+}
+
+// ============================================================================
+// Coordinated SPI NOR Flash & SystemControl Adapters
+// ============================================================================
+
+pub struct OnboardSdkFlash;
+
+impl OnboardSdkFlash {
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+#[inline]
+fn is_writable_flash_range(offset: u32, len: u32) -> bool {
+    let Some(end) = offset.checked_add(len) else {
+        return false;
+    };
+    offset >= OTA_SLOT1_OFFSET && end <= PROTECTED_RF_CAL_START
+}
+
+impl FlashStorage for OnboardSdkFlash {
+    fn driver_name(&self) -> &'static str {
+        "esp8266-spi-flash(4MB)"
+    }
+
+    fn flash_capacity_bytes(&self) -> u32 {
+        FLASH_TOTAL_BYTES
+    }
+
+    fn config_sector_offsets(&self) -> (u32, u32) {
+        (CONFIG_SECTOR_A, CONFIG_SECTOR_B)
+    }
+
+    fn ota_region(&self) -> (u32, u32) {
+        (OTA_SLOT1_OFFSET, OTA_SLOT1_CAPACITY)
+    }
+
+    fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), HalError> {
+        let Some(end) = offset.checked_add(buf.len() as u32) else {
+            return Err(HalError::InvalidChannel);
+        };
+        if end > FLASH_TOTAL_BYTES {
+            return Err(HalError::InvalidChannel);
+        }
+        let mut pos = 0usize;
+        while pos < buf.len() {
+            let cur = offset + (pos as u32);
+            let aligned = cur & !3;
+            let in_word = (cur & 3) as usize;
+            let mut word = 0u32;
+            if unsafe { gienah_sdk_flash_read(aligned, &mut word, 4) } != 0 {
+                return Err(HalError::ProtocolError);
+            }
+            let bytes = word.to_le_bytes();
+            let n = (4 - in_word).min(buf.len() - pos);
+            buf[pos..pos + n].copy_from_slice(&bytes[in_word..in_word + n]);
+            pos += n;
+        }
+        Ok(())
+    }
+
+    fn erase_sector(&mut self, sector_offset: u32) -> Result<(), HalError> {
+        if (sector_offset & (FLASH_SECTOR_BYTES - 1)) != 0
+            || !is_writable_flash_range(sector_offset, FLASH_SECTOR_BYTES)
+        {
+            return Err(HalError::InvalidChannel);
+        }
+        let sec = (sector_offset / FLASH_SECTOR_BYTES) as u16;
+        if unsafe { gienah_sdk_flash_erase_sector(sec) } == 0 {
+            Ok(())
+        } else {
+            Err(HalError::ProtocolError)
+        }
+    }
+
+    fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), HalError> {
+        if !is_writable_flash_range(offset, data.len() as u32) {
+            return Err(HalError::InvalidChannel);
+        }
+        let mut pos = 0usize;
+        while pos < data.len() {
+            let cur = offset + (pos as u32);
+            let aligned = cur & !3;
+            let in_word = (cur & 3) as usize;
+            let n = (4 - in_word).min(data.len() - pos);
+            let mut bytes = [0xFFu8; 4];
+            bytes[in_word..in_word + n].copy_from_slice(&data[pos..pos + n]);
+            let word = u32::from_le_bytes(bytes);
+            if unsafe { gienah_sdk_flash_write(aligned, &word, 4) } != 0 {
+                return Err(HalError::ProtocolError);
+            }
+            pos += n;
+        }
+        Ok(())
+    }
+}
+
+pub struct OnboardSdkSysControl {
+    chip_id: u32,
+}
+
+impl OnboardSdkSysControl {
+    pub const fn new(chip_id: u32) -> Self {
+        Self { chip_id }
+    }
+}
+
+impl SystemControl for OnboardSdkSysControl {
+    fn random_u32(&mut self) -> u32 {
+        unsafe { gienah_sdk_random_u32() }
+    }
+
+    fn chip_id(&self) -> u32 {
+        self.chip_id
+    }
+
+    fn cpu_freq_mhz(&self) -> u16 {
+        80
+    }
+
+    fn reset_reason(&self) -> &'static str {
+        match unsafe { gienah_sdk_reset_reason() } {
+            0 => "Power-On",
+            1 => "Hardware WDT",
+            2 => "Exception",
+            3 => "Software WDT",
+            4 => "Software Restart",
+            5 => "Deep-Sleep Wake",
+            6 => "External Pin",
+            _ => "Normal Boot",
+        }
+    }
+
+    fn firmware_size_bytes(&self) -> u32 {
+        262_144
+    }
+
+    fn apply_ota_and_reboot(&mut self, ota_offset: u32, image_size: u32) -> Result<(), HalError> {
+        if image_size == 0 || image_size > OTA_SLOT1_CAPACITY {
+            return Err(HalError::InvalidChannel);
+        }
+        let mut words = [0u32; 32];
+        words[0] = 0xEB00_1000;
+        words[1] = 0x0000_0001;
+        words[2] = ota_offset;
+        words[3] = 0x0000_0000;
+        words[4] = image_size;
+        let mut raw_124 = [0u8; 124];
+        for i in 0..31 {
+            raw_124[i * 4..i * 4 + 4].copy_from_slice(&words[i].to_le_bytes());
+        }
+        words[31] = eboot_crc32(&raw_124);
+        unsafe {
+            gienah_sdk_rtc_write(words.as_ptr(), 32);
+            gienah_sdk_reboot();
+        }
+    }
+
+    fn reboot(&mut self) -> Result<(), HalError> {
+        unsafe {
+            gienah_sdk_reboot();
+        }
+    }
+}
+
+// ============================================================================
+// Static Hardware Instances & Entry Points Called by `sdk_bridge.c`
+// ============================================================================
+
+struct SyncStatic<T>(UnsafeCell<T>);
+unsafe impl<T> Sync for SyncStatic<T> {}
+
+static BOARD_UART0: SyncStatic<Uart0> = SyncStatic(UnsafeCell::new(Uart0::new()));
+static BOARD_GPIO: SyncStatic<Esp8266GpioBank> = SyncStatic(UnsafeCell::new(Esp8266GpioBank::new()));
+static BOARD_PWM: SyncStatic<Esp8266Pwm> = SyncStatic(UnsafeCell::new(Esp8266Pwm::new()));
+static BOARD_ADC: SyncStatic<Esp8266Adc> = SyncStatic(UnsafeCell::new(Esp8266Adc::new()));
+static BOARD_FLASH: SyncStatic<OnboardSdkFlash> =
+    SyncStatic(UnsafeCell::new(OnboardSdkFlash::new()));
+static BOARD_SYS: SyncStatic<OnboardSdkSysControl> =
+    SyncStatic(UnsafeCell::new(OnboardSdkSysControl::new(0x8266_EE)));
+static BOARD_NET: SyncStatic<OnboardWifiNetStack> =
+    SyncStatic(UnsafeCell::new(OnboardWifiNetStack::new()));
+static BOARD_I2C: SyncStatic<MaybeUninit<SoftI2c<Esp8266OpenDrainPin, Esp8266OpenDrainPin>>> =
+    SyncStatic(UnsafeCell::new(MaybeUninit::uninit()));
+static BOARD_OLED: SyncStatic<Ssd1306SharedI2c> =
+    SyncStatic(UnsafeCell::new(Ssd1306SharedI2c::new()));
+static LAST_HEARTBEAT_MS: SyncStatic<u32> = SyncStatic(UnsafeCell::new(0));
+
+fn cmd_chip(_args: &str, out: &mut dyn Write) {
+    let info = ChipInfo::read();
+    let free_dram = unsafe { gienah_sdk_free_heap() };
+    let _ = writeln!(
+        out,
+        "ESP8266EX ChipID: 0x{:06X} | MAC: {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X} | SDK/lwIP Free DRAM: {} B",
+        info.chip_id,
+        info.mac[0],
+        info.mac[1],
+        info.mac[2],
+        info.mac[3],
+        info.mac[4],
+        info.mac[5],
+        free_dram
+    );
+}
+
+#[no_mangle]
+pub extern "C" fn gienah_rust_init() {
+    let uart = Uart0::init(CPU_HZ, CONSOLE_BAUD);
+    let console_ref: &'static mut Uart0 = unsafe {
+        *BOARD_UART0.0.get() = uart;
+        &mut *BOARD_UART0.0.get()
+    };
+
+    let _led_pin = GpioPin::into_output(BOARD_LED_PIN, true);
+    let chip = ChipInfo::read();
+
+    unsafe {
+        *BOARD_SYS.0.get() = OnboardSdkSysControl::new(chip.chip_id);
+        device::register_gpio("esp8266-gpio(0..5,12..16)", &mut *BOARD_GPIO.0.get());
+        device::register_pwm("esp8266-sigmadelta-pwm", &mut *BOARD_PWM.0.get());
+        device::register_adc("esp8266-sar-adc(A0)", &mut *BOARD_ADC.0.get());
+        device::register_flash(&mut *BOARD_FLASH.0.get());
+        device::register_sys_control(&mut *BOARD_SYS.0.get());
+        let i2c_ref = (*BOARD_I2C.0.get()).write(SoftI2c::new(
+            Esp8266OpenDrainPin::new(I2C_SDA_PIN),
+            Esp8266OpenDrainPin::new(I2C_SCL_PIN),
+            40,
+        ));
+        device::register_i2c("soft-i2c(SDA=IO4,SCL=IO5)", i2c_ref);
+        device::register_display(&mut *BOARD_OLED.0.get());
+        device::register_net(&mut *BOARD_NET.0.get());
+    }
+
+    gienah_os::init(
+        "ESP8266 NodeMCU (Onboard 2.4GHz Wi-Fi)",
+        "Tensilica Xtensa LX106",
+        CPU_HZ,
+        console_ref,
+    );
+
+    let (d0, _w0, _b0) = device::probe_all();
+    let n0 = device::probe_net();
+    kinfo!(
+        "ESP8266 ChipID=0x{:06X} MAC={:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+        chip.chip_id,
+        chip.mac[0],
+        chip.mac[1],
+        chip.mac[2],
+        chip.mac[3],
+        chip.mac[4],
+        chip.mac[5]
+    );
+    kinfo!("Peripheral discovery: disp0={} | net0={}", d0.as_str(), n0.as_str());
+
+    let _ = shell::register_command(
+        "chip",
+        "Show ESP8266 OTP ChipID, MAC & lwIP free DRAM",
+        cmd_chip,
+    );
+
+    let env_ssid = option_env!("GIENAH_WIFI_SSID").unwrap_or("");
+    let env_pass = option_env!("GIENAH_WIFI_PWD").unwrap_or("");
+    let env_mqtt_host = option_env!("GIENAH_MQTT_HOST").unwrap_or("");
+    let env_mqtt_port = option_env!("GIENAH_MQTT_PORT")
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(1883);
+
+    iot::init_iot_nonblocking(env_ssid, env_pass, env_mqtt_host, env_mqtt_port);
+    shell::start_nonblocking_shell();
+}
+
+#[no_mangle]
+pub extern "C" fn gienah_rust_tick(now_ms: u32) {
+    shell::poll_nonblocking_shell();
+    iot::poll_iot_nonblocking(now_ms);
+
+    unsafe {
+        let last_hb = &mut *LAST_HEARTBEAT_MS.0.get();
+        if now_ms.wrapping_sub(*last_hb) >= 15_000 {
+            *last_hb = now_ms;
+            let st = device::with_net(|n| Ok(n.station_status()))
+                .unwrap_or_else(|_| WifiStationStatus::disconnected());
+            let (mqtt_ok, led_mode, visits) = iot::with_iot_state(|s| {
+                (s.mqtt_connected, s.led.state_name(), s.page_visits)
+            });
+            kinfo!(
+                "up={}s | wifi={}({}.{}.{}.{}, {}dBm) | mqtt={} | led={} | visits={} | dram_free={}B",
+                now_ms / 1000,
+                if st.connected { "UP" } else { "WAIT" },
+                st.ip[0],
+                st.ip[1],
+                st.ip[2],
+                st.ip[3],
+                st.rssi,
+                if mqtt_ok { "ONLINE" } else { "WAIT" },
+                led_mode,
+                visits,
+                gienah_sdk_free_heap()
+            );
+        }
+    }
+}
+
+#[panic_handler]
+fn panic(info: &PanicInfo) -> ! {
+    console::write_emergency_fmt(format_args!("\n[ESP8266 PANIC] {}\n", info));
+    unsafe {
+        gienah_sdk_reboot();
+    }
+}

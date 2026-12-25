@@ -1,0 +1,579 @@
+use crate::auth::{extract_cookie_value, LoginOutcome, SESSION_COOKIE};
+use crate::models::{
+    ChangePasswordRequest, CommandRecord, DeviceStatus, DeviceVisitsResponse, DiagnosticsSnapshot,
+    EventRecord, FirmwareSummary, LedControlRequest, LoginRequest, OtaJobView, OtaUpgradeRequest,
+    StatsResponse, WifiConfigRequest, WifiProbeSnapshot,
+};
+use crate::services::{resolve_lan_base_url, ApiError, AppState};
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use bytes::Bytes;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::convert::Infallible;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::StreamExt;
+use tower_http::cors::CorsLayer;
+use tower_http::services::{ServeDir, ServeFile};
+
+pub fn build_router(state: Arc<AppState>, frontend_dist_dir: Option<PathBuf>) -> Router {
+    let cors = CorsLayer::new()
+        .allow_origin([
+            HeaderValue::from_static("http://localhost:5173"),
+            HeaderValue::from_static("http://127.0.0.1:5173"),
+            HeaderValue::from_static("http://localhost:5174"),
+            HeaderValue::from_static("http://127.0.0.1:5174"),
+            HeaderValue::from_static("http://localhost:3000"),
+            HeaderValue::from_static("http://127.0.0.1:3000"),
+            HeaderValue::from_static("http://localhost:4173"),
+            HeaderValue::from_static("http://127.0.0.1:4173"),
+        ])
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::ACCEPT,
+            header::COOKIE,
+            HeaderName::from_static("x-csrf-token"),
+        ])
+        .allow_credentials(true);
+
+    let api = Router::new()
+        .route("/api/health", get(health))
+        .route("/api/auth/me", get(auth_me))
+        .route("/api/auth/login", post(auth_login))
+        .route("/api/auth/password", post(auth_change_password))
+        .route("/api/auth/logout", post(auth_logout))
+        .route("/api/events/stream", get(sse_events))
+        .route("/api/stats", get(get_stats))
+        .route("/api/devices", get(get_devices))
+        .route("/api/devices/presence", get(all_presence))
+        .route("/api/devices/{device_id}/visits", get(get_device_visits))
+        .route("/api/devices/{device_id}/status", get(device_status))
+        .route("/api/devices/{device_id}/led", post(control_led))
+        .route("/api/devices/{device_id}/commands", get(command_history))
+        .route("/api/devices/{device_id}/self-test", post(self_test))
+        .route("/api/devices/{device_id}/reboot", post(reboot_device))
+        .route(
+            "/api/devices/{device_id}/diagnostics/refresh",
+            post(refresh_diagnostics),
+        )
+        .route("/api/devices/{device_id}/diagnostics", get(get_diagnostics))
+        .route("/api/devices/{device_id}/events", get(get_events))
+        .route(
+            "/api/ota/firmware",
+            get(list_firmwares).post(upload_firmware),
+        )
+        .route("/api/ota/firmware/{firmware_id}", delete(delete_firmware))
+        .route("/api/ota/devices/{device_id}/upgrade", post(trigger_upgrade))
+        .route("/api/ota/jobs", get(list_ota_jobs))
+        .route("/api/ota/download/{job_id}", get(download_firmware))
+        .route("/api/wifi/{device_id}", get(get_wifi_snapshot))
+        .route("/api/wifi/{device_id}/scan", post(trigger_wifi_scan))
+        .route("/api/wifi/{device_id}/config", post(update_wifi_config))
+        .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            auth_guard,
+        ))
+        .with_state(state);
+
+    let router = if let Some(dist) = frontend_dist_dir.filter(|p| p.join("index.html").is_file()) {
+        let index = dist.join("index.html");
+        api.fallback_service(ServeDir::new(dist).not_found_service(ServeFile::new(index)))
+    } else {
+        api
+    };
+
+    router.layer(cors)
+}
+
+async fn auth_guard(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    if req.method() == Method::OPTIONS {
+        return Ok(next.run(req).await);
+    }
+
+    let path = req.uri().path();
+    if !path.starts_with("/api/")
+        || path == "/api/health"
+        || path == "/api/auth/login"
+        || path == "/api/auth/me"
+        || path.starts_with("/api/ota/download/")
+    {
+        return Ok(next.run(req).await);
+    }
+
+    let cookie_hdr = req
+        .headers()
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok());
+    let session_id = extract_cookie_value(cookie_hdr, SESSION_COOKIE).map(str::to_string);
+
+    if state.auth.get_session(session_id.as_deref()).is_none() {
+        return Err(ApiError::Unauthorized("请先登录".to_string()));
+    }
+
+    if !state.auth.is_password_changed()
+        && path != "/api/auth/password"
+        && path != "/api/auth/logout"
+    {
+        return Err(ApiError::Forbidden("请先修改默认密码".to_string()));
+    }
+
+    let safe_method = matches!(req.method(), &Method::GET | &Method::HEAD | &Method::OPTIONS);
+    if !safe_method {
+        let csrf = req
+            .headers()
+            .get("X-CSRF-Token")
+            .and_then(|v| v.to_str().ok());
+        if !state.auth.is_valid_csrf(session_id.as_deref(), csrf) {
+            return Err(ApiError::Forbidden(
+                "安全校验失败，请刷新页面".to_string(),
+            ));
+        }
+    }
+
+    Ok(next.run(req).await)
+}
+
+// ============================================================================
+// Health & Authentication Handlers
+// ============================================================================
+
+async fn health() -> Json<Value> {
+    Json(json!({ "status": "UP", "engine": "axum-tokio-rust" }))
+}
+
+async fn auth_me(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Json<Value> {
+    let cookie_hdr = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
+    let session_id = extract_cookie_value(cookie_hdr, SESSION_COOKIE);
+    let password_changed = state.auth.is_password_changed();
+    if let Some(sess) = state.auth.get_session(session_id) {
+        Json(json!({
+            "authenticated": true,
+            "passwordChanged": password_changed,
+            "csrfToken": sess.csrf_token,
+        }))
+    } else {
+        Json(json!({
+            "authenticated": false,
+            "passwordChanged": password_changed,
+        }))
+    }
+}
+
+async fn auth_login(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<LoginRequest>,
+) -> Result<Response, ApiError> {
+    match state
+        .auth
+        .login(body.username.as_deref(), body.password.as_deref())
+    {
+        LoginOutcome::Locked => Err(ApiError::TooManyRequests(
+            "登录失败次数过多，请一分钟后再试".to_string(),
+        )),
+        LoginOutcome::InvalidCredentials => {
+            Err(ApiError::Unauthorized("账号或密码不正确".to_string()))
+        }
+        LoginOutcome::Success {
+            session_id,
+            csrf_token,
+            password_changed,
+        } => {
+            let cookie = format!(
+                "{}={}; Path=/; Max-Age=3600; HttpOnly; SameSite=Strict",
+                SESSION_COOKIE, session_id
+            );
+            let payload = json!({
+                "ok": true,
+                "csrfToken": csrf_token,
+                "passwordChanged": password_changed,
+                "redirect": if password_changed { "/" } else { "/change-password" },
+            });
+            let mut resp = (StatusCode::OK, Json(payload)).into_response();
+            if let Ok(val) = HeaderValue::from_str(&cookie) {
+                resp.headers_mut().insert(header::SET_COOKIE, val);
+            }
+            Ok(resp)
+        }
+    }
+}
+
+async fn auth_change_password(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<ChangePasswordRequest>,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .auth
+        .change_password(
+            body.old_password.as_deref(),
+            body.new_password.as_deref(),
+            body.confirm_password.as_deref(),
+        )
+        .map_err(ApiError::BadRequest)?;
+    Ok(Json(json!({ "ok": true, "redirect": "/" })))
+}
+
+async fn auth_logout(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    let cookie_hdr = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
+    let session_id = extract_cookie_value(cookie_hdr, SESSION_COOKIE);
+    state.auth.logout(session_id);
+
+    let clear_cookie = format!(
+        "{}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict",
+        SESSION_COOKIE
+    );
+    let mut resp = (StatusCode::OK, Json(json!({ "ok": true }))).into_response();
+    if let Ok(val) = HeaderValue::from_str(&clear_cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, val);
+    }
+    resp
+}
+
+// ============================================================================
+// Real-Time Server-Sent Events (SSE) Stream for React Frontend
+// ============================================================================
+
+async fn sse_events(
+    State(state): State<Arc<AppState>>,
+) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
+    let rx = state.sse_tx.subscribe();
+    let stream = BroadcastStream::new(rx).filter_map(|item| match item {
+        Ok(ev) => serde_json::to_string(&ev)
+            .ok()
+            .map(|data| Ok(Event::default().event("iot-update").data(data))),
+        Err(_) => None,
+    });
+    Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("ping"),
+    )
+}
+
+// ============================================================================
+// Device Visits, Presence, Control & Diagnostics Handlers
+// ============================================================================
+
+async fn get_stats(State(state): State<Arc<AppState>>) -> Json<StatsResponse> {
+    Json(state.visits.get_global_stats())
+}
+
+async fn get_devices(State(state): State<Arc<AppState>>) -> Json<Vec<DeviceVisitsResponse>> {
+    Json(state.visits.get_all_devices())
+}
+
+async fn get_device_visits(
+    State(state): State<Arc<AppState>>,
+    Path(device_id): Path<String>,
+) -> Result<Json<DeviceVisitsResponse>, ApiError> {
+    state
+        .visits
+        .get_device_visits(&device_id)
+        .map(Json)
+        .ok_or_else(|| ApiError::NotFound("未找到设备访问统计".to_string()))
+}
+
+async fn all_presence(State(state): State<Arc<AppState>>) -> Json<Vec<DeviceStatus>> {
+    Json(state.presence.get_all_statuses())
+}
+
+async fn device_status(
+    State(state): State<Arc<AppState>>,
+    Path(device_id): Path<String>,
+) -> Result<Json<DeviceStatus>, ApiError> {
+    state
+        .presence
+        .get_status(&device_id)
+        .map(Json)
+        .ok_or_else(|| ApiError::NotFound("设备未注册上线".to_string()))
+}
+
+async fn control_led(
+    State(state): State<Arc<AppState>>,
+    Path(device_id): Path<String>,
+    Json(body): Json<LedControlRequest>,
+) -> Result<Json<CommandRecord>, ApiError> {
+    let publisher = state.publisher()?;
+    let rec = state.control.send_led_command(
+        &state.presence,
+        publisher.as_ref(),
+        &device_id,
+        body.action.as_deref(),
+        body.interval_ms,
+    )?;
+    state.notify("command", Some(device_id));
+    Ok(Json(rec))
+}
+
+async fn command_history(
+    State(state): State<Arc<AppState>>,
+    Path(device_id): Path<String>,
+) -> Json<Vec<CommandRecord>> {
+    Json(state.control.get_history(&device_id))
+}
+
+async fn self_test(
+    State(state): State<Arc<AppState>>,
+    Path(device_id): Path<String>,
+) -> Result<Json<CommandRecord>, ApiError> {
+    let publisher = state.publisher()?;
+    let rec = state.control.send_system_command(
+        &state.presence,
+        publisher.as_ref(),
+        &device_id,
+        "SELF_TEST",
+    )?;
+    state.notify("command", Some(device_id));
+    Ok(Json(rec))
+}
+
+async fn reboot_device(
+    State(state): State<Arc<AppState>>,
+    Path(device_id): Path<String>,
+) -> Result<Json<CommandRecord>, ApiError> {
+    let publisher = state.publisher()?;
+    let rec = state.control.send_system_command(
+        &state.presence,
+        publisher.as_ref(),
+        &device_id,
+        "REBOOT",
+    )?;
+    state.notify("command", Some(device_id));
+    Ok(Json(rec))
+}
+
+async fn refresh_diagnostics(
+    State(state): State<Arc<AppState>>,
+    Path(device_id): Path<String>,
+) -> Result<Json<CommandRecord>, ApiError> {
+    let publisher = state.publisher()?;
+    let rec = state.control.send_system_command(
+        &state.presence,
+        publisher.as_ref(),
+        &device_id,
+        "DIAG_SYNC",
+    )?;
+    state.notify("command", Some(device_id));
+    Ok(Json(rec))
+}
+
+async fn get_diagnostics(
+    State(state): State<Arc<AppState>>,
+    Path(device_id): Path<String>,
+) -> Result<Json<DiagnosticsSnapshot>, ApiError> {
+    state
+        .diagnostics
+        .get_diagnostics(&device_id)
+        .map(Json)
+        .ok_or_else(|| ApiError::NotFound("暂无设备诊断快照".to_string()))
+}
+
+async fn get_events(
+    State(state): State<Arc<AppState>>,
+    Path(device_id): Path<String>,
+) -> Json<Vec<EventRecord>> {
+    Json(state.diagnostics.get_events(&device_id))
+}
+
+// ============================================================================
+// OTA Firmware Repository, Container Validation & Token Download Handlers
+// ============================================================================
+
+async fn list_firmwares(State(state): State<Arc<AppState>>) -> Json<Vec<FirmwareSummary>> {
+    Json(state.ota.list_firmwares())
+}
+
+async fn upload_firmware(
+    State(state): State<Arc<AppState>>,
+    mut multipart: Multipart,
+) -> Result<Json<FirmwareSummary>, ApiError> {
+    let mut file_bytes: Option<Bytes> = None;
+    let mut filename: Option<String> = None;
+    let mut version: Option<String> = None;
+    let mut target_model: Option<String> = None;
+    let mut notes: Option<String> = None;
+
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| ApiError::BadRequest(format!("表单解析失败: {}", e)))?
+    {
+        let name = field.name().unwrap_or("").to_string();
+        match name.as_str() {
+            "file" => {
+                filename = field.file_name().map(str::to_string);
+                let data = field
+                    .bytes()
+                    .await
+                    .map_err(|e| ApiError::BadRequest(format!("读取固件文件失败: {}", e)))?;
+                file_bytes = Some(data);
+            }
+            "version" => {
+                version = field.text().await.ok();
+            }
+            "targetModel" => {
+                target_model = field.text().await.ok();
+            }
+            "notes" => {
+                notes = field.text().await.ok();
+            }
+            _ => {}
+        }
+    }
+
+    let bytes = file_bytes.ok_or_else(|| ApiError::BadRequest("请选择固件文件".to_string()))?;
+    let fname = filename.unwrap_or_else(|| "firmware.bin".to_string());
+    let summary = state
+        .ota
+        .upload_firmware(fname, bytes, version, target_model, notes)?;
+    state.notify("firmware", None);
+    Ok(Json(summary))
+}
+
+async fn delete_firmware(
+    State(state): State<Arc<AppState>>,
+    Path(firmware_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    if !state.ota.delete_firmware(&firmware_id) {
+        return Err(ApiError::NotFound("固件不存在".to_string()));
+    }
+    state.notify("firmware", None);
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn trigger_upgrade(
+    State(state): State<Arc<AppState>>,
+    Path(device_id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<OtaUpgradeRequest>,
+) -> Result<Json<OtaJobView>, ApiError> {
+    let publisher = state.publisher()?;
+    let req_host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+    let base_url = resolve_lan_base_url(
+        body.download_host.as_deref(),
+        req_host,
+        state.http_port(),
+    );
+    let view = state.ota.trigger_upgrade(
+        &state.presence,
+        &state.diagnostics,
+        publisher.as_ref(),
+        &device_id,
+        &body.firmware_id,
+        &base_url,
+    )?;
+    state.notify("ota", Some(device_id));
+    Ok(Json(view))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JobsQuery {
+    device_id: Option<String>,
+}
+
+async fn list_ota_jobs(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<JobsQuery>,
+) -> Json<Vec<OtaJobView>> {
+    Json(state.ota.list_jobs(query.device_id.as_deref()))
+}
+
+#[derive(Debug, Deserialize)]
+struct DownloadQuery {
+    token: Option<String>,
+}
+
+async fn download_firmware(
+    State(state): State<Arc<AppState>>,
+    Path(job_id): Path<String>,
+    Query(query): Query<DownloadQuery>,
+) -> Response {
+    let Some(token) = query.token.as_deref() else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let Some(fw) = state.ota.authorize_download(&job_id, token) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+
+    let disposition = format!("attachment; filename=\"{}\"", fw.summary.filename);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::CONTENT_LENGTH, fw.summary.size.to_string())
+        .header(header::CONTENT_DISPOSITION, disposition)
+        .header("x-MD5", fw.md5)
+        .body(Body::from(fw.content))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+// ============================================================================
+// Wi-Fi Probe Handlers
+// ============================================================================
+
+async fn get_wifi_snapshot(
+    State(state): State<Arc<AppState>>,
+    Path(device_id): Path<String>,
+) -> Result<Json<WifiProbeSnapshot>, ApiError> {
+    state
+        .wifi_probe
+        .get_snapshot(&device_id)
+        .map(Json)
+        .ok_or_else(|| ApiError::NotFound("暂无 Wi-Fi 扫描记录".to_string()))
+}
+
+async fn trigger_wifi_scan(
+    State(state): State<Arc<AppState>>,
+    Path(device_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let publisher = state.publisher()?;
+    let cmd_id =
+        state
+            .wifi_probe
+            .trigger_scan(&state.presence, publisher.as_ref(), &device_id)?;
+    Ok(Json(json!({ "ok": true, "commandId": cmd_id })))
+}
+
+async fn update_wifi_config(
+    State(state): State<Arc<AppState>>,
+    Path(device_id): Path<String>,
+    Json(body): Json<WifiConfigRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let publisher = state.publisher()?;
+    let enabled = body.enabled.unwrap_or(true);
+    let interval = body.interval_sec.unwrap_or(60);
+    let cmd_id = state.wifi_probe.update_scan_config(
+        &state.presence,
+        publisher.as_ref(),
+        &device_id,
+        enabled,
+        interval,
+    )?;
+    Ok(Json(json!({ "ok": true, "commandId": cmd_id })))
+}

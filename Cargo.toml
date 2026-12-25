@@ -31,6 +31,7 @@ exclude = [
     "hal/esp8266-hal",
     "boards/esp8266-nodemcu",
     "boards/esp8266-onboard-wifi",
+    "server/backend",
 ]
 
 [profile.dev]

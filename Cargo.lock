@@ -199,6 +199,16 @@ name = "gienah-hal"
 version = "0.1.0"
 
 [[package]]
+name = "gienah-iot-node"
+version = "0.1.0"
+dependencies = [
+ "gienah-hal",
+ "gienah-kernel",
+ "gienah-os-core",
+ "gienah-service",
+]
+
+[[package]]
 name = "gienah-kernel"
 version = "0.1.0"
 

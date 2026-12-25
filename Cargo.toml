@@ -9,6 +9,7 @@ members = [
     "drivers",
     "service",
     "os",
+    "firmware/iot-node",
     "boards/stm32-bluepill",
 ]
 # Host-native crates checked/tested by default when running `cargo check` or `cargo test` on macOS/Linux.

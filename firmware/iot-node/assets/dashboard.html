@@ -1,0 +1,109 @@
+</head><body><div class="container">
+<header class="topbar"><div class="logo"><span class="logo-mark">◈</span><span>ESP8266 <span class="muted">/ IoT Console</span></span></div>
+<div class="toplinks"><span id="wifiPill" class="pill">Wi-Fi</span><button id="logout" title="退出登录">退出登录</button></div></header>
+<div class="eyebrow">DEVICE OVERVIEW / NODEMCU</div><h1 class="headline">你的设备，尽在掌控</h1><p class="subhead">本地实时监控<!-- @if mqtt --> · MQTT 消息同步<!-- @endif --> · 设备配置管理</p>
+<section class="statusgrid">
+ <div class="mini"><div class="tiny muted">本次启动累计访问</div><div class="num" id="count">—</div></div>
+ <div class="mini"><div class="tiny muted">设备地址</div><div class="num accent" id="localIp">—</div></div>
+ <div class="mini"><div class="tiny muted">设备运行时间</div><div class="num" id="uptime">—</div></div>
+</section>
+<div class="grid"><section class="card">
+<div class="card-title"><span>实时连接状态</span><span class="lineicon">⌁</span></div>
+<!-- @if mqtt --><div class="stat-row"><span class="key">MQTT Broker</span><span class="val" id="broker">未配置</span></div>
+<div class="stat-row"><span class="key">MQTT 连接</span><span class="val" id="mqttPill"><span class="pill off">离线</span></span></div>
+<!-- @endif --><div class="stat-row"><span class="key">设备标识</span><span class="val" id="deviceId">—</span></div>
+<div class="stat-row"><span class="key">启动标识</span><span class="val tiny" id="bootId">—</span></div>
+<div class="stat-row"><span class="key">内存 (Heap / 最大块 / 碎片)</span><span class="val" id="heap">—</span></div>
+<div class="stat-row"><span class="key">固件大小<!-- @if ota --> / OTA 可用空间<!-- @endif --></span><span class="val" id="flashInfo">—</span></div>
+<div class="stat-row"><span class="key">固件版本<!-- @if ota --> / OTA<!-- @endif --></span><span class="val" id="fwInfo">—</span></div>
+<div class="separator"></div>
+<div class="tiny muted">Wi-Fi 信号强度 <b id="rssiLabel" style="float:right;color:#bccce9">—</b></div>
+<div class="signal"><span id="signalBar" style="width:0%"></span></div>
+<p class="help">本页面每次完整加载计入一次访问。页面自动刷新数据、/status 和 /health 不计入。</p>
+</section>
+<section class="card"><!-- @if mqtt --><div class="card-title"><span>MQTT 服务器设置</span><span class="hinttag">持久化配置</span></div>
+<p class="subhead">设置运行 Spring Boot 的 Mac 局域网 IP。保存后设备会自动连接，无需重新烧录固件。</p>
+<form id="mqttForm"><div class="field"><label for="mqttHost">Broker IPv4 地址</label><input id="mqttHost" name="host" inputmode="decimal" placeholder="例如 192.168.9.10" maxlength="15" autocomplete="off" required/></div>
+<div class="two"><div class="field"><label for="mqttPort">端口</label><input id="mqttPort" name="port" type="number" min="1" max="65535" value="1883" required/></div>
+<div class="field" style="align-self:end"><label>&nbsp;</label><span class="pill" style="height:47px;width:100%;justify-content:center">MQTT 3.1.1</span></div></div>
+<button type="submit" class="button block" id="saveBtn">保存并连接 →</button>
+<div id="msg" class="message" role="status"></div></form>
+<p class="help">连接使用 TCP 1883。请确保 Spring Boot 内置 Broker 正在监听局域网网卡，并允许本机防火墙入站。</p>
+<!-- @else --><div class="card-title"><span>设备管理员</span><span class="hinttag">账号安全</span></div>
+<p class="subhead">在设备端修改管理员密码。</p>
+<!-- @endif --><div class="separator"></div><a href="/change-password" class="tiny accent" style="display:inline-block;margin-top:16px">修改管理员密码 ↗</a>
+</section>
+<section class="card"><div class="card-title"><span>板载 LED 灯效引擎</span><span class="hinttag" id="ledBadge">OFF</span></div>
+<p class="subhead">控制 NodeMCU GPIO2 板载 LED 灯效，支持非阻塞调度<!-- @if mqtt -->与 MQTT 双向同步<!-- @endif -->。</p>
+<div class="btn-row">
+<button type="button" class="button secondary" id="ledOn" onclick="setLed('ON')">常亮</button>
+<button type="button" class="button secondary" id="ledOff" onclick="setLed('OFF')">关闭</button>
+<button type="button" class="button secondary" id="ledSlow" onclick="setLed('SLOW_BLINK')">慢闪</button>
+<button type="button" class="button secondary" id="ledFast" onclick="setLed('FAST_BLINK')">快闪</button>
+<button type="button" class="button secondary" id="ledBreathe" onclick="setLed('BREATHE')">呼吸</button>
+<button type="button" class="button secondary" id="ledSos" onclick="setLed('SOS')">SOS 求救</button>
+</div>
+<div id="ledMsg" class="message" role="status"></div>
+</section>
+<section class="card"><div class="card-title"><span>Wi-Fi 连接设置</span><span class="hinttag">持久化配置</span></div>
+<form id="wifiForm"><div class="field"><label for="wifiSsid">网络名称（SSID）</label><input id="wifiSsid" name="ssid" maxlength="32" autocomplete="off" placeholder="2.4GHz 无线网络名称" required/></div>
+<div class="field"><label for="wifiPassword">网络密码</label><input id="wifiPassword" name="password" type="password" maxlength="64" autocomplete="off" aria-describedby="wifiPasswordHint"/><p class="help" id="wifiPasswordHint">开放网络留空；WPA2 使用 8～63 个可打印 ASCII 字符（含空格），或 64 位十六进制 PSK。</p></div>
+<button type="submit" class="button block" id="wifiSaveBtn">保存 Wi-Fi 设置 →</button>
+<div id="wifiMsg" class="message" role="status" aria-live="polite"></div></form>
+<p class="help">设备保存后会尝试连接所选网络，当前页面可能断开。请使用设备的新地址重新访问管理页。</p>
+<div class="separator"></div>
+<div class="card-title" style="margin-top:20px"><span>Wi-Fi 探针</span><span class="hinttag" id="probeBadge">就绪</span></div>
+<p class="subhead">异步扫描周边 2.4GHz 热点<!-- @if mqtt -->并上报至 Spring Boot 控制台<!-- @endif -->。</p>
+<div class="stat-row"><span class="key">最近扫描热点数</span><span class="val" id="probeCount">—</span></div>
+<div class="stat-row"><span class="key">周期扫描间隔</span><span class="val" id="probeInterval">60s</span></div>
+<button type="button" class="button block" id="scanBtn" onclick="triggerScan()">立即异步扫描 →</button>
+<div id="probeMsg" class="message" role="status"></div>
+</section></div>
+<footer class="footer"><span>◈ ESP8266 DEVICE CONSOLE</span><span>GienahOS Rust Microkernel · Wi-Fi<!-- @if mqtt --> · MQTT<!-- @endif --> · Flash<!-- @if ota --> · OTA<!-- @endif --></span></footer></div>
+<script>
+
+const $=s=>document.getElementById(s), csrf=((document.cookie.match(/(?:^|;\s*)GIENAH_CSRF=([^;]+)/)||[])[1]||"");
+function fmtTime(ms){const s=Math.floor(ms/1000);return s<3600?Math.floor(s/60)+'m '+(s%60)+'s':Math.floor(s/3600)+'h '+Math.floor(s%3600/60)+'m';}
+function setMsg(id,text,ok){const el=$(id);el.textContent=text;el.className='message show'+(ok?' good':'');}
+function syncLedBtns(st){$('ledBadge').textContent=st;['ledOn','ledOff','ledSlow','ledFast','ledBreathe','ledSos'].forEach(id=>$(id)&&$(id).classList.remove('active'));const m={ON:'ledOn',OFF:'ledOff',SLOW_BLINK:'ledSlow',FAST_BLINK:'ledFast',BREATHE:'ledBreathe',SOS:'ledSos'};if(m[st]&&$(m[st]))$(m[st]).classList.add('active');}
+async function setLed(action){try{const r=await fetch('/api/led',{method:'POST',headers:{'X-CSRF-Token':csrf},body:new URLSearchParams({action})});const j=await r.json();if(!r.ok)throw Error(j.error||'控制失败');syncLedBtns(j.ledState);setMsg('ledMsg','LED 已切换为 '+j.ledState,true);}catch(e){setMsg('ledMsg',e.message,false);}}
+async function triggerScan(){$('scanBtn').disabled=true;try{const r=await fetch('/api/wifi/scan',{method:'POST',headers:{'X-CSRF-Token':csrf}});const j=await r.json();if(!r.ok)throw Error(j.error||'扫描启动失败');setMsg('probeMsg',/* @if mqtt */'异步扫描已启动，结果将通过 MQTT 上报。'/* @else */'异步扫描已启动，请等待设备状态刷新。'/* @endif */,true);}catch(e){setMsg('probeMsg',e.message,false);}finally{$('scanBtn').disabled=false;}}
+async function load(){try{const r=await fetch('/api/status',{cache:'no-store'});if(r.status===401){location.replace('/login');return;}if(r.status===403){location.replace('/change-password');return;}if(!r.ok)throw Error('状态读取失败');const x=await r.json();$('count').textContent=x.count.toLocaleString();$('localIp').textContent=x.ip;$('uptime').textContent=fmtTime(x.uptimeMs);/* @if mqtt */$('broker').textContent=x.mqttHost?x.mqttHost+':'+x.mqttPort:'未配置';/* @endif */$('deviceId').textContent=x.deviceId;$('bootId').textContent=x.bootId;$('heap').textContent=(x.freeHeap/1024).toFixed(0)+' KB / '+((x.maxFreeBlockSize||0)/1024).toFixed(0)+' KB / '+(x.heapFragmentation??0)+'%';$('flashInfo').textContent=((x.sketchSize||0)/1024).toFixed(0)/* @if ota */+' KB / '+((x.freeSketchSpace||0)/1024).toFixed(0)+' KB'/* @else */+' KB'/* @endif */;$('fwInfo').textContent=(x.firmwareVersion||'1.2.0')+' ('+(x.firmwareTag||/* @if mqtt *//* @if ota */'IOT-FULL'/* @else */'GIENAH-RUST-IOT'/* @endif *//* @else */'GIENAH-RUST-IOT'/* @endif */)/* @if ota */+') · '+(x.otaStatus||'IDLE')/* @else */+')'/* @endif */;$('probeCount').textContent=x.wifiScanCount>=0?x.wifiScanCount+' 个':'—';$('probeInterval').textContent=(x.wifiProbeEnabled?x.wifiProbeInterval+'s':'已暂停');$('probeBadge').textContent=x.wifiScanning?'扫描中':'就绪';syncLedBtns(x.ledState||'OFF');/* @if mqtt */$('mqttPill').innerHTML=x.mqttConnected?'<span class="pill">已连接</span>':'<span class="pill off">未连接</span>';/* @endif */$('wifiPill').textContent=x.wifiConnected?'Wi-Fi 在线':'Wi-Fi 离线';$('wifiPill').className='pill'+(x.wifiConnected?'':' off');$('rssiLabel').textContent=x.rssi+' dBm';$('signalBar').style.width=Math.max(0,Math.min(100,2*(x.rssi+100)))+'%';/* @if mqtt */if(document.activeElement!==$('mqttHost'))$('mqttHost').value=x.mqttHost||'';if(document.activeElement!==$('mqttPort'))$('mqttPort').value=x.mqttPort||1883;/* @endif */}catch(e){console.warn(e);}}
+function wifiUtf8Length(value){return encodeURIComponent(value).replace(/%[0-9A-F]{2}/gi,'x').length;}
+$('wifiForm').addEventListener('submit',async e=>{
+    e.preventDefault();
+    const btn=$('wifiSaveBtn');
+    if(btn.disabled)return;
+    const ssid=$('wifiSsid').value,password=$('wifiPassword').value;
+    try{
+        const ssidLen=wifiUtf8Length(ssid);
+        if(ssidLen<1||ssidLen>32||/[\u0000-\u001f\u007f-\u009f]/.test(ssid)){
+            setMsg('wifiMsg','网络名称须为 1～32 个 UTF-8 字节，且不能含控制字符。',false);return;
+        }
+        const printable=password.length>=8&&password.length<=63&&!/[^\x20-\x7e]/.test(password);
+        const psk=password.length===64&&!/[^0-9a-fA-F]/.test(password);
+        if(password&&!printable&&!psk){
+            setMsg('wifiMsg','密码须留空，或为 8～63 个可打印 ASCII 字符（含空格）/64 位十六进制 PSK。',false);return;
+        }
+    }catch(e){setMsg('wifiMsg','请输入有效的网络名称和密码。',false);return;}
+    btn.disabled=true;
+    try{
+        const r=await fetch('/api/wifi',{method:'POST',credentials:'same-origin',headers:{'X-CSRF-Token':csrf,'Content-Type':'application/x-www-form-urlencoded;charset=UTF-8'},body:new URLSearchParams({ssid,password})});
+        const j=await r.json();
+        if(!r.ok||j.ok!==true){
+            const reason=typeof j.error==='string'&&j.error?j.error:'保存失败，请检查网络配置。';
+            const secretEcho=password&&(reason.includes(password)||reason.includes(encodeURIComponent(password)));
+            setMsg('wifiMsg',secretEcho?'保存失败，请检查网络配置。':reason,false);
+            return;
+        }
+        $('wifiPassword').value='';
+        setMsg('wifiMsg','Wi-Fi 设置已保存，设备稍后尝试连接。地址可能变化，请使用新地址访问。',true);
+    }catch(e){
+        setMsg('wifiMsg','未收到保存确认。如果页面断开，请重新确认设备地址。',false);
+    }finally{btn.disabled=false;}
+});
+/* @if mqtt */$('mqttForm').addEventListener('submit',async e=>{e.preventDefault();$('saveBtn').disabled=true;try{const r=await fetch('/api/mqtt',{method:'POST',headers:{'X-CSRF-Token':csrf},body:new URLSearchParams(new FormData(e.target))});const j=await r.json();if(!r.ok)throw Error(j.error||'保存失败');setMsg('msg','保存成功，正在连接 MQTT Broker。',true);load();}catch(e){setMsg('msg',e.message,false);}finally{$('saveBtn').disabled=false;}});
+/* @endif */$('logout').addEventListener('click',async()=>{try{await fetch('/api/logout',{method:'POST',headers:{'X-CSRF-Token':csrf}});}finally{location.replace('/login');}});
+load();setInterval(load,3500);
+</script>
+</body></html>

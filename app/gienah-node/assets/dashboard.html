@@ -1,5 +1,5 @@
 </head><body><div class="container">
-<header class="topbar"><div class="logo"><span class="logo-mark">◈</span><span>ESP8266 <span class="muted">/ IoT Console</span></span></div>
+<header class="topbar"><div class="logo"><span class="logo-mark">◈</span><span>Gienah Node <span class="muted">/ Console</span></span></div>
 <div class="toplinks"><span id="wifiPill" class="pill">Wi-Fi</span><button id="logout" title="退出登录">退出登录</button></div></header>
 <div class="eyebrow">DEVICE OVERVIEW / NODEMCU</div><h1 class="headline">你的设备，尽在掌控</h1><p class="subhead">本地实时监控<!-- @if mqtt --> · MQTT 消息同步<!-- @endif --> · 设备配置管理</p>
 <section class="statusgrid">
@@ -59,7 +59,7 @@
 <button type="button" class="button block" id="scanBtn" onclick="triggerScan()">立即异步扫描 →</button>
 <div id="probeMsg" class="message" role="status"></div>
 </section></div>
-<footer class="footer"><span>◈ ESP8266 DEVICE CONSOLE</span><span>GienahOS Rust Microkernel · Wi-Fi<!-- @if mqtt --> · MQTT<!-- @endif --> · Flash<!-- @if ota --> · OTA<!-- @endif --></span></footer></div>
+<footer class="footer"><span>◈ Gienah Node</span><span>GienahOS Rust Microkernel · Wi-Fi<!-- @if mqtt --> · MQTT<!-- @endif --> · Flash<!-- @if ota --> · OTA<!-- @endif --></span></footer></div>
 <script>
 
 const $=s=>document.getElementById(s), csrf=((document.cookie.match(/(?:^|;\s*)GIENAH_CSRF=([^;]+)/)||[])[1]||"");

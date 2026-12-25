@@ -1,0 +1,23 @@
+# Local commands drive updates without the Web console or MQTT agent.
+[bootloader]
+enabled = true
+rollback = false
+
+[kernel]
+max_tasks = 6
+max_timers = 4
+time_slice_ticks = 5
+
+[os]
+filesystem = "off"
+watchdog = true
+demo = false
+
+[drivers]
+enabled = []
+
+[app]
+name = "gienah-node"
+
+[services]
+enabled = ["shell", "ota"]

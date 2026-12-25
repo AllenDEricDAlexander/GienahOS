@@ -8,6 +8,7 @@ pub use gienah_drivers as drivers;
 #[cfg(feature = "iot-base")]
 pub use gienah_iot_node as iot;
 pub use gienah_os_core::*;
+#[cfg(any(test, feature = "shell"))]
 pub use gienah_service::shell;
 
 #[cfg(feature = "demo")]

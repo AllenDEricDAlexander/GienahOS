@@ -160,7 +160,7 @@ pub fn extract_form_field<'a>(body: &str, key: &str, out: &'a mut [u8]) -> Optio
     None
 }
 
-/// Write standard hardened HTTP security headers matching `esp8266-test.ino` (`addResponseHeaders()`).
+/// Write standard hardened HTTP security headers.
 pub fn write_security_headers(out: &mut dyn Write) {
     let _ = out.write_str(
         "Cache-Control: no-store, max-age=0\r\n\

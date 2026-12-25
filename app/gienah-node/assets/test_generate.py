@@ -98,6 +98,9 @@ class AssetTests(unittest.TestCase):
                 head, login, password, dashboard = [
                     render((ASSET_DIR / name).read_bytes(), enabled) for name, _, _ in ASSETS
                 ]
+                self.assertIn(b"<title>Gienah Node", head)
+                for fragment in (login, password, dashboard):
+                    self.assertIn(b"Gienah Node", fragment)
                 self.assertIn(b"color-scheme:dark", head)
                 login_page = Page(head + login)
                 self.assertIn("loginForm", login_page.ids)

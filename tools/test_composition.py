@@ -1,0 +1,80 @@
+"""Check the production Cargo dependency graph without dev-feature unification."""
+
+import subprocess
+import tomllib
+import unittest
+
+from firmware_profile import ARM, ESP, GIENAH_NODE, ROOT, SDK, SERVICES, load
+
+# Project crates are discovered by their location so a second app cannot
+# enter a production graph unnoticed, even as a transitive dependency.
+APP_PACKAGES = {
+    tomllib.loads(path.read_text())["package"]["name"]
+    for path in (ROOT / "app").rglob("Cargo.toml")
+}
+
+
+def graph(manifest, features=()):
+    command = [
+        "cargo",
+        "tree",
+        "--locked",
+        "--manifest-path",
+        str(manifest),
+        "--no-default-features",
+        "--edges",
+        "normal",
+        "--prefix",
+        "none",
+        "--no-dedupe",
+        "--format",
+        "{p}|{f}",
+    ]
+    if features:
+        command += ["--features", ",".join(features)]
+    result = subprocess.run(command, cwd=ROOT, check=True, text=True, stdout=subprocess.PIPE)
+    return {
+        package.split()[0]: set(flags.split(",")) - {""}
+        for package, flags in (line.split("|", 1) for line in result.stdout.splitlines())
+    }
+
+
+class Composition(unittest.TestCase):
+    def test_optional_components_follow_the_plan(self):
+        for board in (ESP, SDK, ARM):
+            profiles = ["core"] if board == SDK else ["core", "diagnostics"]
+            if board != ARM:
+                profiles += ["device-only", "shell-ota", "web-only", "mqtt-only", "headless", "full"]
+            if board == ESP:
+                profiles.append("lab")
+            for profile in profiles:
+                with self.subTest(board=board, profile=profile):
+                    self.check_plan(load(profile, board))
+
+    def check_plan(self, plan):
+        packages = graph(ROOT / "boards" / plan.board / "Cargo.toml", plan.features)
+        expected = {plan.app} if plan.app is not None else set()
+        self.assertEqual(packages.keys() & APP_PACKAGES, expected)
+        self.assertEqual("gienah-iot-node" in packages, plan.iot)
+        self.assertEqual(packages["gienah-service"] & SERVICES, set(plan.services))
+        if plan.iot:
+            self.assertNotIn("demo", packages["gienah-os"])
+            flags = packages[GIENAH_NODE]
+            self.assertEqual("sdk-hosted" in flags, plan.board == SDK)
+            self.assertEqual("ota" in flags, plan.ota)
+            self.assertEqual("web" in flags, plan.web)
+            self.assertEqual("mqtt" in flags, plan.mqtt)
+            self.assertEqual("shell" in flags, plan.shell)
+
+    def test_standalone_services_and_core_do_not_pull_in_products(self):
+        for feature in SERVICES:
+            with self.subTest(feature=feature):
+                packages = graph(ROOT / "service/Cargo.toml", [feature])
+                self.assertEqual(packages["gienah-service"] & SERVICES, {feature})
+                self.assertTrue(packages.keys().isdisjoint({"gienah-iot-node", *APP_PACKAGES}))
+        self.assertEqual(graph(ROOT / "service/Cargo.toml", ["json"]), {"gienah-service": {"json"}})
+        self.assertNotIn("gienah-service", graph(ROOT / "os/Cargo.toml"))
+
+
+if __name__ == "__main__":
+    unittest.main()

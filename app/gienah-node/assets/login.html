@@ -1,10 +1,10 @@
 </head><body><div class="auth-layout"><div class="auth">
-<div class="logo"><span class="logo-mark">◈</span><span>ESP8266 <span class="muted">/ Console</span></span></div>
+<div class="logo"><span class="logo-mark">◈</span><span>Gienah Node <span class="muted">/ Console</span></span></div>
 <div class="eyebrow">DEVICE ADMINISTRATION</div><h1>欢迎回来</h1><p class="subhead">登录你的 IoT 设备管理中心，<!-- @if mqtt -->安全配置 MQTT 与连接状态。<!-- @else -->安全管理设备与连接状态。<!-- @endif --></p>
 <form id="loginForm" autocomplete="on"><div class="field"><label for="username">账号</label><input id="username" name="username" value="admin" autocomplete="username" required/></div>
 <div class="field"><label for="password">密码</label><input id="password" name="password" type="password" placeholder="请输入管理员密码" autocomplete="current-password" required/></div>
 <button class="button block" id="submitBtn" type="submit">登录设备控制台 →</button><div id="msg" class="message" role="alert"></div></form>
-<div class="separator"></div><div class="auth-foot">GIENAH-OS RUST RTOS · ESP8266</div></div></div>
+<div class="separator"></div><div class="auth-foot">GienahOS · ESP8266</div></div></div>
 <script>
 const f=document.getElementById('loginForm'),m=document.getElementById('msg'),b=document.getElementById('submitBtn');
 f.addEventListener('submit',async e=>{e.preventDefault();m.classList.remove('show');b.disabled=true;try{const r=await fetch('/api/login',{method:'POST',body:new URLSearchParams(new FormData(f)),cache:'no-store'});const j=await r.json();if(!r.ok)throw Error(j.error||'登录失败');location.replace(j.redirect||'/');}catch(e){m.textContent=e.message;m.classList.add('show');}finally{b.disabled=false;}});

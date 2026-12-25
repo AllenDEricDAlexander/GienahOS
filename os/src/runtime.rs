@@ -1,7 +1,11 @@
 //! Lightweight firmware startup. Shell and timers do not depend on demo
 //! tasks or on the IoT protocol stack.
-use crate::{device, power, shell, storage, timer, watchdog};
+use crate::device;
+#[cfg(feature = "shell")]
+use crate::{power, shell, storage, timer, watchdog};
+#[cfg(feature = "shell")]
 use core::fmt::Write;
+#[cfg(feature = "shell")]
 use gienah_kernel::KernelError;
 
 pub fn probe() {
@@ -9,6 +13,7 @@ pub fn probe() {
 }
 
 /// Register commands before the first task or SDK poll.
+#[cfg(feature = "shell")]
 pub fn diagnostics() -> Result<(), KernelError> {
     shell::register_command(
         "sys",
@@ -32,7 +37,7 @@ pub fn diagnostics() -> Result<(), KernelError> {
     Ok(())
 }
 
-#[cfg(feature = "alloc")]
+#[cfg(all(feature = "alloc", feature = "shell"))]
 pub fn start_shell() -> Result<(), KernelError> {
     diagnostics()?;
     // Includes the maximum command stack including formatting and device locking.
@@ -45,6 +50,7 @@ pub fn start_shell() -> Result<(), KernelError> {
     Ok(())
 }
 
+#[cfg(feature = "shell")]
 fn system(_args: &str, out: &mut dyn Write) {
     let runner = if cfg!(feature = "sdk-hosted") {
         "sdk"
@@ -89,6 +95,7 @@ fn system(_args: &str, out: &mut dyn Write) {
     }
 }
 
+#[cfg(feature = "shell")]
 fn partitions(_: &str, out: &mut dyn Write) {
     match storage::layout() {
         Ok(m) => {

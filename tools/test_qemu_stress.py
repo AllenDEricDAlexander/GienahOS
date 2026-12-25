@@ -73,7 +73,7 @@ def exercise(s, profile):
                 if s.clock()[0] - start[0] >= 90000:
                     break
             check(n < 1000, "simulated time not progressing")
-        s.cmd("stats", "packets=")
+        s.cmd("stats", "Unknown command")
         s.cmd("iot selftest", "SELF_TEST [PASS]")
         summary.update(visits=n + 1, rounds=n, mqtt_connects=1)
     else:

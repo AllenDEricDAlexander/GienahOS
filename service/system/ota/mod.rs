@@ -5,9 +5,9 @@
 
 use core::fmt::Write;
 use gienah_hal::{HalError, SocketId};
+use gienah_os_core::device;
 
 use crate::crypto::Md5;
-use crate::device;
 use crate::http::find_subslice;
 use crate::json::FixedStr;
 

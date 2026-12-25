@@ -2,12 +2,10 @@ use core::cell::UnsafeCell;
 use core::fmt::Write;
 
 use gienah_hal::{SerialRead, SerialWrite};
-#[cfg(any(feature = "web", feature = "mqtt"))]
+#[cfg(all(feature = "shell", any(feature = "web", feature = "mqtt")))]
 use gienah_kernel::delay_ms;
 use gienah_kernel::port;
 
-#[cfg(feature = "mqtt")]
-use crate::iot::config::TOPIC_COMMANDS;
 #[cfg(feature = "ota")]
 use crate::iot::crypto::Md5;
 #[cfg(feature = "web")]
@@ -15,9 +13,11 @@ use crate::iot::http::extract_cookie;
 use crate::iot::json::FixedStr;
 #[cfg(feature = "mqtt")]
 use crate::iot::mqtt::{
-    encode_publish, parse_packet, InboundMqttPacket, MQTT_PKT_CONNECT, MQTT_PKT_PINGREQ,
-    MQTT_PKT_SUBSCRIBE,
+    parse_packet, InboundMqttPacket, MQTT_PKT_CONNECT, MQTT_PKT_PINGREQ, MQTT_PKT_SUBSCRIBE,
 };
+#[cfg(all(feature = "shell", feature = "mqtt"))]
+use crate::iot::{config::TOPIC_COMMANDS, mqtt::encode_publish};
+#[cfg(feature = "shell")]
 use crate::shell;
 
 #[cfg(feature = "ota")]
@@ -561,7 +561,7 @@ impl SerialRead for VirtualIotAtModem {
 }
 
 #[inline(never)]
-#[cfg(feature = "web")]
+#[cfg(all(feature = "shell", feature = "web"))]
 fn send_sim_http_req(raw_http: &str) -> (u16, usize) {
     port::with_critical_section(|| unsafe {
         let t = &mut *SIM_TELEM.0.get();
@@ -609,7 +609,7 @@ fn send_sim_http_req(raw_http: &str) -> (u16, usize) {
 }
 
 #[inline(never)]
-#[cfg(feature = "mqtt")]
+#[cfg(all(feature = "shell", feature = "mqtt"))]
 fn inject_mqtt_command_json(json_cmd: &str) -> bool {
     let Some(sock) =
         port::with_critical_section(|| unsafe { (*SIM_TELEM.0.get()).active_mqtt_sock })
@@ -650,6 +650,7 @@ fn inject_mqtt_command_json(json_cmd: &str) -> bool {
 }
 
 #[inline(never)]
+#[cfg(feature = "shell")]
 fn cmd_sim_iot(args: &str, out: &mut dyn Write) {
     let sub = args.trim();
     match sub {
@@ -786,6 +787,7 @@ fn cmd_sim_iot(args: &str, out: &mut dyn Write) {
     }
 }
 
+#[cfg(feature = "shell")]
 pub fn register_qemu_iot_command() {
     let _ = shell::register_command(
         "sim-iot",

@@ -6,6 +6,8 @@
 #![no_main]
 #![cfg_attr(target_arch = "xtensa", feature(asm_experimental_arch))]
 
+#[cfg(all(feature = "demo", feature = "iot-base"))]
+compile_error!("Select either Gienah Node or the telemetry demo");
 #[cfg(all(feature = "ext-at-net", feature = "onboard-hspi"))]
 compile_error!("HSPI and the AT UART both require GPIO12 and GPIO14");
 #[cfg(all(

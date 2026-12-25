@@ -1,0 +1,23 @@
+[package]
+name = "gienah-node"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Gienah Node device application for GienahOS"
+
+[features]
+default = []
+shell = ["gienah-service/shell"]
+web = ["gienah-service/http-server"]
+mqtt = ["gienah-service/mqtt-client"]
+ota = ["gienah-service/ota"]
+sdk-hosted = ["gienah-os-core/sdk-hosted", "gienah-service/sdk-hosted"]
+
+[dependencies]
+gienah-hal = { path = "../../hal/gienah-hal" }
+gienah-kernel = { path = "../../kernel", features = ["alloc"] }
+gienah-os-core = { path = "../../os/core", features = ["alloc"] }
+gienah-service = { path = "../../service", features = ["crypto", "json", "led-effect", "wifi-scan"] }
+
+[dev-dependencies]
+gienah-kernel = { path = "../../kernel", features = ["std-mock"] }

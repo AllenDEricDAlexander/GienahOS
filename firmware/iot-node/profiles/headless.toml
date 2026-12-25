@@ -16,5 +16,8 @@ demo = false
 [drivers]
 enabled = []
 
+[app]
+name = "gienah-node"
+
 [services]
-enabled = ["web", "mqtt"]
+enabled = ["http-server", "mqtt-client"]

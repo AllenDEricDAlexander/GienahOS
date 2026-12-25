@@ -18,9 +18,11 @@ use gienah_kernel::config::MAX_TASKS;
 use gienah_kernel::scheduler::task_info_by_slot;
 use gienah_kernel::{context_switch_count, port, tick_count, KernelError, TaskState, SYSTEM_HEAP};
 
-use crate::{console, device};
 #[cfg(feature = "alloc")]
 use gienah_kernel::{delay_ms, Priority, TaskId};
+#[cfg(feature = "alloc")]
+use gienah_os_core::watchdog;
+use gienah_os_core::{console, device};
 
 const MAX_CUSTOM_CMDS: usize = 12;
 // Accept one full file record or a 32-byte SSID and a 64-byte PSK.
@@ -28,11 +30,17 @@ const LINE_BUF_CAP: usize = 128;
 
 pub type ShellCmdFn = fn(args: &str, out: &mut dyn Write);
 
+/// Decide whether the next character of a command's arguments is secret.
+/// The prefix excludes the command name and its first separating space.
+/// Further spaces, including a trailing space, are preserved.
+pub type ShellSecretFn = fn(args_prefix: &[u8]) -> bool;
+
 #[derive(Clone, Copy)]
 struct CustomCmd {
     name: &'static str,
     help: &'static str,
     handler: Option<ShellCmdFn>,
+    secret: Option<ShellSecretFn>,
 }
 
 impl CustomCmd {
@@ -41,6 +49,7 @@ impl CustomCmd {
             name: "",
             help: "",
             handler: None,
+            secret: None,
         }
     }
 }
@@ -63,23 +72,45 @@ pub fn register_command(
     help: &'static str,
     handler: ShellCmdFn,
 ) -> Result<(), KernelError> {
+    register_command_inner(name, help, handler, None)
+}
+
+/// Register an extension with its own echo policy. The policy is called
+/// outside the registry's critical section whenever arguments are typed.
+/// Keep it bounded and side-effect-free.
+pub fn register_command_with_secret(
+    name: &'static str,
+    help: &'static str,
+    handler: ShellCmdFn,
+    secret: ShellSecretFn,
+) -> Result<(), KernelError> {
+    register_command_inner(name, help, handler, Some(secret))
+}
+
+fn register_command_inner(
+    name: &'static str,
+    help: &'static str,
+    handler: ShellCmdFn,
+    secret: Option<ShellSecretFn>,
+) -> Result<(), KernelError> {
+    let entry = CustomCmd {
+        name,
+        help,
+        handler: Some(handler),
+        secret,
+    };
     port::with_critical_section(|| unsafe {
         let reg = &mut *REGISTRY.0.get();
         for i in 0..reg.len {
             if reg.cmds[i].name == name {
-                reg.cmds[i].help = help;
-                reg.cmds[i].handler = Some(handler);
+                reg.cmds[i] = entry;
                 return Ok(());
             }
         }
         if reg.len >= MAX_CUSTOM_CMDS {
             return Err(KernelError::NoFreeSlots);
         }
-        reg.cmds[reg.len] = CustomCmd {
-            name,
-            help,
-            handler: Some(handler),
-        };
+        reg.cmds[reg.len] = entry;
         reg.len += 1;
         Ok(())
     })
@@ -726,15 +757,47 @@ fn cmd_ble(args: &str, out: &mut dyn Write) {
     }
 }
 
+/// Hide arguments after the named subcommand and `public_args` visible words,
+/// including the first secret character after their separating space.
+pub fn secret_after_subcommand(args_prefix: &[u8], subcommand: &[u8], public_args: usize) -> bool {
+    let mut fields = args_prefix.split(|b| *b == b' ').filter(|v| !v.is_empty());
+    if fields.next() != Some(subcommand) {
+        return false;
+    }
+    for _ in 0..public_args {
+        if fields.next().is_none() {
+            return false;
+        }
+    }
+    args_prefix.last() == Some(&b' ') || fields.next().is_some()
+}
+
 // Derive the echo policy from the current prefix so backspace and repeated
 // spaces cannot leave the shell in the wrong input mode.
 fn secret_follows(prefix: &[u8]) -> bool {
-    let mut fields = prefix.split(|b| *b == b' ').filter(|v| !v.is_empty());
-    let auth = matches!(
-        (fields.next(), fields.next()),
-        (Some(b"wifi"), Some(b"connect")) | (Some(b"iot"), Some(b"wifi"))
-    );
-    auth && fields.next().is_some() && (prefix.last() == Some(&b' ') || fields.next().is_some())
+    let Some(start) = prefix.iter().position(|&b| b != b' ') else {
+        return false;
+    };
+    let prefix = &prefix[start..];
+    let Some(separator) = prefix.iter().position(|&b| b == b' ') else {
+        return false;
+    };
+    let command = &prefix[..separator];
+    let args_prefix = &prefix[separator + 1..];
+    if command == b"wifi" {
+        return secret_after_subcommand(args_prefix, b"connect", 1);
+    }
+    let secret = port::with_critical_section(|| unsafe {
+        let reg = &*REGISTRY.0.get();
+        reg.cmds[..reg.len]
+            .iter()
+            .find(|entry| entry.name.as_bytes() == command)
+            .and_then(|entry| entry.secret)
+    });
+    match secret {
+        Some(rule) => rule(args_prefix),
+        None => false,
+    }
 }
 
 struct Input {
@@ -808,8 +871,8 @@ impl Input {
 #[cfg(feature = "alloc")]
 fn shell_task_main(_arg: *mut ()) {
     let mut input = Input::new();
-    let heartbeat = if crate::watchdog::status().enabled {
-        Some(crate::watchdog::subscribe(10_000).expect("shell heartbeat"))
+    let heartbeat = if watchdog::status().enabled {
+        Some(watchdog::subscribe(10_000).expect("shell heartbeat"))
     } else {
         None
     };
@@ -873,22 +936,35 @@ mod tests {
     use super::*;
     #[test]
     fn serial_echo_hides_credentials_and_tracks_backspace() {
+        let handler: ShellCmdFn = |_, _| {};
+        register_command_with_secret("network", "", handler, |prefix| {
+            secret_after_subcommand(prefix, b"join", 1)
+        })
+        .unwrap();
         for line in [
-            "iot wifi Test ",
+            "network join Test ",
+            "network  join  Lab ",
             "  wifi  connect  Lab ",
-            "iot wifi Test a",
+            "network join Test a",
             "wifi connect Lab pass word",
         ] {
             assert!(secret_follows(line.as_bytes()));
         }
         for line in [
-            "iot wifi Test",
+            "network join Test",
             "wifi connect ",
-            "iot mqtt 127.0.0.1 ",
-            "iot wifi ",
+            "network status 127.0.0.1 ",
+            "network join ",
+            "unregistered join Lab ",
             "wifi status",
         ] {
             assert!(!secret_follows(line.as_bytes()));
         }
+        // Backspace removes the separating space, allowing editing of the
+        // public field again. Re-registration updates the echo policy too.
+        assert!(!secret_follows(b"network join Test"));
+        register_command("network", "", handler).unwrap();
+        assert!(!secret_follows(b"network join Test "));
+        assert!(secret_follows(b"wifi connect Lab "));
     }
 }

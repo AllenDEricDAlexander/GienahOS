@@ -9,40 +9,33 @@ use gienah_service::http_server::{
     RequestProgress, ResponseBody,
 };
 
-use super::ui_assets::UI_HEAD_GZ;
 #[cfg(feature = "sdk-hosted")]
-use super::web::{self, PendingAuth};
-use super::web::{handle_http_request, HttpAction};
-use super::with_iot_state;
+use super::routes::{self, PendingAuth};
+use super::routes::{handle_http_request, HttpAction};
+use super::ui_assets::UI_HEAD_GZ;
+use crate::with_iot_state;
 
 // Exactly one shared group of buffers, usable both from the RTOS server
 // task and the SDK's single polling runtime selected by the board.
 static BUFFERS: SyncCell<HttpBuffers> = SyncCell::new(HttpBuffers::new());
 
-pub(super) struct HttpRuntime {
+pub struct HttpRuntime {
     server: HttpServer,
     handler: WebHandler,
 }
 
 impl HttpRuntime {
-    pub(super) const fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             server: HttpServer::new(80),
             handler: WebHandler::new(),
         }
     }
 
-    pub(super) fn poll(&mut self, now: u32, station: WifiStationStatus) {
+    pub fn poll(&mut self, now: u32, station: WifiStationStatus) {
         let _ = BUFFERS.try_with(|buffers| {
-            let rebind = with_iot_state(|state| {
-                // Remain on the original AP while short writes are pending.
-                if !self.server.has_client() {
-                    state.wifi_phase.response_closed(now);
-                }
-                let requested = state.http_rebind;
-                state.http_rebind = false;
-                requested
-            });
+            let rebind =
+                with_iot_state(|state| state.take_http_rebind(now, self.server.has_client()));
             if rebind {
                 self.server.request_rebind();
             }
@@ -53,6 +46,12 @@ impl HttpRuntime {
                 &mut self.handler,
             );
         });
+    }
+}
+
+impl Default for HttpRuntime {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -87,7 +86,7 @@ impl RequestHandler for WebHandler {
                 let Some(proof) = auth.advance(req, now) else {
                     return Ok(RequestProgress::Pending);
                 };
-                web::handle_http_request_with_proof(req, now, body, Some(&proof))
+                routes::handle_http_request_with_proof(req, now, body, Some(&proof))
             } else {
                 handle_http_request(req, now, body)
             }

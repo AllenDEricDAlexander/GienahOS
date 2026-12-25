@@ -1,49 +1,17 @@
-//! IoT Telemetry JSON Payloads & Hardware Self-Test (`diagnostics.h` & Spring Boot DTO Parity).
-
+//! JSON formats published by the device to the broker.
+use crate::{
+    config::{BUILD_TIME, DEVICE_ID, FIRMWARE_TAG, FIRMWARE_VERSION, TARGET_MODEL},
+    diagnostics::collect_metrics,
+};
 use core::fmt::Write;
-use gienah_kernel::{tick_count, SYSTEM_HEAP};
+use gienah_hal::{HalError, WifiApInfo, WifiStationStatus};
+use gienah_os_core::kernel::tick_count;
+use gienah_service::{
+    json::{write_json_escaped, FixedStr},
+    wifi_probe::try_scan,
+};
 
-use crate::config::{BUILD_TIME, DEVICE_ID, FIRMWARE_TAG, FIRMWARE_VERSION, TARGET_MODEL};
-use crate::device;
-use crate::json::{write_json_escaped, FixedStr};
-
-pub struct HardwareMetrics {
-    pub cpu_mhz: u16,
-    pub heap_capacity: usize,
-    pub free_heap: usize,
-    pub max_free_block: usize,
-    pub heap_frag: u8,
-    pub flash_size: u32,
-    pub sketch_size: u32,
-    pub free_ota_space: u32,
-    pub reset_reason: &'static str,
-}
-
-pub fn collect_metrics() -> HardwareMetrics {
-    let heap = SYSTEM_HEAP.stats();
-    let (flash_size, free_ota_space) = device::with_flash(|fl| {
-        let (_, ota_cap) = fl.ota_region();
-        Ok((fl.flash_capacity_bytes(), ota_cap))
-    })
-    .unwrap_or((0, 0));
-
-    let (cpu_mhz, sketch_size, reset_reason) = device::with_sys_control(|s| {
-        Ok((s.cpu_freq_mhz(), s.firmware_size_bytes(), s.reset_reason()))
-    })
-    .unwrap_or((0, 0, "Unknown"));
-
-    HardwareMetrics {
-        cpu_mhz,
-        heap_capacity: heap.total_bytes,
-        free_heap: heap.free_bytes,
-        max_free_block: heap.max_free_block_bytes,
-        heap_frag: heap.fragmentation_pct,
-        flash_size,
-        sketch_size,
-        free_ota_space,
-        reset_reason,
-    }
-}
+pub(crate) const PAYLOAD_BYTES: usize = 1152;
 
 /// Format `VisitMessage` JSON (`iot/devices/esp8266-001/visits`).
 pub fn build_visit_json(out: &mut dyn Write, boot_id: &str, count: u32, path: &str) {
@@ -165,52 +133,93 @@ pub fn build_ota_progress_json(
     let _ = write!(out, "\"}}");
 }
 
-/// Execute `SELF_TEST` diagnostic check (`diagnostics.h::runSelfTest`).
-pub fn run_self_test(wifi_connected: bool, mqtt_connected: bool) -> (bool, FixedStr<160>) {
-    let m = collect_metrics();
-    let heap_ok =
-        gienah_os_core::memory::headroom_ok(m.heap_capacity, m.free_heap, m.max_free_block);
-    let sdk = gienah_os_core::memory::platform_heap();
-    let sdk_ok = sdk.map_or(true, |p| {
-        gienah_os_core::memory::headroom_ok(p.total as usize, p.free as usize, p.largest as usize)
-    });
-    let frag_ok = m.heap_frag <= 60;
-    let flash_ok = !cfg!(feature = "ota") || m.free_ota_space >= 300_000;
-    let broker_ok = !cfg!(feature = "mqtt") || mqtt_connected;
-    let all_ok = wifi_connected && broker_ok && heap_ok && sdk_ok && frag_ok && flash_ok;
+pub fn execute_scan_into_json(out: &mut dyn Write) -> Result<usize, ()> {
+    try_execute_scan_into_json(out).map_err(|_| ())
+}
 
-    let mut summary = FixedStr::<160>::new();
+#[inline(never)]
+pub fn try_execute_scan_into_json(json_out: &mut dyn Write) -> Result<usize, HalError> {
+    try_scan(|station, aps, total_found| write_scan(json_out, station, aps, total_found))
+}
+
+fn write_scan(
+    json_out: &mut dyn Write,
+    station: &WifiStationStatus,
+    aps: &[WifiApInfo],
+    total_found: usize,
+) -> Result<usize, HalError> {
+    // The broker payload is bounded. Build complete AP objects and
+    // leave room for the closing delimiters instead of truncating JSON.
+    let mut item = FixedStr::<216>::new();
+    let _ = item.write_str("{\"deviceId\":\"");
+    write_json_escaped(&mut item, DEVICE_ID);
+    let _ = item.write_str("\",\"connectedSsid\":\"");
+    write_json_escaped(&mut item, station.ssid_str());
     let _ = write!(
-        summary,
-        "WiFi={},MQTT={},Heap={}B({}),Frag={}%({}),OTA_Flash={}B({})",
-        if wifi_connected { "OK" } else { "FAIL" },
-        if !cfg!(feature = "mqtt") {
-            "DISABLED"
-        } else if mqtt_connected {
-            "OK"
-        } else {
-            "FAIL"
-        },
-        m.free_heap,
-        if heap_ok { "OK" } else { "LOW" },
-        m.heap_frag,
-        if frag_ok { "OK" } else { "HIGH" },
-        m.free_ota_space,
-        if !cfg!(feature = "ota") {
-            "DISABLED"
-        } else if flash_ok {
-            "OK"
-        } else {
-            "LOW"
-        }
+        item,
+        "\",\"connectedRssi\":{},\"connectedChannel\":{},\"totalFound\":{},\"aps\":[",
+        station.rssi, station.channel, total_found
     );
-    if let Some(p) = sdk {
+    json_out
+        .write_str(item.as_str())
+        .map_err(|_| HalError::ProtocolError)?;
+    let mut remaining = PAYLOAD_BYTES
+        .saturating_sub(item.as_bytes().len())
+        .saturating_sub(2);
+    for (k, ap) in aps.iter().enumerate() {
+        item.clear();
+        if k != 0 {
+            let _ = item.write_str(",");
+        }
+        let _ = item.write_str("{\"ssid\":\"");
+        write_json_escaped(&mut item, ap.ssid_str());
         let _ = write!(
-            summary,
-            ",SDK={}B({})",
-            p.free,
-            if sdk_ok { "OK" } else { "LOW" }
+            item,
+            "\",\"bssid\":\"{}\",\"rssi\":{},\"channel\":{},\"encryption\":\"{}\"}}",
+            ap.bssid_str(),
+            ap.rssi,
+            ap.channel,
+            ap.encryption.as_str()
         );
+        if item.as_bytes().len() > remaining {
+            break;
+        }
+        json_out
+            .write_str(item.as_str())
+            .map_err(|_| HalError::ProtocolError)?;
+        remaining -= item.as_bytes().len();
     }
-    (all_ok, summary)
+    json_out
+        .write_str("]}")
+        .map_err(|_| HalError::ProtocolError)?;
+    Ok(total_found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gienah_hal::WifiEncryption;
+
+    #[test]
+    fn bounded_scan_reports_total_and_only_complete_access_points() {
+        let station = WifiStationStatus::disconnected();
+        let mut out = FixedStr::<PAYLOAD_BYTES>::new();
+        write_scan(&mut out, &station, &[], 0).unwrap();
+        assert!(out.as_str().ends_with(r#""totalFound":0,"aps":[]}"#));
+        let ap = WifiApInfo::from_parts(
+            r#"Lab "Test""#,
+            "00:11:22:33:44:55",
+            -70,
+            6,
+            WifiEncryption::Wpa2Psk,
+        );
+        out.clear();
+        assert_eq!(write_scan(&mut out, &station, &[ap; 12], 20), Ok(20));
+        let body = out.as_str();
+        assert!(body.contains(r#""totalFound":20"#));
+        let n = body.matches(r#"{"ssid":"Lab \"Test\"""#).count();
+        assert!((1..12).contains(&n));
+        assert_eq!(n, body.matches(r#""encryption":"WPA2_PSK"}"#).count());
+        assert!(body.ends_with("}]}"));
+    }
 }

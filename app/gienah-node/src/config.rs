@@ -1,22 +1,13 @@
-//! Device Constants, Salted Password Auth & Dual-Sector Wear-Leveled Flash Config (`app_config.h`).
+//! Device identity and the stable, dual-sector Flash settings record.
 
-use crate::crypto::{constant_time_eq_32, derive_password, fnv32};
-use crate::device;
+use gienah_os_core::{device, kwarn};
+use gienah_service::crypto::{constant_time_eq_32, derive_password, fnv32};
 
 pub const DEVICE_ID: &str = "esp8266-001";
 pub const TARGET_MODEL: &str = "NodeMCU-ESP8266-12E";
 pub const FIRMWARE_VERSION: &str = "2.0.0-gienah";
 pub const FIRMWARE_TAG: &str = "GIENAH-RUST-IOT";
 pub const BUILD_TIME: &str = "2026-12-24 Rust/GienahOS";
-
-pub const TOPIC_VISITS: &str = "iot/devices/esp8266-001/visits";
-pub const TOPIC_STATUS: &str = "iot/devices/esp8266-001/status";
-pub const TOPIC_COMMANDS: &str = "iot/devices/esp8266-001/commands";
-pub const TOPIC_ACK: &str = "iot/devices/esp8266-001/ack";
-pub const TOPIC_OTA_PROGRESS: &str = "iot/devices/esp8266-001/ota/progress";
-pub const TOPIC_WIFI_SCAN: &str = "iot/devices/esp8266-001/wifi-scan";
-pub const TOPIC_DIAGNOSTICS: &str = "iot/devices/esp8266-001/diagnostics";
-pub const TOPIC_EVENTS: &str = "iot/devices/esp8266-001/events";
 
 pub const SETUP_AP: &str = "ESP8266-IoT-Setup";
 pub const SETUP_AP_PASSWORD: &str = "esp82661234";
@@ -26,8 +17,6 @@ pub const DEFAULT_PASSWORD: &str = "123456";
 pub const FLASH_BUTTON_PIN: u8 = 0; // GPIO0 / NodeMCU FLASH button
 pub const BOARD_LED_PIN: u8 = 2; // GPIO2 / NodeMCU active-low blue LED
 pub const RESET_HOLD_MS: u32 = 5_000;
-pub const MQTT_RETRY_MS: u32 = 5_000;
-pub const MQTT_SYNC_MS: u32 = 30_000;
 pub const SESSION_LIFETIME_MS: u32 = 3_600_000;
 pub const LOGIN_LOCK_MS: u32 = 60_000;
 
@@ -295,9 +284,65 @@ pub fn save_config(cfg: &mut DeviceConfig) -> Result<(), ()> {
     Ok(())
 }
 
+/// Seed only missing fields, preserving settings across application changes.
+pub fn seed_defaults(
+    default_ssid: &str,
+    default_pass: &str,
+    default_mqtt_host: &str,
+    default_mqtt_port: u16,
+) {
+    if let Ok(mut cfg) = load_or_init_config() {
+        let mut dirty = false;
+        if valid_wifi_credentials(default_ssid, default_pass) && cfg.wifi_ssid_str().is_empty() {
+            cfg.set_wifi_credentials(default_ssid, default_pass);
+            dirty = true;
+        }
+        #[cfg(feature = "mqtt")]
+        if !default_mqtt_host.is_empty() && cfg.mqtt_host_str().is_empty() {
+            cfg.set_mqtt_host(default_mqtt_host);
+            cfg.mqtt_port = if default_mqtt_port == 0 {
+                1883
+            } else {
+                default_mqtt_port
+            };
+            dirty = true;
+        }
+        #[cfg(not(feature = "mqtt"))]
+        let _ = (default_mqtt_host, default_mqtt_port);
+        if dirty && save_config(&mut cfg).is_err() {
+            kwarn!("[IoT] Board defaults could not be persisted");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The v1 record is shared by every service configuration. A build without
+    // Web or MQTT must preserve their fields while changing device settings.
+    #[test]
+    fn version_one_record_round_trips_across_service_selections() {
+        let mut v1 = [0u8; 180];
+        v1[..12].copy_from_slice(&[0xcd, 0xab, 0x66, 0x82, 1, 0, 0x5c, 7, 17, 0, 0, 0]);
+        v1[12..22].copy_from_slice(b"192.0.2.10");
+        v1[28..31].copy_from_slice(b"Lab");
+        v1[61..69].copy_from_slice(b"test-psk");
+        v1[126..142].fill(0x22);
+        v1[142..174].fill(0x33);
+        v1[174] = 1;
+        v1[176..].copy_from_slice(&0x4752be2cu32.to_le_bytes());
+        let mut cfg = DeviceConfig::from_record_bytes(&v1, true).unwrap();
+        assert_eq!(cfg.mqtt_host_str(), "192.0.2.10");
+        assert_eq!(cfg.mqtt_port, 1884);
+        assert_eq!(cfg.wifi_ssid_str(), "Lab");
+        assert_eq!(cfg.to_record_bytes(), v1);
+        cfg.set_wifi_credentials("Office", "");
+        let updated = cfg.to_record_bytes();
+        assert_eq!(&updated[..28], &v1[..28]);
+        assert_eq!(&updated[126..176], &v1[126..176]);
+        assert!(DeviceConfig::from_record_bytes(&updated, false).is_some());
+    }
+
     #[test]
     fn wifi_form_accepts_exact_byte_bounds_without_truncation() {
         assert!(valid_wifi_credentials("设备 1", ""));

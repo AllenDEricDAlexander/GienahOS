@@ -1,6 +1,9 @@
 //! Product-specific MQTT command handler.
 
-use super::*;
+use super::{telemetry, topics::TOPIC_COMMANDS};
+use crate::{diagnostics, with_iot_state};
+use gienah_os_core::device;
+use gienah_service::json::{extract_json_bool, extract_json_i64, extract_json_str, FixedStr};
 
 #[derive(Debug, Clone, Copy)]
 pub struct MqttCmdFlags {
@@ -56,17 +59,10 @@ pub fn process_mqtt_command(
                 } else {
                     "Unsupported LED action"
                 };
-                diagnostics::build_ack_json(
-                    ack_out,
-                    command_id,
-                    "LED",
-                    ok,
-                    st.led.state_name(),
-                    msg,
-                );
+                telemetry::build_ack_json(ack_out, command_id, "LED", ok, st.led.state_name(), msg);
                 if ok {
                     publish_status = true;
-                    diagnostics::build_event_json(evt_out, "INFO", "LED", action);
+                    telemetry::build_event_json(evt_out, "INFO", "LED", action);
                     has_event = true;
                 }
             }
@@ -93,15 +89,8 @@ pub fn process_mqtt_command(
                 } else {
                     "OTA rejected or busy"
                 };
-                diagnostics::build_ack_json(
-                    ack_out,
-                    command_id,
-                    "OTA",
-                    ok,
-                    st.led.state_name(),
-                    msg,
-                );
-                diagnostics::build_event_json(
+                telemetry::build_ack_json(ack_out, command_id, "OTA", ok, st.led.state_name(), msg);
+                telemetry::build_event_json(
                     evt_out,
                     if ok { "INFO" } else { "WARN" },
                     "OTA",
@@ -116,7 +105,7 @@ pub fn process_mqtt_command(
                 } else {
                     "Scan busy or paused"
                 };
-                diagnostics::build_ack_json(
+                telemetry::build_ack_json(
                     ack_out,
                     command_id,
                     "WIFI_SCAN",
@@ -129,7 +118,7 @@ pub fn process_mqtt_command(
                 let enabled = extract_json_bool(json_s, "enabled", true);
                 let iv_sec = extract_json_i64(json_s, "intervalSec", 60).max(15) as u32;
                 st.probe.set_config(enabled, iv_sec, now_ms);
-                diagnostics::build_ack_json(
+                telemetry::build_ack_json(
                     ack_out,
                     command_id,
                     "WIFI_CONFIG",
@@ -141,7 +130,7 @@ pub fn process_mqtt_command(
             "SELF_TEST" => {
                 let (ok, summary) =
                     diagnostics::run_self_test(station_connected, st.mqtt_connected);
-                diagnostics::build_ack_json(
+                telemetry::build_ack_json(
                     ack_out,
                     command_id,
                     "SELF_TEST",
@@ -149,7 +138,7 @@ pub fn process_mqtt_command(
                     st.led.state_name(),
                     summary.as_str(),
                 );
-                diagnostics::build_event_json(
+                telemetry::build_event_json(
                     evt_out,
                     if ok { "INFO" } else { "WARN" },
                     "SELF_TEST",
@@ -158,7 +147,7 @@ pub fn process_mqtt_command(
                 has_event = true;
             }
             "REBOOT" => {
-                diagnostics::build_ack_json(
+                telemetry::build_ack_json(
                     ack_out,
                     command_id,
                     "REBOOT",
@@ -166,12 +155,12 @@ pub fn process_mqtt_command(
                     st.led.state_name(),
                     "Rebooting device",
                 );
-                diagnostics::build_event_json(evt_out, "WARN", "REBOOT", "Remote reboot requested");
+                telemetry::build_event_json(evt_out, "WARN", "REBOOT", "Remote reboot requested");
                 has_event = true;
                 reboot_after = true;
             }
             _ => {
-                diagnostics::build_ack_json(
+                telemetry::build_ack_json(
                     ack_out,
                     command_id,
                     cmd_type,

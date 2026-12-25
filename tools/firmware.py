@@ -172,7 +172,7 @@ def build_esp(plan, env, cache, out):
         )
     if plan.boot == "eboot":
         verify_container_footer(binary.read_bytes(), sdk=plan.board == SDK)
-        if "ota" in plan.services:
+        if plan.ota:
             # eboot uses a complete container in the download staging area.
             shutil.copyfile(binary, out / "update.bin")
     return binary
@@ -249,7 +249,7 @@ def expected_artifacts(plan: Plan) -> set[str]:
         files.add("slot-b.elf")
     if plan.boot == "xtensa-loader":
         files.update(("slot-a.bin", "slot-b.bin", "factory-journal.bin"))
-    if plan.boot == "eboot" and "ota" in plan.services:
+    if plan.boot == "eboot" and plan.ota:
         files.add("update.bin")
     return files
 
@@ -307,7 +307,9 @@ def verify(plan, image):
     meta = json.loads((image.parent / "manifest.json").read_text())
     if not isinstance(meta, dict) or not isinstance(meta.get("files"), dict):
         raise ValueError("Malformed firmware manifest")
-    if any(meta.get(k) != v for k, v in json.loads(json.dumps(plan.manifest())).items()):
+    if "apps" in meta or any(
+        k not in meta or meta[k] != v for k, v in json.loads(json.dumps(plan.manifest())).items()
+    ):
         raise ValueError("Artifacts do not match the requested board/profile")
     if (
         meta.get("image") != image.name
@@ -331,7 +333,7 @@ def verify(plan, image):
             raise ValueError(f"Stale or corrupted firmware artifact: {name}")
     if plan.boot == "eboot":
         verify_container_footer(image.read_bytes(), sdk=plan.board == SDK)
-        if "ota" in plan.services and meta["files"]["update.bin"] != meta["files"]["factory.bin"]:
+        if plan.ota and meta["files"]["update.bin"] != meta["files"]["factory.bin"]:
             raise ValueError("eboot OTA package differs from the factory image")
 
 
@@ -371,7 +373,7 @@ def main():
         raise ValueError(
             "Serial flash supports physical ESP8266 only. Use factory.bin with a suitable STM32 programmer."
         )
-    if args.action == "test" and not set(plan.services).intersection({"shell", "web"}):
+    if args.action == "test" and not (plan.shell or plan.web):
         raise ValueError("The test suite requires a shell or a headless web listener")
     image = build(plan)
     verify(plan, image)

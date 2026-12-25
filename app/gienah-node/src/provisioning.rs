@@ -1,7 +1,10 @@
 //! Wi-Fi provisioning is device policy. The HTTP handler only commits a
 //! request. A network worker switches interfaces after the reply is closed.
 
-use super::{device, kinfo, kwarn, with_iot_state, FixedStr, SETUP_AP, SETUP_AP_PASSWORD};
+use super::config::{SETUP_AP, SETUP_AP_PASSWORD};
+use super::with_iot_state;
+use gienah_os_core::{device, kinfo, kwarn};
+use gienah_service::json::FixedStr;
 
 const REPLY_GRACE_MS: u32 = 500;
 const JOIN_TIMEOUT_MS: u32 = 20_000;
@@ -102,7 +105,7 @@ fn join(now: u32) {
 }
 
 /// Return true if the old station snapshot must be discarded this poll.
-pub(super) fn poll(now: u32, online: bool) -> bool {
+pub fn poll(now: u32, online: bool) -> bool {
     let action = with_iot_state(|state| state.wifi_phase.step(now, online));
     match action {
         Action::None => return false,

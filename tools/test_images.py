@@ -12,9 +12,10 @@ from firmware_profile import ARM, ESP, SDK, load
 
 from firmware import OUTPUT, ROOT, build, verify
 
+ESP_PROFILES = ["core", "device-only", "shell-ota", "web-only", "mqtt-only", "headless", "full"]
 MATRIX = {
-    ESP: ["core", "web-only", "mqtt-only", "headless", "full", "files", "diagnostics"],
-    SDK: ["core", "web-only", "mqtt-only", "headless", "full"],
+    ESP: [*ESP_PROFILES, "files", "diagnostics"],
+    SDK: ESP_PROFILES,
     ARM: ["core", "diagnostics"],
 }
 
@@ -67,16 +68,17 @@ def main():
                     "Local toolchain path in Flash",
                 )
             meta = json.loads((image.parent / "manifest.json").read_text())
-            markers = {
-                "shell": b"GienahOS Shell Commands",
-                "web": b"/api/login",
-                "mqtt": b"iot/devices/esp8266-001/commands",
-                "ota": b"REBOOT_PENDING",
-            }
-            for service, marker in markers.items():
+            markers = (
+                ("shell", b"GienahOS Shell Commands", plan.shell),
+                ("gienah-node", b"[IoT] Flash config ready", plan.iot),
+                ("http-server", b"/api/login", plan.web),
+                ("mqtt-client", b"iot/devices/esp8266-001/commands", plan.mqtt),
+                ("ota", b"REBOOT_PENDING", plan.ota),
+            )
+            for component, marker, enabled in markers:
                 require(
-                    (marker in body) == (service in plan.services),
-                    f"Service marker mismatch in {board} {profile}: {service}",
+                    (marker in body) == enabled,
+                    f"Component marker mismatch in {board} {profile}: {component}",
                 )
             if board == ARM:
                 require(len(body) <= 65536, "Image exceeds STM32F103C8 flash")
@@ -84,8 +86,9 @@ def main():
             elif plan.boot == "eboot":
                 require(body[0] == body[0x1000] == 0xE9, "Missing eboot/application headers")
                 require(len(body) <= 960 * 1024, "Image exceeds OTA slot")
-                if "ota" in plan.services:
-                    update[board] = image.parent / "update.bin"
+                if plan.ota:
+                    if profile == "full":
+                        update[board] = image.parent / "update.bin"
                     require(
                         (image.parent / "update.bin").read_bytes() == body,
                         "Mismatch in eboot OTA artifact",
@@ -100,6 +103,8 @@ def main():
                 dict(
                     board=board,
                     profile=profile,
+                    app=plan.app,
+                    services=plan.services,
                     boot=plan.boot,
                     image_bytes=len(body),
                     static_ram_bytes=meta["static_ram_bytes"],

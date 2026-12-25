@@ -15,5 +15,8 @@ demo = false
 [drivers]
 enabled = []
 
+[app]
+name = "gienah-node"
+
 [services]
-enabled = ["shell", "mqtt"]
+enabled = ["shell", "mqtt-client"]

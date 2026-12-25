@@ -15,7 +15,18 @@ import tomllib
 from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parents[1]
-SHARED = ("kernel", "hal", "os", "drivers", "service", "firmware", "examples", "sim", "bootloader")
+SHARED = (
+    "kernel",
+    "hal",
+    "os",
+    "drivers",
+    "service",
+    "app",
+    "firmware",
+    "examples",
+    "sim",
+    "bootloader",
+)
 
 
 def link_source(path: Path, src: Path):

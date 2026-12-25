@@ -13,10 +13,13 @@ time_slice_ticks = 5
 [os]
 filesystem = "off"
 watchdog = true
-demo = true
+demo = false
 
 [drivers]
 enabled = ["ssd1306"]
 
+[app]
+name = "gienah-node"
+
 [services]
-enabled = ["shell", "web", "mqtt", "ota"]
+enabled = ["shell", "ota", "http-server", "mqtt-client"]

@@ -26,6 +26,8 @@ MATRIX = {
             "core",
             "diagnostics",
             "files",
+            "device-only",
+            "shell-ota",
             "web-only",
             "mqtt-only",
             "headless",
@@ -175,12 +177,12 @@ def exercise_devices(s, esp, oled):
 
 
 def exercise_network(s, web, mqtt, ota):
-    s.cmd("iot status", "192.168.9.35", "HomeLab-2.4G", "connected=false broker=")
+    s.cmd("iot status", "Gienah Node [", "192.168.9.35", "HomeLab-2.4G", "connected=false broker=")
     s.cmd("iot scan", "scan scheduled")
     s.until("iot status", r"APs=3\b")
     s.cmd("sim-iot counts", f"listen80={int(web)}", "MQTT connects=0")
     s.cmd("iot led SOS", "IoT LED mode => SOS")
-    if web and not mqtt:
+    if not mqtt:
         s.cmd("iot mqtt 192.168.9.10 1883", "MQTT disabled")
     if web:
         s.cmd(
@@ -227,6 +229,14 @@ def exercise_network(s, web, mqtt, ota):
             s.until("iot status", r"connected=true ip=192.168.9.35 ssid='Test LAN'")
             s.until("sim-iot counts", r"listen80=[3-9]")
             exercise_button(s)
+        else:
+            s.cmd("iot wifi LabNet pass1234", "Wi-Fi association", "********", absent=("pass1234",))
+            s.until("iot status", r"connected=true ip=192.168.9.35")
+            if ota:
+                s.cmd("iot ota http://192.168.9.10:8080/fw.bin 128", "OTA scheduled")
+                s.until("iot status", r"OTA=REBOOT_PENDING\(100%\)")
+                s.until("sys", "Reset=Simulated reboot requested")
+            s.cmd("sim-iot counts", "listen80=0", "MQTT connects=0")
 
 
 def advance_guest(s, ticks):
@@ -263,12 +273,12 @@ def test_plan(plan, image):
     verify(plan, image)
     esp = plan.board == ESP
     demo = "demo" in plan.features
-    web, mqtt, ota = (service in plan.services for service in ("web", "mqtt", "ota"))
-    network = web or mqtt or ota
+    web, mqtt, ota = plan.web, plan.mqtt, plan.ota
+    network = plan.iot
     label = f"{plan.board}/{plan.profile}"
     print(f"[QEMU] Running {label}", flush=True)
     with Session(plan, image) as s:
-        if "shell" not in plan.services:
+        if not plan.shell:
             check(web, "A headless test requires a web listener")
             banner = s.read(until=b"[sim] GET /login status=200 complete=true")
             check(banner.count("GienahOS v") == 1 and "gienah>" not in banner, banner)
@@ -297,6 +307,7 @@ def test_plan(plan, image):
             ("iot_led_fx", network),
             ("iot_btn_rst", network),
             ("iot_mqtt", mqtt),
+            ("iot_net", network and not mqtt),
             ("iot_http", web),
         ):
             check((name in tasks) == enabled, f"unexpected task set for {name}: {tasks}")

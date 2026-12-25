@@ -11,6 +11,7 @@ make profiles
 make plan PROFILE=full
 make test-profile PROFILE=core
 make test-profile BOARD=stm32-bluepill PROFILE=core
+make test-profile PROFILE=device-only
 make test-profile PROFILE=web-only
 make qemu PROFILE=lab
 ```
@@ -26,13 +27,32 @@ make qemu PROFILE=lab
 | [hal/](hal/gienah-hal/src/lib.rs) | 硬件接口及各芯片寄存器、时钟、引脚、总线和 Flash 实现 |
 | [os/core/](os/core/src/lib.rs) | 设备注册、资源占用、I/O、内存观测、定时器、事件组、存储、文件、空闲等待与看门狗 |
 | [drivers/](drivers/lib.rs) | SSD1306、串口 AT Wi-Fi、BLE、ESP-AT 多连接网络驱动 |
-| [service/](service/lib.rs) | 可复用的 [MQTT 客户端](service/net/mqtt-client/runtime.rs)、[HTTP 服务器](service/net/http-server/runtime.rs)、Wi-Fi 扫描、Shell、OTA、灯效 |
-| [firmware/iot-node/](firmware/iot-node/src/lib.rs) | 产品策略、Web 路由与[页面源码](firmware/iot-node/assets/README.md)、MQTT 主题与命令、配网、配置持久化、任务装配 |
-| [os/](os/src/lib.rs) | 板级兼容入口，保留 `gienah_os::device`、`drivers`、`shell` 和可选的 `iot` 导入 |
+| [service/](service/lib.rs) | 按需启用的 [HTTP 服务器](service/net/http-server/runtime.rs)、[MQTT 客户端](service/net/mqtt-client/runtime.rs)、Wi-Fi 扫描、Shell、OTA、灯效 |
+| [app/gienah-node/](app/gienah-node/src/lib.rs) | Gienah Node 端侧应用。管理设备状态、配网、按键和显示、Web 控制台、MQTT 指令与遥测、升级策略 |
+| [firmware/](firmware/) | 选择板卡配置、一个应用及所需服务。[IoT 固件](firmware/iot-node/Cargo.toml)负责选配，[启动代码](firmware/iot-node/src/runtime.rs)编排 RTOS 任务或 SDK 轮询 |
+| [os/](os/src/lib.rs) | 板级兼容入口，保留 `gienah_os::device`、`drivers` 和按功能启用的 `shell`、`iot` 导入 |
 | [boards/](boards/) | 板卡入口、驱动实例、引脚保留、复位向量、看门狗及启动顺序 |
 | [examples/telemetry/](examples/telemetry/mod.rs)、[sim/](sim/mod.rs) | 可选的队列与定时器示例，以及仅测试使用的虚拟外设和协议对端 |
 
-从库开发时直接依赖 `gienah-os-core`，不会引入产品代码。外设实现放在 `drivers`，BSP 把具体实例挂到设备表。网络服务只接触传输接口、回调和固定缓冲区。产品通过 [HTTP 适配器](firmware/iot-node/src/http_runtime.rs) 和 [MQTT 适配器](firmware/iot-node/src/mqtt_runtime.rs) 绑定业务，演示任务单独选配。增加另一款产品时，在 `firmware/<产品名>/` 放入口策略和配置，不需要再建一套 `apps/`。
+### Gienah Node
+
+[应用入口](app/gienah-node/src/lib.rs)和[应用清单](app/gienah-node/Cargo.toml)对应同一个 `no_std` crate。`app/` 下的每个子目录代表一个完整产品，一份固件最多链接一个业务应用。当前产品的各模块共用同一份设备状态和 [A/B 配置](app/gienah-node/src/config.rs)。
+
+| 模块 | 源码 |
+| --- | --- |
+| 本地控制 | [配网](app/gienah-node/src/provisioning.rs)、[按键与显示](app/gienah-node/src/interaction.rs)、[Shell 命令](app/gienah-node/src/shell.rs)、[升级协调](app/gienah-node/src/update.rs) |
+| Web 控制台 | [HTTP 适配器](app/gienah-node/src/web/runtime.rs)、[路由](app/gienah-node/src/web/routes.rs)、[会话鉴权](app/gienah-node/src/web/auth.rs)、[页面源码](app/gienah-node/assets/README.md) |
+| MQTT | [主题](app/gienah-node/src/mqtt/topics.rs)、[指令](app/gienah-node/src/mqtt/commands.rs)、[遥测](app/gienah-node/src/mqtt/telemetry.rs)、[会话策略](app/gienah-node/src/mqtt/runtime.rs) |
+
+访问 `/login` 时，通用 `HttpServer` 负责连接和请求解析，Gienah Node 的 `RequestHandler` 决定页面和登录规则。MQTT 客户端通过 `Application` 回调交给节点处理命令。其他产品可以复用这些服务，自行实现处理器。服务不依赖应用，应用不依赖固件。
+
+以下命令分别检查通用 HTTP 服务、测试 Gienah Node 的 Web 配置和完整配置。
+
+```sh
+cargo check -p gienah-service --no-default-features --features http-server
+cargo test -p gienah-node --features web
+cargo test -p gienah-node --features shell,web,mqtt,ota
+```
 
 ## 选择固件
 
@@ -47,13 +67,15 @@ make qemu PROFILE=lab
 | [core](firmware/core/profiles/core.toml) | Shell、看门狗、默认引导路径 | 三种板卡 |
 | [diagnostics](firmware/core/profiles/diagnostics.toml) | Shell、演示任务、OLED、RAM 文件，直启 | 两种原生板卡 |
 | [files](firmware/core/profiles/files.toml) | Shell、双扇区 Flash 文件、12 KiB 内核堆、3 tick 时间片 | 原生 ESP8266 |
-| [web-only](firmware/iot-node/profiles/web-only.toml)、[mqtt-only](firmware/iot-node/profiles/mqtt-only.toml) | Shell 加独立 Web 或 MQTT | 两种 ESP8266 |
+| [device-only](firmware/iot-node/profiles/device-only.toml) | 设备控制、扫描、灯效与 Shell，无 Web 和 MQTT | 两种 ESP8266 |
+| [shell-ota](firmware/iot-node/profiles/shell-ota.toml) | 设备控制加 Shell、OTA，通过串口命令发起升级，无 Web 和 MQTT | 两种 ESP8266 |
+| [web-only](firmware/iot-node/profiles/web-only.toml)、[mqtt-only](firmware/iot-node/profiles/mqtt-only.toml) | 同一个 Gienah Node，选择 Shell 加 Web 或 MQTT | 两种 ESP8266 |
 | [headless](firmware/iot-node/profiles/headless.toml) | Web 配网与 MQTT，串口仅输出日志 | 两种 ESP8266 |
 | [full](firmware/iot-node/profiles/full.toml) | Web、MQTT、OTA、Shell、OLED | 两种 ESP8266 |
-| [lab](firmware/iot-node/profiles/lab.toml) | full 加演示任务 | 原生 ESP8266，主要用于 QEMU 联调 |
+| [lab](firmware/iot-node/profiles/lab.toml) | Gienah Node 完整配置，10 个任务槽，独立运行压力测试 | 原生 ESP8266，主要用于 QEMU 联调 |
 | [dual-slot](firmware/core/profiles/dual-slot.toml)、[xtensa-trial](firmware/core/profiles/xtensa-trial.toml) | 独立加载器、A/B 固件、试启动与回退 | 分别仅用于 ARM、Xtensa QEMU |
 
-复制任一个 TOML 即可自定义。下面的配置选择外置 AT 网络上的 Web、MQTT 和 Shell。
+复制任一个 TOML 即可自定义。下面的配置运行 Gienah Node，启用外置 AT 网络、Web、MQTT 和 Shell。
 
 ```toml
 [board]
@@ -77,8 +99,11 @@ demo = false
 [drivers]
 enabled = ["ssd1306"]
 
+[app]
+name = "gienah-node"
+
 [services]
-enabled = ["shell", "web", "mqtt"]
+enabled = ["shell", "http-server", "mqtt-client"]
 ```
 
 ```sh
@@ -86,6 +111,21 @@ make plan PROFILE=./my-node.toml
 make test-profile PROFILE=./my-node.toml
 make firmware PROFILE=./my-node.toml
 ```
+
+`[app].name` 是单个应用名。系统专用的 `core` 配置省略这一段，清单中的 `app` 为 `null`。业务固件统一选择 `gienah-node`，再通过 `[services].enabled` 裁剪能力。构建工具拒绝多应用列表，也禁止将遥测示例与业务应用混编。遥测示例由 `diagnostics` 单独运行。
+
+Gienah Node 自动引入 `led-effect` 和 `wifi-scan`。其余服务按配置启用。
+
+| 服务名 | 节点内的功能 |
+| --- | --- |
+| `shell` | 注册 `iot` 命令，支持串口配置和自检 |
+| `http-server` | 构建页面并监听 80 端口，提供管理站点和配网入口 |
+| `mqtt-client` | 连接已配置的 Broker，订阅命令和发布状态 |
+| `ota` | 暂存升级镜像，需同时启用 Shell 或 MQTT 来发起升级 |
+
+例如 `mqtt-only` 和 `full` 都运行同一应用。前者仅选择 `shell`、`mqtt-client`，构建时跳过 Web 资源生成。用 `make plan PROFILE=mqtt-only` 查看最终的 `app` 和 `services`。
+
+旧版仅含 `[services]` 的配置仍可通过 `web`、`mqtt` 或 `ota` 选中 Gienah Node。新配置应显式写出 `[app]` 并使用表中的服务名。旧板级 Cargo 开关 `web`、`mqtt`、`ota` 保留。原有 Flash 配置记录布局保持不变。
 
 [配置解析器](tools/firmware_profile.py) 在调用 Cargo 前检查板卡、服务依赖、引脚冲突、任务槽和堆预算。任务槽上限为 4～32，软件定时器上限为 1～32，tick 固定 1000 Hz。堆对齐到 16 字节，估算时为动态任务栈预留分配开销和至少八分之一空闲容量。最终镜像还要通过链接脚本的 Flash 与 RAM 容量检查。HSPI 和外接 ESP-AT 共用 GPIO12、GPIO14，不能同时启用。
 
@@ -97,7 +137,7 @@ make firmware BOARD=esp8266-onboard-wifi PROFILE=headless
 make firmware BOARD=stm32-bluepill PROFILE=core
 ```
 
-产物位于 `target/firmware/<板卡>/<配置>/<hardware 或 qemu>/<引导方式>/`。每个目录有 `manifest.json`，记录服务与驱动、任务栈、内核容量、ELF 段尺寸、文件长度和 SHA-256。动态任务栈已计入内核堆，不要重复加到静态 RAM 上。用于烧录的硬件产物是 `hardware` 下的 `factory.bin`，启用 eboot OTA 后另有 `update.bin`。**禁止把 QEMU 镜像烧入实板。**
+产物位于 `target/firmware/<板卡>/<配置>/<hardware 或 qemu>/<引导方式>/`。每个目录有 `manifest.json`，记录应用、服务、驱动、任务栈、内核容量、ELF 段尺寸、文件长度和 SHA-256。动态任务栈已计入内核堆，不要重复加到静态 RAM 上。用于烧录的硬件产物是 `hardware` 下的 `factory.bin`，启用 eboot OTA 后另有 `update.bin`。**禁止把 QEMU 镜像烧入实板。**
 
 以下烧录命令会覆盖所选 ESP8266 的应用和引导区。先核对 4 MiB Flash、板卡、串口及分区占用，按实际设备替换端口。STM32 需用匹配的编程器将完整硬件镜像写到 `0x08000000`。
 
@@ -116,7 +156,7 @@ ESP8266 的配置构建在缓存目录创建独立的 [Xtensa Cargo 工作区](t
 - ESP8266 复位后首先运行片上 ROM。带 eboot 的裸机镜像把应用头放在 `0x1000`，保留 XIP 映射。裸机与 SDK 的升级包分别有 `GNBE`、`GNSE` 标识，验证平台、长度、地址范围、现有引导扇区与 CRC。直启镜像禁用 eboot OTA。
 - 硬件 ESP8266 的 OTA 暂存区为 `0x100000..0x1effff`，容量 960 KiB。下载进行长度、写入回读和可选 MD5 检查。状态 `REBOOT_PENDING` 表示等待引导程序处理。eboot 原地复制可能因断电损坏应用，当前硬件路径没有双槽自动回滚。
 - STM32F103C8 的硬件布局给引导器 12 KiB、应用 50 KiB（含 32 字节尾部）、两页元数据共 2 KiB。双槽只在 QEMU 的扩大布局中测试。详见 [引导与分区](bootloader/README.md) 和 [Xtensa QEMU 加载器](bootloader/esp8266/README.md)。
-- 带 Web 的设备在无网络配置时开放 `ESP8266-IoT-Setup`，连接后访问串口报告的 AP 地址（默认 `http://192.168.4.1/login`）。[初始设置](firmware/iot-node/src/config.rs) 面向隔离测试网络，首次登录需改管理员密码。配网页面会先保存配置，响应结束后再发起连接。申请失败或 20 秒未获地址时恢复配置热点。仅 MQTT 的配置用 Shell 设置 Wi-Fi 和 Broker。
+- 带 Web 的设备在无网络配置时开放 `ESP8266-IoT-Setup`，连接后访问串口报告的 AP 地址（默认 `http://192.168.4.1/login`）。[初始设置](app/gienah-node/src/config.rs) 面向隔离测试网络，首次登录需改管理员密码。配网页面会先保存配置，响应结束后再发起连接。申请失败或 20 秒未获地址时恢复配置热点。仅 MQTT 的配置用 Shell 设置 Wi-Fi 和 Broker。
 - 管理页面走 HTTP，MQTT 使用普通 TCP，设备出厂设置及主题前缀是示例值。CRC、MD5 和清单哈希仅检查数据完整性。当前未实现固件签名、安全启动、TLS 或每台设备独立的出厂身份，部署到非受信网络前还需要补齐这些保护。
 
 ## 运行时接口

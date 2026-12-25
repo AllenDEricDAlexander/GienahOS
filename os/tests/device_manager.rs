@@ -16,8 +16,8 @@ use gienah_os::{
     io::{CancellationToken, IoOptions},
     kernel::Timeout,
     resource::{self, Access, Owner, Resource},
-    shell,
 };
+use gienah_service::shell;
 
 const POLL: Timeout = Timeout::Immediate;
 

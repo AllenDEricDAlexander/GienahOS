@@ -5,11 +5,13 @@
 //! UARTs can be backed by these deterministic virtual transceivers, complete with runtime hot-plug
 //! / hot-unplug toggling via the `plug` Shell command!
 
+#[cfg(feature = "shell")]
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use gienah_hal::{HalError, I2cBus, SerialRead, SerialWrite};
 
+#[cfg(feature = "shell")]
 use crate::{device, shell};
 
 static SIM_OLED_ATTACHED: AtomicBool = AtomicBool::new(true);
@@ -133,6 +135,7 @@ impl SerialRead for VirtualAtUart {
     }
 }
 
+#[cfg(feature = "shell")]
 fn cmd_plug(args: &str, out: &mut dyn Write) {
     let trimmed = args.trim();
     let (dev, state_s) = match trimmed.find(' ') {
@@ -169,6 +172,7 @@ fn cmd_plug(args: &str, out: &mut dyn Write) {
 }
 
 /// Register the `plug <oled|wifi|ble> <on|off>` command in QEMU simulation builds.
+#[cfg(feature = "shell")]
 pub fn register_qemu_plug_command() {
     let _ = shell::register_command(
         "plug",
@@ -186,6 +190,7 @@ pub mod iot_sim;
 
 #[cfg(all(
     feature = "qemu",
+    feature = "shell",
     feature = "alloc",
     not(feature = "demo"),
     not(feature = "iot-base")

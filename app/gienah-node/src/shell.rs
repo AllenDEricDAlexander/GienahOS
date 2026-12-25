@@ -1,6 +1,24 @@
-//! Firmware's IoT shell extension.
+//! Local device control through the optional shell.
 
-use super::*;
+use super::config::{self, DEVICE_ID, FIRMWARE_VERSION};
+#[cfg(feature = "web")]
+use super::provisioning;
+use super::{diagnostics, enabled_services, interaction, wake_network, with_iot_state};
+use core::fmt::Write;
+#[cfg(feature = "mqtt")]
+use gienah_hal::parse_ipv4;
+use gienah_kernel::{tick_count, KernelError};
+use gienah_os_core::device;
+use gienah_service::shell;
+
+pub fn register() -> Result<(), KernelError> {
+    shell::register_command_with_secret(
+        "iot",
+        "Control Gienah Node (status/wifi/mqtt/led/scan/selftest)",
+        cmd_iot,
+        |prefix| shell::secret_after_subcommand(prefix, b"wifi", 1),
+    )
+}
 
 fn split_word(s: &str) -> (&str, &str) {
     let s = s.trim();
@@ -10,7 +28,7 @@ fn split_word(s: &str) -> (&str, &str) {
     }
 }
 
-pub(super) fn cmd_iot(args: &str, out: &mut dyn Write) {
+fn cmd_iot(args: &str, out: &mut dyn Write) {
     let (sub, rest) = split_word(args);
     match sub {
         "" | "status" => {
@@ -21,7 +39,7 @@ pub(super) fn cmd_iot(args: &str, out: &mut dyn Write) {
             with_iot_state(|st| {
                 let _ = writeln!(
                     out,
-                    "IoT Console [{} | {}]: boot={} visits={} pwd_changed={}",
+                    "Gienah Node [{} | {}]: boot={} visits={} pwd_changed={}",
                     DEVICE_ID,
                     FIRMWARE_VERSION,
                     st.boot_id.as_str(),
@@ -203,7 +221,7 @@ pub(super) fn cmd_iot(args: &str, out: &mut dyn Write) {
                 summary.as_str()
             );
         }
-        "reset-wifi" => match runtime::clear_wifi_credentials() {
+        "reset-wifi" => match interaction::clear_wifi_credentials() {
             Ok(()) => {
                 let _ = writeln!(
                     out,

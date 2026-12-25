@@ -1,4 +1,4 @@
-#![cfg(feature = "web")]
+#![cfg(feature = "http-server")]
 
 use std::sync::{Arc, Mutex};
 

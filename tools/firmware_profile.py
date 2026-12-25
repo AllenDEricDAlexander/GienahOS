@@ -12,12 +12,18 @@ ESP = "esp8266-nodemcu"
 SDK = "esp8266-onboard-wifi"
 ARM = "stm32-bluepill"
 BOARDS = (ESP, SDK, ARM)
+GIENAH_NODE = "gienah-node"
+IOT_BASE_SERVICES = {"led-effect", "wifi-scan"}
+IOT_SERVICES = IOT_BASE_SERVICES | {"http-server", "mqtt-client", "ota"}
+SERVICES = IOT_SERVICES | {"shell"}
+LEGACY_SERVICES = {"web": "http-server", "mqtt": "mqtt-client"}
 SCHEMA = {
     "board": {"name"},
     "bootloader": {"enabled", "rollback"},
     "kernel": {"max_tasks", "max_timers", "time_slice_ticks", "tick_hz", "heap_bytes"},
     "os": {"filesystem", "watchdog", "demo"},
     "drivers": {"enabled"},
+    "app": {"name"},
     "services": {"enabled"},
 }
 PROFILES = {p.stem: p for p in sorted((ROOT / "firmware").glob("*/profiles/*.toml"))}
@@ -33,6 +39,7 @@ class Plan:
     runtime: str
     filesystem: str
     watchdog: bool
+    app: str | None
     services: tuple[str, ...]
     drivers: tuple[str, ...]
     features: tuple[str, ...]
@@ -43,6 +50,26 @@ class Plan:
     task_slots_needed: int
     task_stacks: dict[str, int]
     heap_min_bytes: int
+
+    @property
+    def iot(self):
+        return self.app == GIENAH_NODE
+
+    @property
+    def web(self):
+        return "http-server" in self.services
+
+    @property
+    def mqtt(self):
+        return "mqtt-client" in self.services
+
+    @property
+    def shell(self):
+        return "shell" in self.services
+
+    @property
+    def ota(self):
+        return "ota" in self.services
 
     def limits(self):
         return {
@@ -63,6 +90,26 @@ def named_set(section, allowed):
     if len(values) != len(set(values)):
         raise ValueError(f"Duplicate selection in {values!r}")
     return set(values)
+
+
+def resolve_workloads(data):
+    if "app" in data:
+        app = data["app"].get("name")
+        if app != GIENAH_NODE:
+            raise ValueError(f"app.name must be {GIENAH_NODE!r}, got {app!r}")
+        services = named_set(data.get("services", {}), SERVICES)
+    else:
+        # Released profiles selected IoT through the old web/mqtt/ota names.
+        services = named_set(data.get("services", {}), SERVICES | LEGACY_SERVICES.keys())
+        if services & (IOT_SERVICES - {"ota"}):
+            raise ValueError("IoT services require [app] name = 'gienah-node'")
+        app = GIENAH_NODE if services & (LEGACY_SERVICES.keys() | {"ota"}) else None
+        services = {LEGACY_SERVICES.get(service, service) for service in services}
+    if app == GIENAH_NODE:
+        services.update(IOT_BASE_SERVICES)
+    if "ota" in services and not services & {"shell", "mqtt-client"}:
+        raise ValueError("OTA needs a command source (shell or mqtt-client)")
+    return app, services
 
 
 def resolve(data, board, name, qemu=False):
@@ -98,9 +145,13 @@ def resolve(data, board, name, qemu=False):
             raise ValueError(f"kernel.{key} must be an integer in {low}..{high}")
         return value
 
-    services = named_set(data.get("services", {}), {"shell", "web", "mqtt", "ota"})
+    app, services = resolve_workloads(data)
     drivers = named_set(data.get("drivers", {}), {"ssd1306", "esp-at", "hspi"})
-    net = bool(services & {"mqtt", "web", "ota"})
+    net = app == GIENAH_NODE
+    web = "http-server" in services
+    mqtt = "mqtt-client" in services
+    shell = "shell" in services
+    ota = "ota" in services
     secondary = flag("bootloader", "enabled", True)
     rollback = flag("bootloader", "rollback", False)
     demo = flag("os", "demo", False)
@@ -109,8 +160,10 @@ def resolve(data, board, name, qemu=False):
     if files not in ("off", "ram", "flash"):
         raise ValueError("os.filesystem must be off, ram or flash")
     if not services and not demo:
-        raise ValueError("Select an application service or demo workload")
-    if demo and ("shell" not in services or sdk):
+        raise ValueError("Select an application, shell or demo workload")
+    if demo and app is not None:
+        raise ValueError("The RTOS demo cannot be combined with an application")
+    if demo and (not shell or sdk):
         raise ValueError("The RTOS demo requires shell and a native scheduler")
     if sdk and not secondary:
         raise ValueError("The SDK image requires eboot")
@@ -128,16 +181,20 @@ def resolve(data, board, name, qemu=False):
         raise ValueError("The virtual AT modem requires IoT services. HSPI is physical-only.")
     if rollback and not (qemu and secondary):
         raise ValueError("Dual-slot rollback requires a QEMU bootloader")
-    if rollback and "ota" in services:
+    if rollback and ota:
         raise ValueError("The emulated second-stage slots cannot consume eboot OTA packages")
-    if "ota" in services and not secondary:
+    if ota and not secondary:
         raise ValueError("OTA requires an eboot image, direct ROM boot cannot apply it")
-    if "ota" in services and not services & {"shell", "mqtt"}:
-        raise ValueError("OTA needs a command source (shell or mqtt)")
-    if "mqtt" in services and not sdk and not services & {"shell", "web"}:
+    if mqtt and not sdk and not (shell or web):
         raise ValueError("Select shell or web to configure the MQTT broker")
 
-    features = set(services)
+    features = {
+        feature
+        for feature, enabled in (("shell", shell), ("web", web), ("mqtt", mqtt), ("ota", ota))
+        if enabled
+    }
+    if net and not (web or mqtt or ota):
+        features.add("iot-base")
     if drivers & {"ssd1306"}:
         features.add("ext-oled")
     if "hspi" in drivers:
@@ -160,19 +217,17 @@ def resolve(data, board, name, qemu=False):
     task_stacks = {}
     if not sdk:
         task_stacks["IDLE"] = 1024
-        if "shell" in services:
+        if shell:
             task_stacks["os_shell"] = 2304 if arm else 3328
         if demo:
-            task_stacks.update(worker_rx=1152 if arm else 1408, sensor_tx=768)
-            if not net:
-                task_stacks["led_blinky"] = 768
+            task_stacks.update(worker_rx=1152 if arm else 1408, sensor_tx=768, led_blinky=768)
         if net:
             task_stacks.update(iot_led_fx=1280, iot_btn_rst=2048)
-            if "web" in services:
+            if web:
                 task_stacks["iot_http"] = 3808
-            name_net = "iot_mqtt" if "mqtt" in services else "iot_net"
+            name_net = "iot_mqtt" if mqtt else "iot_net"
             task_stacks[name_net] = (
-                4608 if "ota" in services else 3072 if "mqtt" in services else 2304
+                4608 if ota else 3072 if mqtt else 2304
             )
     needed = len(task_stacks) + int(rollback)
     dynamic = [size for task, size in task_stacks.items() if task != "IDLE"]
@@ -198,24 +253,25 @@ def resolve(data, board, name, qemu=False):
     else:
         boot = "eboot" if secondary else "direct"
     return Plan(
-        board,
-        name,
-        qemu,
-        boot,
-        rollback,
-        "sdk" if sdk else "rtos",
-        files,
-        watchdog,
-        tuple(sorted(services)),
-        tuple(sorted(drivers)),
-        tuple(sorted(features)),
-        max_tasks,
-        max_timers,
-        period,
-        heap,
-        needed,
-        task_stacks,
-        minimum,
+        board=board,
+        profile=name,
+        qemu=qemu,
+        boot=boot,
+        rollback=rollback,
+        runtime="sdk" if sdk else "rtos",
+        filesystem=files,
+        watchdog=watchdog,
+        app=app,
+        services=tuple(sorted(services)),
+        drivers=tuple(sorted(drivers)),
+        features=tuple(sorted(features)),
+        max_tasks=max_tasks,
+        max_timers=max_timers,
+        time_slice_ticks=period,
+        heap_bytes=heap,
+        task_slots_needed=needed,
+        task_stacks=task_stacks,
+        heap_min_bytes=minimum,
     )
 
 

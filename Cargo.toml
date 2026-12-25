@@ -9,6 +9,7 @@ members = [
     "drivers",
     "service",
     "os",
+    "app/gienah-node",
     "firmware/iot-node",
     "boards/stm32-bluepill",
 ]

@@ -3,18 +3,22 @@ name = "gienah-iot-node"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "IoT node composition, commands, routing and product settings"
+description = "Gienah Node firmware and RTOS / SDK startup"
 
 [features]
 default = []
-shell = []
-web = ["gienah-service/web"]
-mqtt = ["gienah-service/mqtt"]
-ota = ["gienah-service/ota"]
-sdk-hosted = ["gienah-os-core/sdk-hosted", "gienah-kernel/sdk-hosted", "gienah-service/sdk-hosted"]
+shell = ["gienah-node/shell"]
+web = ["gienah-node/web"]
+mqtt = ["gienah-node/mqtt"]
+ota = ["gienah-node/ota"]
+sdk-hosted = ["gienah-node/sdk-hosted"]
 
 [dependencies]
+gienah-node = { path = "../../app/gienah-node" }
 gienah-kernel = { path = "../../kernel", features = ["alloc"] }
 gienah-hal = { path = "../../hal/gienah-hal" }
 gienah-os-core = { path = "../../os/core", features = ["alloc"] }
-gienah-service = { path = "../../service", features = ["alloc", "iot-base"] }
+gienah-service = { path = "../../service" }
+
+[dev-dependencies]
+gienah-kernel = { path = "../../kernel", features = ["std-mock"] }

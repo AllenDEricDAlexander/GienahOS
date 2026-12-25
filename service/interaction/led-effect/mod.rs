@@ -1,9 +1,9 @@
-//! Non-Blocking 6-Mode Onboard LED Effect Engine (`led_controller.h` -> GienahOS RTOS Task).
+//! Non-blocking six-mode active-low LED effect engine.
 //!
 //! Supports `OFF`, `ON`, `SLOW_BLINK`, `FAST_BLINK`, `BREATHE` (active-low PWM triangle wave),
 //! and `SOS` (18-step Morse SOS pattern) with deterministic RTOS tick timing.
 
-use crate::device;
+use gienah_os_core::{device, resource};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LedMode {
@@ -171,23 +171,21 @@ impl<const PIN: u8> LedEffectController<PIN> {
     }
 
     fn drive_digital(logical_on: bool) {
-        let _ = device::with_pwm_owned(crate::resource::Owner::LED, |p| p.disable_pwm(PIN));
-        // NodeMCU GPIO2 LED is active-low (`LOW` = lit, `HIGH` = off)
-        let _ = device::with_gpio_owned(crate::resource::Owner::LED, |g| {
-            g.write_pin(PIN, !logical_on)
-        });
+        let _ = device::with_pwm_owned(resource::Owner::LED, |p| p.disable_pwm(PIN));
+        // LOW = lit, HIGH = off for an active-low LED.
+        let _ = device::with_gpio_owned(resource::Owner::LED, |g| g.write_pin(PIN, !logical_on));
     }
 
     fn drive_pwm(brightness_0_255: u8) {
         // Active-low PWM permille (`1000` = dark, `0` = full brightness)
         let duty_on = ((brightness_0_255 as u32) * 1_000) / 255;
         let active_low_duty = (1_000u32.saturating_sub(duty_on)) as u16;
-        if device::with_pwm_owned(crate::resource::Owner::LED, |p| {
+        if device::with_pwm_owned(resource::Owner::LED, |p| {
             p.set_pwm(PIN, 1_000, active_low_duty)
         })
         .is_err()
         {
-            let _ = device::with_gpio_owned(crate::resource::Owner::LED, |g| {
+            let _ = device::with_gpio_owned(resource::Owner::LED, |g| {
                 g.write_pin(PIN, brightness_0_255 < 128)
             });
         }

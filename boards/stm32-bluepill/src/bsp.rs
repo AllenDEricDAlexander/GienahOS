@@ -15,7 +15,7 @@ use gienah_os::drivers::Ssd1306SharedI2c;
 #[cfg(feature = "qemu")]
 use gienah_os::drivers::{AtBleDriver, AtWifiDriver};
 #[cfg(feature = "qemu")]
-use gienah_os::qemu_sim::{self, VirtualAtUart, VirtualI2cBus};
+use gienah_os::qemu_sim::{VirtualAtUart, VirtualI2cBus};
 use gienah_os::{console, device};
 #[cfg(not(feature = "qemu"))]
 use gienah_stm32f1_hal::stm32f1xx_hal::{pac, prelude::*, rcc::Config};
@@ -296,7 +296,8 @@ impl BluePillBoard {
                 #[cfg(feature = "ext-oled")]
                 device::register_display_named("disp0", &mut *BOARD_OLED.0.get())
                     .expect("register disp0");
-                qemu_sim::register_qemu_plug_command();
+                #[cfg(feature = "shell")]
+                gienah_os::qemu_sim::register_qemu_plug_command();
             }
 
             gienah_kernel::set_stack_overflow_hook(Some(on_stack_overflow));

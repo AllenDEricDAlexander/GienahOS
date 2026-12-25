@@ -1,6 +1,22 @@
 //! Product-specific HTTP routes and authentication.
 
-use super::*;
+use super::ui_assets::{FlashAsset, UI_DASHBOARD_BODY_GZ, UI_LOGIN_BODY_GZ, UI_PASSWORD_BODY_GZ};
+use crate::{
+    config::{
+        self, try_random_salt_16, DeviceConfig, ADMIN_USER, BUILD_TIME, DEFAULT_PASSWORD,
+        DEVICE_ID, FIRMWARE_TAG, FIRMWARE_VERSION, LOGIN_LOCK_MS,
+    },
+    diagnostics, wake_network, with_iot_state, IotState,
+};
+use core::fmt::Write;
+#[cfg(feature = "mqtt")]
+use gienah_hal::parse_ipv4;
+use gienah_os_core::{device, kinfo};
+use gienah_service::{
+    crypto,
+    http::{extract_form_field, HttpMethod, ParsedHttpRequest},
+    json::FixedStr,
+};
 
 pub enum HttpAction {
     Json {
@@ -77,7 +93,7 @@ pub(super) fn handle_http_request_with_proof(
             }
             HttpAction::HtmlPage {
                 body_asset: &UI_LOGIN_BODY_GZ,
-                plain_title: "ESP8266 Login",
+                plain_title: "Gienah Node Login",
                 csrf_cookie: None,
             }
         }
@@ -88,7 +104,7 @@ pub(super) fn handle_http_request_with_proof(
             }
             HttpAction::HtmlPage {
                 body_asset: &UI_PASSWORD_BODY_GZ,
-                plain_title: "Change Admin Password",
+                plain_title: "Gienah Node · Change Admin Password",
                 csrf_cookie: Some(st.csrf_token),
             }
         }
@@ -110,7 +126,7 @@ pub(super) fn handle_http_request_with_proof(
             }
             HttpAction::HtmlPage {
                 body_asset: &UI_DASHBOARD_BODY_GZ,
-                plain_title: "ESP8266 IoT Console",
+                plain_title: "Gienah Node Console",
                 csrf_cookie: Some(st.csrf_token),
             }
         }
@@ -479,7 +495,7 @@ fn save_wifi(
     if st.replace_config(next).is_err() {
         return json_err_into(out, 500, "保存失败，网络配置未切换");
     }
-    st.wifi_phase = provisioning::Phase::AwaitingReply;
+    st.defer_wifi_join();
     json_ok_into(out)
 }
 
@@ -648,6 +664,7 @@ mod tests {
 
     #[test]
     fn web_profile_reports_service_availability_and_preserves_disabled_configuration() {
+        let _guard = crate::reset_test_state();
         let stored = with_iot_state(|state| {
             let mut config = DeviceConfig::empty();
             config.seq = 17;

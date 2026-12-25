@@ -213,6 +213,7 @@ version = "0.1.0"
 dependencies = [
  "gienah-hal",
  "gienah-kernel",
+ "gienah-node",
  "gienah-os-core",
  "gienah-service",
 ]
@@ -220,6 +221,16 @@ dependencies = [
 [[package]]
 name = "gienah-kernel"
 version = "0.1.0"
+
+[[package]]
+name = "gienah-node"
+version = "0.1.0"
+dependencies = [
+ "gienah-hal",
+ "gienah-kernel",
+ "gienah-os-core",
+ "gienah-service",
+]
 
 [[package]]
 name = "gienah-os"

@@ -1,12 +1,11 @@
-//! Host-side generation of the optional Web Console assets.
+//! Host-side generation of Web Console assets.
 
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 
-    // The module is compiled only when web is selected. MQTT/OTA-only and
-    // core firmware builds need no interpreter and contain no HTML assets.
+    // Non-Web builds do not read the HTML sources or need a Python runtime.
     if env::var_os("CARGO_FEATURE_WEB").is_none() {
         return;
     }

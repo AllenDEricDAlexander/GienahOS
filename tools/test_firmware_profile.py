@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import xtensa_release
-from firmware_profile import ARM, ESP, PROFILES, SDK, load, resolve
+from firmware_profile import GIENAH_NODE, ARM, ESP, PROFILES, SDK, load, resolve
 
 import firmware
 
@@ -48,22 +48,148 @@ class Profiles(unittest.TestCase):
 
     def test_isolated_features(self):
         for board in (ESP, SDK):
+            device = load("device-only", board)
             web = load("web-only", board)
             mqtt = load("mqtt-only", board)
             core = load("core", board)
+            self.assertEqual(device.app, GIENAH_NODE)
+            self.assertEqual(device.services, ("led-effect", "shell", "wifi-scan"))
+            self.assertIn("iot-base", device.features)
+            self.assertTrue(set(device.features).isdisjoint({"web", "mqtt", "ota"}))
             self.assertNotIn("mqtt", web.features)
             self.assertNotIn("web", mqtt.features)
             self.assertTrue(
-                set(core.features).isdisjoint({"iot", "ota", "mqtt", "web", "ext-at-net"})
+                set(core.features).isdisjoint(
+                    {"iot", "iot-base", "ota", "mqtt", "web", "ext-at-net"}
+                )
             )
+            self.assertIsNone(core.app)
+            self.assertEqual(core.services, ("shell",))
+            self.assertEqual(web.app, GIENAH_NODE)
+            self.assertEqual(mqtt.app, GIENAH_NODE)
             self.assertEqual("ext-at-net" in web.features, board == ESP)
+            self.assertEqual("ext-at-net" in device.features, board == ESP)
             self.assertNotIn("qemu", web.features)
             self.assertNotIn("qemu", mqtt.features)
-            self.assertEqual(load("full", board).services, ("mqtt", "ota", "shell", "web"))
+            full = load("full", board)
+            self.assertEqual(full.app, GIENAH_NODE)
+            self.assertEqual(
+                full.services,
+                ("http-server", "led-effect", "mqtt-client", "ota", "shell", "wifi-scan"),
+            )
+        device_qemu = load("device-only", ESP, True)
+        self.assertEqual(
+            device_qemu.task_stacks,
+            {
+                "IDLE": 1024,
+                "os_shell": 3328,
+                "iot_led_fx": 1280,
+                "iot_btn_rst": 2048,
+                "iot_net": 2304,
+            },
+        )
+        self.assertEqual(device_qemu.heap_min_bytes, 10544)
+
+    def test_explicit_workload_services(self):
+        def plan(services):
+            return resolve(
+                {"app": {"name": GIENAH_NODE}, "services": {"enabled": services}},
+                ESP,
+                "custom",
+            )
+
+        selected = ["shell", "ota", "http-server", "mqtt-client"]
+        automatic = plan(selected)
+        explicit = plan(selected + ["led-effect", "wifi-scan"])
+        self.assertEqual(automatic, explicit)
+        self.assertTrue(automatic.iot and automatic.web and automatic.mqtt)
+        self.assertTrue(automatic.shell and automatic.ota)
+        self.assertEqual(
+            set(automatic.features), {"shell", "web", "mqtt", "ota", "ext-at-net", "watchdog"}
+        )
+        with self.assertRaisesRegex(ValueError, "command source"):
+            plan(["http-server", "ota"])
+        with self.assertRaisesRegex(ValueError, "configure the MQTT broker"):
+            plan(["mqtt-client"])
+        for services in (["web"], ["mqtt"], ["shell", "led-effect", "led-effect"]):
+            with self.subTest(services=services), self.assertRaises(ValueError):
+                plan(services)
+        for service in ("http-server", "mqtt-client", "led-effect", "wifi-scan"):
+            for others in (["shell"], ["shell", "ota"], ["shell", "web"]):
+                with self.subTest(services=[service] + others), self.assertRaisesRegex(
+                    ValueError, r"require \[app\]"
+                ):
+                    resolve({"services": {"enabled": [service] + others}}, ESP, "custom")
+
+    def test_single_app_selection(self):
+        for app in (
+            {},
+            {"name": ""},
+            {"name": "device-control"},
+            {"name": "web-console"},
+            {"name": "mqtt-agent"},
+            {"name": "telemetry"},
+            {"name": 1},
+            {"name": [GIENAH_NODE, "telemetry"]},
+            {"name": [GIENAH_NODE]},
+            {"name": GIENAH_NODE, "other": "telemetry"},
+            [GIENAH_NODE],
+            GIENAH_NODE,
+        ):
+            with self.subTest(app=app), self.assertRaises(ValueError):
+                resolve({"app": app, "services": {"enabled": ["shell"]}}, ESP, "invalid")
+        for apps in ([], ["gienah-node"], ["gienah-node", "telemetry"]):
+            with self.subTest(apps=apps), self.assertRaises(ValueError):
+                resolve(
+                    {"apps": {"enabled": apps}, "services": {"enabled": ["shell"]}}, ESP, "invalid"
+                )
+        for profile in PROFILES:
+            data = tomllib.loads(PROFILES[profile].read_text())
+            self.assertNotIn("apps", data)
+            if "app" in data:
+                self.assertEqual(data["app"], {"name": GIENAH_NODE})
+
+    def test_demo_is_an_exclusive_workload(self):
+        for selection in (
+            {"app": {"name": GIENAH_NODE}, "services": {"enabled": ["shell"]}},
+            {"services": {"enabled": ["shell", "web"]}},
+        ):
+            with self.assertRaisesRegex(ValueError, "cannot be combined"):
+                resolve({**selection, "os": {"demo": True}}, ESP, "invalid")
+        lab = load("lab", ESP, True)
+        self.assertEqual(lab.app, GIENAH_NODE)
+        self.assertNotIn("demo", lab.features)
+        self.assertEqual(
+            set(lab.task_stacks),
+            {"IDLE", "os_shell", "iot_led_fx", "iot_btn_rst", "iot_http", "iot_mqtt"},
+        )
+        diagnostics = load("diagnostics", ESP, True)
+        self.assertIsNone(diagnostics.app)
+        self.assertIn("demo", diagnostics.features)
+        self.assertIn("led_blinky", diagnostics.task_stacks)
+
+    def test_legacy_services_resolve_to_same_workloads(self):
+        for board in (ESP, SDK):
+            for services, app, resolved_services in (
+                (["shell"], None, ["shell"]),
+                (["shell", "web"], GIENAH_NODE, ["shell", "http-server"]),
+                (["shell", "mqtt"], GIENAH_NODE, ["shell", "mqtt-client"]),
+                (["shell", "ota"], GIENAH_NODE, ["shell", "ota"]),
+                (["web", "mqtt"], GIENAH_NODE, ["http-server", "mqtt-client"]),
+                (["shell", "web", "mqtt", "ota"], GIENAH_NODE,
+                 ["shell", "http-server", "mqtt-client", "ota"]),
+            ):
+                legacy = resolve({"services": {"enabled": services}}, board, "legacy")
+                data = {"services": {"enabled": resolved_services}}
+                if app is not None:
+                    data["app"] = {"name": app}
+                canonical = resolve(data, board, "legacy")
+                self.assertEqual(legacy, canonical)
 
     def test_reject_incompatible_hardware_and_update_paths(self):
         for profile, board, qemu in [
             ("full", ARM, False),
+            ("device-only", ARM, False),
             ("core", SDK, True),
             ("dual-slot", ARM, False),
             ("files", ARM, False),
@@ -159,6 +285,7 @@ class Profiles(unittest.TestCase):
                 )
                 member = workspace / "boards" / target
                 self.assertEqual((member / "src").resolve(), (board / "src").resolve())
+                self.assertEqual((workspace / "app").resolve(), (firmware.ROOT / "app").resolve())
                 self.assertEqual(
                     tomllib.loads((workspace / "Cargo.toml").read_text())["profile"],
                     original.pop("profile"),
@@ -182,6 +309,40 @@ class Profiles(unittest.TestCase):
             elf.write_bytes(b"different")
             with self.assertRaises(ValueError):
                 firmware.verify(plan, elf)
+
+    def test_manifest_requires_app_and_resolved_services(self):
+        for profile in ("core", "device-only"):
+            plan = load(profile, ESP, True)
+            with tempfile.TemporaryDirectory() as path:
+                root = Path(path)
+                elf = root / "firmware.elf"
+                elf.write_bytes(b"test only")
+                files = {elf.name: {"bytes": 9, "sha256": firmware.digest(elf)}}
+                manifest = json.loads(json.dumps(dict(plan.manifest(), image=elf.name, files=files)))
+                self.assertIn("app", manifest)
+                self.assertEqual(manifest["app"], plan.app)
+                self.assertNotIn("apps", manifest)
+                descriptor = root / "manifest.json"
+                descriptor.write_text(json.dumps(manifest))
+                firmware.verify(plan, elf)
+                wrong_app = GIENAH_NODE if plan.app is None else None
+                old_manifest = dict(manifest, apps=[GIENAH_NODE] if plan.iot else [])
+                missing_app = {k: v for k, v in manifest.items() if k != "app"}
+                for tampered in (
+                    old_manifest,
+                    missing_app,
+                    dict(missing_app, apps=old_manifest["apps"]),
+                    dict(manifest, app=wrong_app),
+                    dict(manifest, app=[]),
+                    dict(manifest, app=[GIENAH_NODE]),
+                    dict(manifest, services=[]),
+                    {k: v for k, v in manifest.items() if k != "services"},
+                ):
+                    descriptor.write_text(json.dumps(tampered))
+                    with self.subTest(profile=profile, app=tampered.get("app")), self.assertRaisesRegex(
+                        ValueError, "do not match"
+                    ):
+                        firmware.verify(plan, elf)
 
 
 if __name__ == "__main__":

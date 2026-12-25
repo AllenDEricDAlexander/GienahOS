@@ -44,8 +44,11 @@ test-profile:
 
 test:
 	cargo test --locked --features gienah-os/iot,gienah-os/fs
-	cargo test --locked -p gienah-iot-node --features web
-	cargo test --locked -p gienah-iot-node --features web,mqtt,ota
+	cargo test --locked -p gienah-node
+	@set -e; for features in web mqtt shell,ota web,mqtt,ota,shell web,mqtt,ota,sdk-hosted; do \
+		cargo test --locked -p gienah-node --features "$$features"; \
+	done
+	cargo test --locked -p gienah-service --features shell,http-server,mqtt-client,ota,led-effect,wifi-scan,alloc,sdk-hosted
 	cargo test --locked -p gienah-os --features sdk-hosted,iot
 	cargo test --locked -p gienah-os --no-default-features
 	cargo +stable test --locked --manifest-path bootloader/esp8266/Cargo.toml -p gienah-bootloader-esp8266
@@ -53,7 +56,10 @@ test:
 	@set -e; for features in iot-base web mqtt ota web,mqtt sdk-hosted,web sdk-hosted,mqtt; do \
 		cargo check --locked -p gienah-os --no-default-features --features "$$features"; \
 	done
-	$(PYTHON) -B firmware/iot-node/assets/test_generate.py
+	@set -e; for feature in shell http-server mqtt-client wifi-scan led-effect ota json crypto; do \
+		cargo check --locked -p gienah-service --no-default-features --features "$$feature"; \
+	done
+	$(PYTHON) -B app/gienah-node/assets/test_generate.py
 	$(PYTHON) -m unittest discover -s tools -p 'test_*.py'
 
 test-images:

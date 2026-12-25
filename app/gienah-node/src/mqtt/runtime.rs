@@ -1,14 +1,29 @@
 //! Product MQTT policy. Transport, framing, subscription, reconnect and
 //! send deadlines belong to gienah-service::mqtt_client.
 
-use super::*;
+use super::commands::process_mqtt_command;
+#[cfg(feature = "ota")]
+use super::topics::TOPIC_OTA_PROGRESS;
+use super::{
+    telemetry,
+    topics::{
+        MQTT_RETRY_MS, MQTT_SYNC_MS, TOPIC_ACK, TOPIC_COMMANDS, TOPIC_DIAGNOSTICS, TOPIC_EVENTS,
+        TOPIC_STATUS, TOPIC_VISITS, TOPIC_WIFI_SCAN,
+    },
+};
+use crate::{config::DEVICE_ID, poll_scan, with_iot_state};
+use core::fmt::Write;
 use gienah_hal::{HalError, WifiStationStatus};
+use gienah_os_core::{cell::SyncCell, device, kinfo, kwarn};
 use gienah_service::mqtt_client::{
     Application, ClientBuffers, ConnectionOptions, DeviceTransport, MqttClient, PacketWriter,
 };
+#[cfg(feature = "ota")]
+use gienah_service::ota::OtaStepEvent;
+use gienah_service::{json::FixedStr, mqtt::MqttWill};
 
 struct ProductBuffers {
-    payload: FixedStr<1152>,
+    payload: FixedStr<{ telemetry::PAYLOAD_BYTES }>,
     ack: FixedStr<320>,
     event: FixedStr<320>,
 }
@@ -94,7 +109,7 @@ impl ProductSession {
         if self.command_reply & CMD_STATUS != 0 {
             p.clear();
             let led = with_iot_state(|st| st.led.state_name());
-            diagnostics::build_device_status_json(p, true, boot_id, led, rssi);
+            telemetry::build_device_status_json(p, true, boot_id, led, rssi);
             writer.publish(TOPIC_STATUS, p.as_bytes(), true)?;
             self.command_reply &= !CMD_STATUS;
             return Ok(());
@@ -114,12 +129,12 @@ impl ProductSession {
                         st.pending_status_publish = false;
                         st.led.state_name()
                     });
-                    diagnostics::build_device_status_json(p, true, boot_id, led, rssi);
+                    telemetry::build_device_status_json(p, true, boot_id, led, rssi);
                     (TOPIC_STATUS, true)
                 }
                 BIRTH_DIAG => {
                     let led = with_iot_state(|st| st.led.state_name());
-                    diagnostics::build_diagnostics_json(p, boot_id, led, rssi);
+                    telemetry::build_diagnostics_json(p, boot_id, led, rssi);
                     (TOPIC_DIAGNOSTICS, false)
                 }
                 BIRTH_VISIT => {
@@ -127,11 +142,11 @@ impl ProductSession {
                         st.pending_visit_publish = false;
                         st.page_visits
                     });
-                    diagnostics::build_visit_json(p, boot_id, visits, "/sync");
+                    telemetry::build_visit_json(p, boot_id, visits, "/sync");
                     (TOPIC_VISITS, false)
                 }
                 _ => {
-                    diagnostics::build_event_json(p, "INFO", "MQTT", "Connected to broker");
+                    telemetry::build_event_json(p, "INFO", "MQTT", "Connected to broker");
                     (TOPIC_EVENTS, false)
                 }
             };
@@ -141,7 +156,7 @@ impl ProductSession {
         #[cfg(feature = "ota")]
         if let Some(report) = self.ota_report.take() {
             p.clear();
-            diagnostics::build_ota_progress_json(
+            telemetry::build_ota_progress_json(
                 p,
                 report.command_id.as_str(),
                 report.status,
@@ -173,14 +188,14 @@ impl ProductSession {
         });
         if visit {
             p.clear();
-            diagnostics::build_visit_json(p, boot_id, visits, "/");
+            telemetry::build_visit_json(p, boot_id, visits, "/");
             writer.publish(TOPIC_VISITS, p.as_bytes(), false)?;
             self.last_sync_ms = now;
             return Ok(());
         }
         if status {
             p.clear();
-            diagnostics::build_device_status_json(p, true, boot_id, led, rssi);
+            telemetry::build_device_status_json(p, true, boot_id, led, rssi);
             writer.publish(TOPIC_STATUS, p.as_bytes(), true)?;
             return Ok(());
         }
@@ -190,14 +205,14 @@ impl ProductSession {
         }
         if self.sync & SYNC_VISIT != 0 {
             p.clear();
-            diagnostics::build_visit_json(p, boot_id, visits, "/sync");
+            telemetry::build_visit_json(p, boot_id, visits, "/sync");
             writer.publish(TOPIC_VISITS, p.as_bytes(), false)?;
             self.sync &= !SYNC_VISIT;
             return Ok(());
         }
         if self.sync & SYNC_DIAG != 0 {
             p.clear();
-            diagnostics::build_diagnostics_json(p, boot_id, led, rssi);
+            telemetry::build_diagnostics_json(p, boot_id, led, rssi);
             writer.publish(TOPIC_DIAGNOSTICS, p.as_bytes(), false)?;
             self.sync &= !SYNC_DIAG;
             return Ok(());
@@ -271,20 +286,22 @@ impl Application for ProductCallbacks<'_> {
     }
 }
 
-pub(super) struct MqttRuntime {
+/// The product's single MQTT session. The firmware polls it from one task or
+/// SDK callback using the crate's statically allocated packet buffers.
+pub struct MqttRuntime {
     client: MqttClient,
     product: ProductSession,
 }
 
 impl MqttRuntime {
-    pub(super) const fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             client: MqttClient::new(),
             product: ProductSession::new(),
         }
     }
 
-    pub(super) fn poll(&mut self, now: u32, station: WifiStationStatus) {
+    pub fn poll(&mut self, now: u32, station: WifiStationStatus) {
         let _ = BUFFERS.try_with(|buf| self.step(now, station, buf));
     }
 
@@ -352,7 +369,7 @@ impl MqttRuntime {
         }
     }
 
-    pub(super) fn poll_scan(&mut self, now: u32, connected: bool) {
+    pub fn poll_scan(&mut self, now: u32, connected: bool) {
         let _ = BUFFERS.try_with(|buf| {
             if self.product.scan_ready {
                 // Exactly one deferred scan payload while the current packet
@@ -360,14 +377,16 @@ impl MqttRuntime {
                 return;
             }
             buf.product.payload.clear();
-            if runtime::poll_scan(now, connected, &mut buf.product.payload) {
+            if poll_scan(now, connected, || {
+                telemetry::try_execute_scan_into_json(&mut buf.product.payload)
+            }) {
                 self.product.scan_ready = self.client.is_connected();
             }
         });
     }
 
     #[cfg(feature = "ota")]
-    pub(super) fn report_ota(&mut self, evt: &OtaStepEvent) {
+    pub fn report_ota(&mut self, evt: &OtaStepEvent) {
         if self.client.is_connected() {
             if let OtaStepEvent::Progress {
                 command_id,
@@ -384,5 +403,168 @@ impl MqttRuntime {
                 });
             }
         }
+    }
+}
+
+impl Default for MqttRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // This product deliberately shares one device state and one MQTT agent.
+    // Test the command and callback sequence together in the same instance.
+    #[test]
+    fn product_commands_and_reply_state_preserve_the_wire_contract() {
+        let _guard = crate::reset_test_state();
+        let mut buffers = ProductBuffers {
+            payload: FixedStr::new(),
+            ack: FixedStr::new(),
+            event: FixedStr::new(),
+        };
+        let led = br#"{"commandId":"c-1","type":"LED","action":"SOS"}"#;
+        assert!(
+            process_mqtt_command(TOPIC_STATUS, led, 0, &mut buffers.ack, &mut buffers.event,)
+                .is_none()
+        );
+        assert!(process_mqtt_command(
+            TOPIC_COMMANDS,
+            &[0xff],
+            0,
+            &mut buffers.ack,
+            &mut buffers.event,
+        )
+        .is_none());
+        assert!(process_mqtt_command(
+            TOPIC_COMMANDS,
+            &[b' '; 512],
+            0,
+            &mut buffers.ack,
+            &mut buffers.event,
+        )
+        .is_none());
+
+        let flags = process_mqtt_command(
+            TOPIC_COMMANDS,
+            led,
+            10,
+            &mut buffers.ack,
+            &mut buffers.event,
+        )
+        .unwrap();
+        assert!(flags.publish_status && flags.has_event && !flags.reboot_after);
+        assert!(buffers.ack.as_str().contains("\"commandId\":\"c-1\""));
+        assert!(buffers.ack.as_str().contains("\"success\":true"));
+        assert!(buffers.ack.as_str().contains("\"ledState\":\"SOS\""));
+        assert!(buffers.event.as_str().contains("\"category\":\"LED\""));
+        assert_eq!(with_iot_state(|s| s.led.state_name()), "SOS");
+
+        let duplicate = br#"{"commandId":"c-1","type":"LED","action":"OFF"}"#;
+        assert!(process_mqtt_command(
+            TOPIC_COMMANDS,
+            duplicate,
+            20,
+            &mut buffers.ack,
+            &mut buffers.event,
+        )
+        .is_none());
+        assert_eq!(with_iot_state(|s| s.led.state_name()), "SOS");
+
+        let wifi_config =
+            br#"{"commandId":"c-2","type":"WIFI_CONFIG","enabled":false,"intervalSec":30}"#;
+        let flags = process_mqtt_command(
+            TOPIC_COMMANDS,
+            wifi_config,
+            30,
+            &mut buffers.ack,
+            &mut buffers.event,
+        )
+        .unwrap();
+        assert!(!flags.publish_status && !flags.has_event && !flags.reboot_after);
+        assert!(buffers.ack.as_str().contains("\"success\":true"));
+        assert_eq!(
+            with_iot_state(|s| (s.probe.periodic_enabled, s.probe.interval_sec())),
+            (false, 30)
+        );
+
+        let scan = br#"{"commandId":"c-3","type":"WIFI_SCAN"}"#;
+        let flags = process_mqtt_command(
+            TOPIC_COMMANDS,
+            scan,
+            40,
+            &mut buffers.ack,
+            &mut buffers.event,
+        )
+        .unwrap();
+        assert!(!flags.publish_status && !flags.has_event && !flags.reboot_after);
+        assert!(buffers.ack.as_str().contains("\"success\":false"));
+        assert!(!with_iot_state(|s| s.probe.scanning_requested));
+
+        let ota = br#"{"commandId":"c-4","type":"OTA","version":"2.1","url":"http://192.168.1.1/app.bin","size":4096}"#;
+        let flags = process_mqtt_command(
+            TOPIC_COMMANDS,
+            ota,
+            50,
+            &mut buffers.ack,
+            &mut buffers.event,
+        )
+        .unwrap();
+        assert!(flags.has_event && !flags.reboot_after);
+        #[cfg(feature = "ota")]
+        {
+            assert!(buffers.ack.as_str().contains("\"success\":true"));
+            assert!(with_iot_state(|s| s.ota_busy() && s.probe.paused_for_ota));
+        }
+        #[cfg(not(feature = "ota"))]
+        {
+            assert!(buffers.ack.as_str().contains("\"success\":false"));
+            assert!(buffers.ack.as_str().contains("OTA service disabled"));
+            assert!(!with_iot_state(|s| s.probe.paused_for_ota));
+        }
+
+        let mut session = ProductSession::new();
+        let mut callbacks = ProductCallbacks {
+            state: &mut session,
+            buffers: &mut buffers,
+            boot_id: "test-boot",
+            rssi: -60,
+        };
+        callbacks.connected(100);
+        assert!(with_iot_state(|s| s.mqtt_connected));
+        assert!(!callbacks.can_receive());
+        assert_eq!(
+            callbacks.state.birth,
+            BIRTH_STATUS | BIRTH_DIAG | BIRTH_VISIT | BIRTH_EVENT
+        );
+        callbacks.state.birth = 0;
+        assert!(callbacks.can_receive());
+
+        // Reboot remains deferred until the ACK and event have left the
+        // application queue (or the existing two-second fallback expires).
+        let reboot = br#"{"commandId":"c-5","type":"REBOOT"}"#;
+        let now = u32::MAX - 100;
+        callbacks.received(now, TOPIC_COMMANDS, reboot);
+        assert_eq!(callbacks.state.command_reply, CMD_ACK | CMD_EVENT);
+        assert_eq!(
+            callbacks.state.pending_reboot,
+            Some(now.wrapping_add(2_000))
+        );
+        assert!(!callbacks.can_receive());
+        callbacks.state.command_reply = CMD_EVENT;
+        callbacks.published(now.wrapping_add(20));
+        assert_eq!(
+            callbacks.state.pending_reboot,
+            Some(now.wrapping_add(2_000))
+        );
+        callbacks.state.command_reply = 0;
+        callbacks.published(now.wrapping_add(30));
+        assert_eq!(callbacks.state.pending_reboot, Some(now.wrapping_add(230)));
+        callbacks.disconnected();
+        assert!(!with_iot_state(|s| s.mqtt_connected));
+        assert_eq!(callbacks.state.command_reply, 0);
     }
 }

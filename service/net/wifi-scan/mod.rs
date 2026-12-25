@@ -1,12 +1,9 @@
-//! 2.4 GHz Wi-Fi Access Point Probe & Periodic Scanner (`wifi_probe.h` & `WifiScanMessage` Parity).
+//! 2.4 GHz Wi-Fi access point scanning and periodic scan scheduling.
 
-use core::fmt::Write;
-use gienah_hal::{HalError, WifiApInfo};
+use gienah_hal::{HalError, WifiApInfo, WifiStationStatus};
 use gienah_kernel::Mutex;
 
-use crate::device;
-use crate::json::write_json_escaped;
-use gienah_os_core::cell::SyncCell;
+use gienah_os_core::{cell::SyncCell, device};
 
 pub const MAX_REPORT_APS: usize = 12;
 
@@ -117,13 +114,14 @@ impl Default for WifiProbeState {
     }
 }
 
-/// Execute a 2.4 GHz AP scan over `net0` and format `WifiScanMessage` JSON into `json_out`,
-/// returning `Ok(total_found)` without allocating `[WifiApInfo; 12]` on the caller's stack.
+/// Scan using a shared, bounded scratch buffer on `net0`.
+/// `consume` receives a station snapshot, the APs stored in the buffer, and
+/// the total number observed. It runs after the network driver lease is
+/// released, while the scratch buffer remains reserved for this call.
 #[inline(never)]
-pub fn try_execute_scan_into_json(
-    device_id: &str,
-    json_out: &mut dyn Write,
-) -> Result<usize, HalError> {
+pub fn try_scan<R>(
+    consume: impl FnOnce(&WifiStationStatus, &[WifiApInfo], usize) -> Result<R, HalError>,
+) -> Result<R, HalError> {
     let _guard = if gienah_kernel::current_task_id().is_some() {
         Some(
             SCAN_APS_LOCK
@@ -137,56 +135,11 @@ pub fn try_execute_scan_into_json(
     SCAN_APS_SCRATCH
         .try_with(|aps| {
             let (station, stored, total_found) = device::with_net(|net| {
-                let st = net.station_status();
+                let station = net.station_status();
                 let (stored, total) = net.scan_networks(aps)?;
-                Ok((st, stored, total))
+                Ok((station, stored, total))
             })?;
-
-            // MQTT payload is capped at 1152 bytes. Build complete AP objects and
-            // leave room for the closing delimiters instead of truncating JSON.
-            let mut item = crate::json::FixedStr::<216>::new();
-            let _ = item.write_str("{\"deviceId\":\"");
-            write_json_escaped(&mut item, device_id);
-            let _ = item.write_str("\",\"connectedSsid\":\"");
-            write_json_escaped(&mut item, station.ssid_str());
-            let _ = write!(
-                item,
-                "\",\"connectedRssi\":{},\"connectedChannel\":{},\"totalFound\":{},\"aps\":[",
-                station.rssi, station.channel, total_found
-            );
-            json_out
-                .write_str(item.as_str())
-                .map_err(|_| HalError::ProtocolError)?;
-            let mut remaining = 1152usize
-                .saturating_sub(item.as_bytes().len())
-                .saturating_sub(2);
-            for (k, ap) in aps.iter().take(stored.min(aps.len())).enumerate() {
-                item.clear();
-                if k != 0 {
-                    let _ = item.write_str(",");
-                }
-                let _ = item.write_str("{\"ssid\":\"");
-                write_json_escaped(&mut item, ap.ssid_str());
-                let _ = write!(
-                    item,
-                    "\",\"bssid\":\"{}\",\"rssi\":{},\"channel\":{},\"encryption\":\"{}\"}}",
-                    ap.bssid_str(),
-                    ap.rssi,
-                    ap.channel,
-                    ap.encryption.as_str()
-                );
-                if item.as_bytes().len() > remaining {
-                    break;
-                }
-                json_out
-                    .write_str(item.as_str())
-                    .map_err(|_| HalError::ProtocolError)?;
-                remaining -= item.as_bytes().len();
-            }
-            json_out
-                .write_str("]}")
-                .map_err(|_| HalError::ProtocolError)?;
-            Ok(total_found)
+            consume(&station, &aps[..stored.min(aps.len())], total_found)
         })
         .ok_or(HalError::Timeout)?
 }

@@ -1,9 +1,11 @@
-//! Built-in Chip-Agnostic Pluggable Expansion Drivers (`SSD1306` OLED, `AT` Wi-Fi, `AT` BLE).
+//! Built-in chip-agnostic peripheral drivers (OLED, motion sensor, NOR and AT networking).
 
 #![no_std]
 use gienah_os_core::{device, io, resource};
 #[path = "net/at.rs"]
 pub mod at_net;
+#[path = "sensors/mpu6050.rs"]
+pub mod mpu6050;
 #[path = "display/ssd1306.rs"]
 pub mod ssd1306;
 #[path = "storage/w25q128.rs"]
@@ -12,6 +14,7 @@ pub mod w25q128;
 pub mod wireless;
 
 pub use at_net::{parse_cwlap_line, parse_ipv4, AtNetStack};
+pub use mpu6050::{MotionSample, Mpu6050};
 pub use ssd1306::Ssd1306SharedI2c;
 pub use w25q128::{SpiNor128, W25q128};
 pub use wireless::{AtBleDriver, AtWifiDriver};

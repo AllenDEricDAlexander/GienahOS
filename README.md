@@ -4,6 +4,8 @@ GienahOS 是面向单核 MCU 的 Rust `no_std` 实时操作系统。应用、驱
 
 目前支持 ESP8266、STM32F103C8 BluePill 和 [STM32F103ZET6 核心板 V1.3、普中 F103-Z400](boards/stm32f103-core/README.md)。ZET6 版支持 3.5 寸 TFT 动画、SPI Flash 持久化文件和 1 MiB 外部 SRAM。Z400 的 `panel` 固件上电后逐行显示启动信息，播放 3 秒流光动画，再进入随环境光切换深浅主题的触屏面板。可查看六轴和双温度、调节 5×5 点阵与八路灯效、设置时钟与闹钟。四个实体键可以切换 DS0 灯效、启动和静音 SOS。
 
+[STM32 + ESP8266 双机版](boards/stm32f103-core/docs/esp8266-wifi.md) 通过独立 UART 连接两块板。STM32 负责实时采集、TFT 与点阵，ESP8266 负责 Wi-Fi、本地 Web 和 MQTT。Server 保存传感器历史、通信事件和控制回执。执行 `make qemu-paired` 可以在本机体验完整链路。
+
 ## 先运行一块板
 
 在仓库根目录执行。主机工具使用 macOS 或 Linux、Python 3.11+、GNU Make、rustup 和 stable Rust。Cortex-M3 需要 `thumbv7m-none-eabi`。ESP8266 需要带 LX106 后端和 `rust-src` 的 `esp` 工具链、Xtensa LX106 GNU 工具及 Arduino ESP8266 3.x 平台。构建脚本搜索 `~/Library/Arduino15` 和 `~/.arduino15`。QEMU 测试需要 `qemu-system-xtensa` 和 `qemu-system-arm`，主机桥接测试需要支持 ASan 和 UBSan 的 C 编译器，页面 JavaScript 测试使用 Node.js。
@@ -32,7 +34,7 @@ make qemu PROFILE=lab
 | [os/core/](os/core/src/lib.rs) | [周期任务](os/core/src/periodic.rs)、设备注册、资源占用、I/O、内存观测、定时器、事件组、存储、文件、空闲等待与看门狗 |
 | [drivers/](drivers/lib.rs) | SSD1306、串口 AT Wi-Fi、BLE、ESP-AT 多连接网络驱动 |
 | [service/](service/lib.rs) | 按需启用的 [TFT 显示](service/interaction/tft-display/mod.rs)、灯效、[HTTP 服务器](service/net/http-server/runtime.rs)、[MQTT 客户端](service/net/mqtt-client/runtime.rs)、Wi-Fi 扫描、Shell、OTA |
-| [app/gienah-panel/](app/gienah-panel/src/lib.rs) | Gienah Panel 离线应用。管理按键与触控、NEC 遥控、点阵、灯组、声光提醒、RTC、六轴和光敏采样 |
+| [app/gienah-panel/](app/gienah-panel/src/lib.rs) | Gienah Panel 面板应用。管理按键与触控、NEC 遥控、点阵、灯组、声光提醒、RTC、六轴和光敏采样 |
 | [app/gienah-node/](app/gienah-node/src/lib.rs) | Gienah Node 端侧应用。管理设备状态、配网、按键和显示、Web 控制台、MQTT 指令与遥测、升级策略 |
 | [firmware/](firmware/) | 选择板卡配置、一个应用及所需服务。[IoT 固件](firmware/iot-node/Cargo.toml)负责选配，[启动代码](firmware/iot-node/src/runtime.rs)编排 RTOS 任务或 SDK 轮询 |
 | [os/](os/src/lib.rs) | 板级兼容入口，保留 `gienah_os::device`、`drivers` 和按功能启用的 `shell`、`iot` 导入 |
@@ -69,7 +71,7 @@ cargo test -p gienah-node --features shell,web,mqtt,ota
 
 | 板卡 | 运行方式 | 网络和引导 |
 | --- | --- | --- |
-| `esp8266-nodemcu` | 原生 Xtensa LX106 抢占内核 | 网络配置自动加入外接 ESP-AT，GPIO14 TX、GPIO12 RX、38400 波特。4 MiB Flash，默认 ROM → eboot → 应用 |
+| `esp8266-nodemcu` | 原生 Xtensa LX106 抢占内核 | 常规网络配置自动加入外接 ESP-AT，GPIO14 TX、GPIO12 RX、38400 波特。4 MiB Flash，默认 ROM → eboot → 应用 |
 | `esp8266-onboard-wifi` | Espressif NONOS SDK 回调驱动 Rust 服务 | 使用板载 2.4 GHz、C 桥接与 lwIP2。SDK 管理调度与看门狗，使用 eboot。此目标仅做硬件构建和主机桥接测试 |
 | `stm32-bluepill` | 原生 Cortex-M3 抢占内核 | STM32F103C8，64 KiB Flash、20 KiB SRAM。可启用独立二级引导。当前 BSP 没有网络后端和外部 NOR |
 | [`stm32f103-core`](boards/stm32f103-core/README.md) | STM32F103ZET6，Cortex-M3，72 MHz | 512 KiB 片内 Flash、64 KiB 片内 SRAM。USART1 中断接收、ADC、TIM2 PWM、24C02、W25Q128/GD25Q128、FSMC 外部 SRAM、TFT 和面板 SDIO。无网络后端 |
@@ -80,6 +82,8 @@ cargo test -p gienah-node --features shell,web,mqtt,ota
 | [diagnostics](firmware/core/profiles/diagnostics.toml) | Shell、演示任务、可选外接 OLED、RAM 文件，直启 | 原生 ESP8266、两种 STM32 |
 | [panel](firmware/panel/profiles/panel.toml) | Gienah Panel、触屏监测、四键、声光、点阵、八路灯、RTC、NEC、六轴、光敏、PA1 输入、Shell、Flash 文件和日志、EEPROM 偏好、TF 卡，直启 | `stm32f103-core` 的普中 F103-Z400 四键接线 |
 | [panel-boot](firmware/panel/profiles/panel-boot.toml) | 同一面板应用，增加单槽引导、串口升级和中断恢复 | 普中 F103-Z400 |
+| [panel-paired](firmware/panel/profiles/panel-paired.toml) | 双板面板，独立 USART3、通信页、采样和调光，实板保留单槽引导 | 普中 F103-Z400 |
+| [node-gateway](firmware/iot-node/profiles/node-gateway.toml) | 双板网关，独占 UART0、本地 Web、MQTT、OTA，无串口 Shell | 实板为 NodeMCU 板载 Wi-Fi，QEMU 为 LX106 + OpenCores 以太网 |
 | [files](firmware/core/profiles/files.toml) | Shell、双扇区 Flash 文件、12 KiB 内核堆、3 tick 时间片 | 原生 ESP8266、`stm32f103-core` |
 | [device-only](firmware/iot-node/profiles/device-only.toml) | 设备控制、扫描、灯效与 Shell，无 Web 和 MQTT | 两种 ESP8266 |
 | [shell-ota](firmware/iot-node/profiles/shell-ota.toml) | 设备控制加 Shell、OTA，通过串口命令发起升级，无 Web 和 MQTT | 两种 ESP8266 |
@@ -135,6 +139,7 @@ Gienah Node 自动引入 `led-effect` 和 `wifi-scan`。其余服务按配置启
 | `shell` | 注册 `iot` 命令，支持串口配置和自检 |
 | `http-server` | 构建页面并监听 80 端口，提供管理站点和配网入口 |
 | `mqtt-client` | 连接已配置的 Broker，订阅命令和发布状态 |
+| `panel-link` | 可选板间 UART 帧、会话及诊断。两个产品应用分别持有面板端和网关端 |
 | `ota` | 暂存升级镜像，需同时启用 Shell 或 MQTT 来发起升级 |
 
 例如 `mqtt-only` 和 `full` 都运行同一应用。前者仅选择 `shell`、`mqtt-client`，构建时跳过 Web 资源生成。用 `make plan PROFILE=mqtt-only` 查看最终的 `app` 和 `services`。
@@ -214,6 +219,21 @@ ESP8266 的配置构建在缓存目录创建独立的 [Xtensa Cargo 工作区](t
 [设备表](os/core/src/device/mod.rs) 在 MCU 上提供 12 个槽。每个设备有独立锁，[资源表](os/core/src/resource.rs) 管理引脚、IRQ、定时器、设备与 I²C 地址的共享或独占使用。[I/O 请求](os/core/src/io.rs) 的超时用于等待设备锁，驱动自行负责传输超时，取消是协作式的。重置本机网络设置无法保证擦除外接模块自己的非易失存储。
 
 [文件卷](os/core/src/fs/mod.rs) 适用于小块设备状态。ZET6 的 Flash 文件卷支持 16 个文件，每个最多 232 字节。其余配置保留 4 个文件、每个 96 字节。均为单层目录，文件名最多 16 个 ASCII 字节，同时最多 4 个打开句柄。RAM 卷卸载后丢弃数据。Flash 卷在两个独立扇区间交替提交，遇到未知格式会拒绝覆盖。ZET6 的 `files`、`panel` 和 `panel-boot` 使用 W25Q128/GD25Q128 末尾的 `0xffe000` 和 `0xfff000`。原生 ESP8266 使用 `0x1f0000` 和 `0x1f1000`，配置使用另外两个扇区 `0x3f9000` 和 `0x3fa000`，末尾 `0x3fb000..0x3fffff` 留给射频校准及 SDK。小文件卷不提供 POSIX 文件系统、通用目录树或大文件存储。
+
+## 双板联调
+
+先按 [双板接线、工具与验收](boards/stm32f103-core/docs/esp8266-wifi.md) 准备两种 QEMU、Rust、Node.js 和 Python。交互预览及浏览器验收需要先在 `server/frontend` 执行 `npm ci`。以下命令均不访问实板。
+
+```sh
+make test-panel-link        # 两个协议测试镜像，分片、坏帧、丢包、单向断线及重启
+make test-paired            # 两个产品镜像、虚拟 UART、真实 TCP/MQTT、HTTP、SQLite 和 TFT 像素
+make test-paired-ui         # 加上两套页面的实际浏览器验收，需要 uv 和本机 Chrome
+make qemu-paired            # 临时双机和 Server，打印回环 URL 及临时账号，Ctrl+C 退出
+make firmware PROFILE=panel-paired
+make firmware PROFILE=node-gateway
+```
+
+`target/paired-qemu/` 保存 `results.json`、`wire.jsonl`、TFT 抓屏和可选浏览器截图。两套独立硬件镜像分别位于 `target/firmware/stm32f103-core/panel-paired/hardware/stm32-loader/` 与 `target/firmware/esp8266-onboard-wifi/node-gateway/hardware/eboot/`。QEMU 使用有线网络和仿真外设。真实射频、电气连接和显示效果须单独上板验证。
 
 ## 回归与验收
 

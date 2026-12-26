@@ -1,0 +1,3954 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>GienahOS · 双板设备控制台设计</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #091321;
+        --surface: #101e31;
+        --layer: #15253a;
+        --hover: #20334c;
+        --line: #2b415a;
+        --text: #edf4ff;
+        --dim: #b0c1d7;
+        --muted: #91a8c2;
+        --accent: #7ab8ff;
+        --blue: #3377d8;
+        --green: #53dcb8;
+        --amber: #ffd085;
+        --red: #ff9ba9;
+        --radius: 10px;
+        font-family:
+          Inter,
+          -apple-system,
+          BlinkMacSystemFont,
+          'Segoe UI',
+          'PingFang SC',
+          'Microsoft YaHei',
+          sans-serif;
+        font-size: 14px;
+        line-height: 1.5;
+        font-variant-numeric: tabular-nums;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--text);
+        min-width: 320px;
+      }
+      button,
+      input,
+      select {
+        font: inherit;
+        color: inherit;
+      }
+      button {
+        cursor: pointer;
+      }
+      [hidden] {
+        display: none !important;
+      }
+      button {
+        border: 1px solid var(--line);
+        border-radius: 7px;
+        background: var(--layer);
+        padding: 8px 13px;
+        min-height: 36px;
+        font-weight: 580;
+        text-align: center;
+        white-space: nowrap;
+      }
+      button:hover:not(:disabled) {
+        border-color: var(--accent);
+        background: var(--hover);
+      }
+      button:active:not(:disabled) {
+        transform: translateY(1px);
+      }
+      button:focus-visible,
+      input:focus-visible,
+      select:focus-visible,
+      a:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 3px;
+      }
+      button:disabled {
+        opacity: 0.55;
+        cursor: not-allowed;
+      }
+      button.primary {
+        background: var(--blue);
+        border-color: #5489db;
+        color: white;
+      }
+      button.primary:hover:not(:disabled) {
+        background: #3c80dd;
+        color: #fff;
+      }
+      button.text-button {
+        background: transparent;
+        border: 0;
+        color: var(--accent);
+        padding-inline: 5px;
+        min-height: 34px;
+      }
+      select,
+      input:not([type='range']):not([type='checkbox']):not([type='file']) {
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        min-height: 36px;
+        padding: 7px 10px;
+        background: var(--bg);
+        max-width: 100%;
+        min-width: 0;
+      }
+      input[type='range'] {
+        accent-color: var(--accent);
+        width: 100%;
+        min-height: 28px;
+        cursor: pointer;
+      }
+      input[type='checkbox'] {
+        accent-color: var(--accent);
+        width: 16px;
+        height: 16px;
+      }
+      input[type='file'] {
+        max-width: 100%;
+        font-size: 14px;
+      }
+      input::file-selector-button {
+        background: var(--layer);
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        padding: 8px;
+        color: var(--text);
+        margin-right: 8px;
+        cursor: pointer;
+      }
+      h1,
+      h2,
+      h3,
+      p {
+        margin: 0;
+      }
+      h1 {
+        font-size: 25px;
+        font-weight: 650;
+        line-height: 1.26;
+        letter-spacing: -0.5px;
+      }
+      h2 {
+        font-size: 17px;
+        font-weight: 650;
+        line-height: 1.35;
+      }
+      h3 {
+        font-size: 14px;
+        font-weight: 650;
+      }
+      .sub {
+        color: var(--muted);
+        font-size: 12px;
+      }
+      .secondary {
+        color: var(--dim);
+      }
+      .mono {
+        font-family: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+        font-variant-numeric: tabular-nums;
+      }
+      .green {
+        color: var(--green);
+      }
+      .warn {
+        color: var(--amber);
+      }
+      .bad {
+        color: var(--red);
+      }
+      .muted {
+        color: var(--muted);
+      }
+      .accent {
+        color: var(--accent);
+      }
+      .small {
+        font-size: 12px;
+      }
+      .row {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+      .spread {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+      }
+      .flow {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+      }
+      .stack {
+        display: grid;
+        gap: 16px;
+      }
+      .wide {
+        min-width: 0;
+      }
+      .sr-only {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip: rect(0, 0, 0, 0);
+        white-space: nowrap;
+      }
+      .topbar {
+        min-height: 64px;
+        border-bottom: 1px solid var(--line);
+        padding: 0 28px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 22px;
+        background: #0c192a;
+      }
+      .brand {
+        display: flex;
+        gap: 11px;
+        align-items: center;
+        white-space: nowrap;
+        font-weight: 740;
+        font-size: 18px;
+        letter-spacing: -0.5px;
+      }
+      .brand-mark {
+        width: 32px;
+        height: 32px;
+        display: grid;
+        place-items: center;
+        background: #1e3553;
+        border: 1px solid #3c5578;
+        border-radius: 8px;
+        color: var(--accent);
+        font-size: 21px;
+        line-height: 1;
+      }
+      .brand-type strong {
+        color: var(--green);
+      }
+      .view-tabs {
+        display: flex;
+        align-items: center;
+        gap: 5px;
+      }
+      .view-tabs button {
+        background: transparent;
+        border-color: transparent;
+        color: var(--dim);
+        padding: 9px 15px;
+      }
+      .view-tabs button[aria-pressed='true'] {
+        background: #263c57;
+        border-color: #3a5577;
+        color: #eaf4ff;
+      }
+      .demo-tag {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        color: var(--amber);
+        font-size: 12px;
+        white-space: nowrap;
+      }
+      .demo-tag i {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: var(--amber);
+      }
+      .scenario {
+        border-bottom: 1px solid var(--line);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 9px 28px;
+        background: #102033;
+        min-height: 52px;
+      }
+      .scenario-heading {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        white-space: nowrap;
+      }
+      .scenario-heading strong {
+        font-size: 13px;
+      }
+      .scenario-heading span {
+        color: var(--muted);
+        font-size: 12px;
+      }
+      .switches {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        flex-wrap: wrap;
+      }
+      .switch {
+        font-size: 12px;
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        background: transparent;
+        border: 1px solid #38516c;
+        padding: 5px 10px;
+        color: var(--dim);
+        min-height: 32px;
+      }
+      .switch-track {
+        width: 29px;
+        height: 16px;
+        border-radius: 9px;
+        background: #394958;
+        display: block;
+        position: relative;
+        flex: none;
+      }
+      .switch-track::after {
+        content: '';
+        position: absolute;
+        left: 2px;
+        top: 2px;
+        width: 12px;
+        height: 12px;
+        background: #dce8f5;
+        border-radius: 50%;
+        transition: transform 0.14s ease;
+      }
+      .switch[aria-pressed='true'] .switch-track {
+        background: #208776;
+      }
+      .switch[aria-pressed='true'] .switch-track::after {
+        transform: translateX(13px);
+      }
+      .switch.state-off {
+        border-color: #975364;
+        color: #ffadb8;
+      }
+      .switch.state-wait {
+        border-color: #966c38;
+        color: var(--amber);
+      }
+      .server-frame {
+        display: grid;
+        grid-template-columns: 218px minmax(0, 1fr);
+        max-width: 1640px;
+        margin: auto;
+        align-items: start;
+      }
+      .sidebar {
+        padding: 20px 14px;
+        min-height: calc(100vh - 116px);
+        border-right: 1px solid var(--line);
+        position: sticky;
+        top: 0;
+        background: #0c1928;
+      }
+      .section-label {
+        font-size: 12px;
+        color: var(--muted);
+        font-weight: 600;
+        margin: 0 7px 9px;
+        letter-spacing: 0.04em;
+      }
+      .device-choice {
+        padding: 11px 10px;
+        border-radius: 7px;
+        background: #1a304b;
+        border: 1px solid #3e5c82;
+        display: flex;
+        gap: 10px;
+        align-items: center;
+        margin-bottom: 23px;
+        min-width: 0;
+      }
+      .device-choice strong {
+        display: block;
+        font-size: 13px;
+      }
+      .device-icon {
+        width: 34px;
+        height: 34px;
+        border: 1px solid #4c6b94;
+        border-radius: 7px;
+        background: #294563;
+        display: grid;
+        place-items: center;
+        color: var(--accent);
+        font:
+          700 11px ui-monospace,
+          monospace;
+        flex: none;
+      }
+      .device-choice .sub {
+        font-size: 11px;
+      }
+      .device-choice .status-dot {
+        margin-left: auto;
+      }
+      .status-dot {
+        display: inline-block;
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: currentColor;
+        flex: none;
+      }
+      .sidebar nav {
+        display: grid;
+        gap: 4px;
+      }
+      .sidebar nav button {
+        display: flex;
+        text-align: left;
+        justify-content: space-between;
+        color: var(--dim);
+        border: 1px solid transparent;
+        background: transparent;
+        padding: 9px 12px;
+      }
+      .sidebar nav button[aria-current='page'] {
+        background: #1b304c;
+        border-color: #344e71;
+        color: var(--accent);
+      }
+      .sidebar nav button > span:last-child {
+        font:
+          12px ui-monospace,
+          monospace;
+        color: #9db3ce;
+      }
+      .sidebar-end {
+        margin: 27px 7px 0;
+        border-top: 1px solid var(--line);
+        padding-top: 13px;
+        display: grid;
+        gap: 10px;
+      }
+      .sidebar-end strong {
+        display: block;
+        font-size: 12px;
+        margin-bottom: 3px;
+      }
+      .sidebar-end p {
+        font-size: 11px;
+        color: var(--muted);
+        overflow-wrap: anywhere;
+      }
+      .workspace {
+        padding: 23px min(2.3vw, 32px) 34px;
+        max-width: 1420px;
+        width: 100%;
+        margin: auto;
+        min-width: 0;
+      }
+      .page-heading {
+        margin-bottom: 18px;
+        display: flex;
+        justify-content: space-between;
+        align-items: flex-end;
+        gap: 14px;
+      }
+      .path {
+        color: var(--muted);
+        font-size: 12px;
+        margin-bottom: 8px;
+      }
+      .heading-badges {
+        display: flex;
+        gap: 7px;
+        align-items: center;
+        flex-wrap: wrap;
+        justify-content: flex-end;
+      }
+      .badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 3px 8px;
+        border-radius: 5px;
+        background: #223852;
+        color: #cfdeef;
+        font-size: 12px;
+        line-height: 1.4;
+        white-space: nowrap;
+      }
+      .badge.green {
+        background: #143b37;
+        color: var(--green);
+      }
+      .badge.warn {
+        background: #3d3023;
+        color: var(--amber);
+      }
+      .badge.bad {
+        background: #422c35;
+        color: var(--red);
+      }
+      .badge.muted {
+        color: #b1c2d5;
+        background: #263747;
+      }
+      .card {
+        background: var(--surface);
+        border-radius: var(--radius);
+        border: 1px solid #2a4059;
+        min-width: 0;
+        padding: 16px 17px;
+      }
+      .card-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        min-width: 0;
+        margin-bottom: 13px;
+      }
+      .card-head .sub {
+        margin-top: 3px;
+      }
+      .topology {
+        display: grid;
+        grid-template-columns: minmax(135px, 1fr) 125px minmax(135px, 1fr) 125px minmax(135px, 1fr);
+        gap: 9px;
+        align-items: center;
+      }
+      .node {
+        min-width: 0;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 11px;
+        border: 0;
+        background: #16263b;
+        border-radius: 8px;
+      }
+      .node .node-chip {
+        width: 37px;
+        height: 37px;
+        flex: none;
+        display: grid;
+        place-items: center;
+        color: var(--accent);
+        border: 1px solid #496483;
+        border-radius: 6px;
+        background: #203752;
+        font:
+          700 11px ui-monospace,
+          monospace;
+      }
+      .node-name {
+        font-size: 13px;
+        color: var(--text);
+        font-weight: 650;
+        white-space: nowrap;
+      }
+      .node-id {
+        font-size: 11px;
+        color: var(--muted);
+      }
+      .node-meta {
+        margin-top: 3px;
+        font-size: 11px;
+        line-height: 1.35;
+        color: var(--dim);
+      }
+      .link {
+        text-align: center;
+        display: grid;
+        gap: 5px;
+        position: relative;
+        min-width: 0;
+      }
+      .link-label {
+        font-weight: 650;
+        font-size: 11px;
+        white-space: nowrap;
+      }
+      .link-line {
+        height: 2px;
+        position: relative;
+        background: currentColor;
+        color: var(--green);
+        margin: 1px 0;
+      }
+      .link-line::before,
+      .link-line::after {
+        content: '';
+        width: 6px;
+        height: 6px;
+        border: 1.5px solid currentColor;
+        position: absolute;
+        top: -3px;
+        transform: rotate(45deg);
+      }
+      .link-line::before {
+        left: 1px;
+        border-right: 0;
+        border-top: 0;
+      }
+      .link-line::after {
+        right: 1px;
+        border-left: 0;
+        border-bottom: 0;
+      }
+      .link-line.bad {
+        background: repeating-linear-gradient(90deg, var(--red) 0 6px, transparent 6px 11px);
+        color: var(--red);
+      }
+      .link-line.warn,
+      .link-line.muted {
+        background: repeating-linear-gradient(90deg, #b9ad8e 0 5px, transparent 5px 10px);
+        color: #b9ad8e;
+      }
+      .link .sub {
+        font-size: 11px;
+        white-space: nowrap;
+      }
+      .connection-note {
+        margin-top: 12px;
+        min-height: 19px;
+        padding: 6px 9px;
+        border-radius: 5px;
+        background: #0c1929;
+        color: var(--dim);
+        font-size: 12px;
+      }
+      .connection-note.warn {
+        color: var(--amber);
+      }
+      .metrics {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 10px;
+        margin-top: 13px;
+      }
+      .metric {
+        min-width: 0;
+        background: #142437;
+        border-radius: 7px;
+        padding: 10px 12px;
+        position: relative;
+      }
+      .metric-name {
+        font-size: 12px;
+        color: var(--muted);
+        margin-bottom: 3px;
+        font-weight: 520;
+      }
+      .metric-value {
+        display: flex;
+        align-items: baseline;
+        gap: 5px;
+        white-space: nowrap;
+        font-size: 24px;
+        font-weight: 560;
+        line-height: 1.32;
+        letter-spacing: -0.8px;
+      }
+      .metric-value span[data-value='linkRate'] {
+        font-size: 17px;
+        letter-spacing: -0.3px;
+        white-space: normal;
+        overflow-wrap: anywhere;
+      }
+      .metric-value small {
+        color: var(--muted);
+        font-size: 12px;
+        font-weight: 550;
+        letter-spacing: 0;
+      }
+      .metric-detail {
+        margin-top: 4px;
+        font-size: 11px;
+        color: var(--dim);
+        line-height: 1.4;
+      }
+      .metric-detail .bad {
+        font-weight: 650;
+      }
+      .metric[data-stale='true'] .metric-value {
+        color: #a4b5c9;
+      }
+      .plain-metrics {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 12px;
+      }
+      .plain-stat {
+        padding: 8px 0;
+        border-bottom: 1px solid #293f56;
+      }
+      .plain-stat b {
+        font-size: 18px;
+        font-weight: 650;
+        display: block;
+        color: var(--text);
+        margin-top: 3px;
+      }
+      .plain-stat span:first-child {
+        font-size: 12px;
+        color: var(--muted);
+      }
+      .overview-grid {
+        display: grid;
+        grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr);
+        gap: 15px;
+        align-items: start;
+      }
+      .overview-grid > .card {
+        height: 100%;
+      }
+      .trend-tabs {
+        display: flex;
+        gap: 4px;
+        flex-wrap: wrap;
+      }
+      .trend-tabs button {
+        font-size: 11px;
+        padding: 4px 8px;
+        min-height: 29px;
+        background: transparent;
+        border-color: transparent;
+        color: var(--muted);
+      }
+      .trend-tabs button[aria-pressed='true'] {
+        color: var(--accent);
+        background: #243958;
+        border-color: #426185;
+      }
+      .chart {
+        width: 100%;
+        height: 162px;
+        display: block;
+      }
+      .legend {
+        display: flex;
+        align-items: center;
+        gap: 6px 17px;
+        flex-wrap: wrap;
+        font-size: 12px;
+        color: var(--dim);
+        margin-top: 5px;
+      }
+      .legend i {
+        display: inline-block;
+        width: 15px;
+        height: 2px;
+        background: var(--accent);
+        vertical-align: middle;
+        margin-right: 6px;
+      }
+      .legend .second i {
+        background: var(--green);
+      }
+      .micro-msg {
+        margin-top: 8px;
+        color: var(--muted);
+        font-size: 11px;
+        min-height: 17px;
+      }
+      .sensor-mini {
+        margin-top: 15px;
+        border-top: 1px solid #293f56;
+        padding-top: 10px;
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 12px;
+      }
+      .vector-label {
+        color: var(--muted);
+        font-size: 11px;
+        margin-bottom: 4px;
+      }
+      .vector-axis {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 7px;
+        font-size: 11px;
+        line-height: 1.35;
+      }
+      .vector-axis span {
+        white-space: nowrap;
+      }
+      .vector-axis b {
+        display: block;
+        color: var(--text);
+        font-weight: 570;
+        margin-top: 3px;
+        font-size: 13px;
+      }
+      .command-body {
+        display: grid;
+        gap: 12px;
+      }
+      .brightness-preview {
+        display: flex;
+        align-items: center;
+        gap: 14px;
+        padding: 10px 11px;
+        background: #0d1b2c;
+        border-radius: 7px;
+      }
+      .matrix {
+        display: grid;
+        grid-template-columns: repeat(5, 1fr);
+        gap: 3px;
+        width: 74px;
+        flex: none;
+      }
+      .matrix i {
+        width: 100%;
+        aspect-ratio: 1;
+        border-radius: 2px;
+        display: block;
+        background: #283b52;
+      }
+      .matrix i.lit {
+        background: #47d6c2;
+        transition: opacity 0.13s;
+      }
+      .matrix[data-off='true'] i.lit {
+        background: #283b52;
+      }
+      .matrix[data-sos='true'] i {
+        background: #c75554 !important;
+        opacity: 1 !important;
+      }
+      .brightness-preview .value {
+        font-size: 25px;
+        letter-spacing: -0.5px;
+        font-weight: 650;
+        line-height: 1.3;
+      }
+      .brightness-preview .sub {
+        font-size: 11px;
+      }
+      .range-label {
+        display: flex;
+        justify-content: space-between;
+        align-items: baseline;
+        font-size: 13px;
+        font-weight: 550;
+        color: var(--dim);
+        margin-bottom: 2px;
+      }
+      .range-label output {
+        font-size: 17px;
+        color: var(--accent);
+        font-weight: 650;
+      }
+      .range-ends {
+        display: flex;
+        justify-content: space-between;
+        color: var(--muted);
+        font-size: 11px;
+        margin-top: 0;
+      }
+      .command-footer {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+      }
+      .command-footer button {
+        min-width: 110px;
+      }
+      .command-status {
+        font-size: 12px;
+        line-height: 1.38;
+        display: grid;
+        gap: 2px;
+      }
+      .steps {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        gap: 5px;
+        margin-top: 3px;
+      }
+      .step {
+        font-size: 11px;
+        color: #9db0c8;
+        min-width: 0;
+        overflow-wrap: anywhere;
+      }
+      .step::before {
+        content: '';
+        display: block;
+        height: 3px;
+        margin-bottom: 5px;
+        background: #344963;
+        border-radius: 2px;
+      }
+      .step.done::before {
+        background: var(--green);
+      }
+      .step.pending::before {
+        background: var(--accent);
+        animation: pulse-line 0.7s ease-in-out infinite alternate;
+      }
+      .step.failed::before {
+        background: var(--red);
+      }
+      @keyframes pulse-line {
+        from {
+          opacity: 0.55;
+        }
+        to {
+          opacity: 1;
+        }
+      }
+      .log-card {
+        padding-bottom: 5px;
+      }
+      .table-wrap {
+        width: 100%;
+        overflow: auto;
+      }
+      .log-table {
+        width: 100%;
+        border-collapse: collapse;
+        text-align: left;
+        table-layout: auto;
+        font-size: 12px;
+        line-height: 1.4;
+      }
+      .log-table th {
+        padding: 9px 8px;
+        text-align: left;
+        color: var(--muted);
+        font-size: 11px;
+        font-weight: 650;
+        background: #142539;
+        white-space: nowrap;
+      }
+      .log-table td {
+        padding: 9px 8px;
+        border-bottom: 1px solid #293f56;
+        color: #c6d5e7;
+        vertical-align: middle;
+      }
+      .log-table tr:last-child td {
+        border-bottom: 0;
+      }
+      .log-table tbody tr:hover {
+        background: #162940;
+      }
+      .log-table .mono {
+        font-size: 11px;
+      }
+      .log-table .when {
+        white-space: nowrap;
+      }
+      .source-cell {
+        white-space: nowrap;
+      }
+      .ev-type {
+        color: var(--accent);
+      }
+      .log-table button.trace-link {
+        min-height: 29px;
+        padding: 3px 6px;
+        font-size: 11px;
+        color: var(--accent);
+        border: 1px solid #385574;
+        background: #1b304a;
+      }
+      .log-table .message {
+        max-width: 480px;
+        min-width: 110px;
+        overflow-wrap: anywhere;
+      }
+      .level {
+        font-weight: 650;
+        font-size: 11px;
+      }
+      .level.warn {
+        color: var(--amber);
+      }
+      .level.bad {
+        color: var(--red);
+      }
+      .level.info {
+        color: #9eb9d7;
+      }
+      .log-toolbar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: end;
+        gap: 8px;
+        margin-bottom: 12px;
+      }
+      .log-toolbar label {
+        display: grid;
+        gap: 3px;
+        font-size: 11px;
+        color: var(--muted);
+      }
+      .log-toolbar input,
+      .log-toolbar select {
+        font-size: 13px;
+        width: 128px;
+      }
+      .log-toolbar input {
+        width: 190px;
+      }
+      .log-toolbar button {
+        min-height: 36px;
+        font-size: 13px;
+      }
+      .log-toolbar .push-left {
+        margin-right: auto;
+      }
+      .empty {
+        text-align: center;
+        padding: 30px 13px;
+        color: var(--muted);
+        font-size: 13px;
+      }
+      .log-detail {
+        padding: 11px 13px;
+        background: #0c1929;
+        border-radius: 7px;
+        margin: 10px 0;
+        min-height: 65px;
+      }
+      .log-detail pre {
+        margin: 5px 0 0;
+        font-size: 12px;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        color: var(--dim);
+        line-height: 1.6;
+        max-height: 180px;
+        overflow: auto;
+      }
+      .trace-box {
+        display: grid;
+        gap: 7px;
+        margin: 12px 0;
+        padding: 12px 13px;
+        background: #0c1929;
+        border: 1px solid #2a415c;
+        border-radius: 7px;
+      }
+      .trace-title {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+      }
+      .trace-box .steps {
+        margin: 0;
+      }
+      .subtabs {
+        display: flex;
+        gap: 5px;
+        flex-wrap: wrap;
+        margin: 0 0 14px;
+        border-bottom: 1px solid var(--line);
+        padding-bottom: 8px;
+      }
+      .subtabs button {
+        background: transparent;
+        border-color: transparent;
+        color: var(--muted);
+        min-height: 33px;
+      }
+      .subtabs button[aria-pressed='true'] {
+        border-color: #3b5979;
+        background: #1a304b;
+        color: var(--accent);
+      }
+      .pager {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        margin: 10px 0;
+        font-size: 12px;
+        color: var(--muted);
+      }
+      .pager button {
+        min-height: 32px;
+        padding: 5px 11px;
+        font-size: 12px;
+      }
+      .trace-rows tbody tr[data-selected='true'] {
+        background: #203850;
+      }
+      .metric-grid-2 {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 13px;
+      }
+      .definition {
+        margin: 0;
+        display: grid;
+        gap: 0;
+      }
+      .definition div {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 14px;
+        border-bottom: 1px solid #293f56;
+        padding: 10px 0;
+      }
+      .definition div:last-child {
+        border: 0;
+      }
+      .definition dt {
+        color: var(--dim);
+        font-size: 13px;
+      }
+      .definition dd {
+        margin: 0;
+        color: var(--text);
+        font-weight: 550;
+        text-align: right;
+        overflow-wrap: anywhere;
+      }
+      .panel-data.stale dd {
+        color: #abbccf;
+      }
+      .resource-bar {
+        height: 6px;
+        background: #2b3e55;
+        border-radius: 4px;
+        overflow: hidden;
+        margin: 7px 0;
+      }
+      .resource-bar > span {
+        display: block;
+        height: 100%;
+        background: var(--accent);
+        border-radius: 4px;
+      }
+      .resource-group {
+        display: grid;
+        gap: 12px;
+      }
+      .resource-group .small {
+        color: var(--dim);
+      }
+      .resource-note {
+        font-size: 12px;
+        color: var(--muted);
+        padding-top: 11px;
+        border-top: 1px solid #293f56;
+      }
+      .alert-band {
+        background: #342919;
+        color: var(--amber);
+        border: 1px solid #71542e;
+        border-radius: 7px;
+        padding: 9px 12px;
+        font-size: 12px;
+      }
+      .alert-band.danger {
+        background: #3a2630;
+        border-color: #865064;
+        color: var(--red);
+      }
+      .gateway-frame {
+        max-width: 1100px;
+        margin: auto;
+        padding: 25px 25px 36px;
+        display: grid;
+        gap: 16px;
+      }
+      .gateway-toolbar {
+        display: flex;
+        justify-content: space-between;
+        gap: 15px;
+        align-items: center;
+      }
+      .gateway-heading h1 {
+        font-size: 23px;
+        white-space: nowrap;
+      }
+      .gateway-top {
+        display: grid;
+        grid-template-columns: 1.08fr 1fr;
+        gap: 13px;
+      }
+      .gateway-link-details .node {
+        border: 0;
+        border-radius: 0;
+        padding: 0;
+        background: transparent;
+      }
+      .gw-hops {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 8px;
+        margin-top: 16px;
+      }
+      .hop-stat {
+        padding: 9px 10px;
+        background: #142437;
+        border-radius: 6px;
+        min-width: 0;
+      }
+      .hop-stat b {
+        display: block;
+        color: var(--text);
+        font-size: 13px;
+        margin-top: 4px;
+        overflow-wrap: anywhere;
+      }
+      .hop-stat .sub {
+        font-size: 11px;
+      }
+      .gateway-frame .card {
+        padding: 15px 16px;
+      }
+      .gateway-frame .metric-grid-2 {
+        align-items: start;
+      }
+      .gateway-frame .log-table th,
+      .gateway-frame .log-table td {
+        padding: 8px 6px;
+      }
+      .net-form {
+        display: grid;
+        gap: 10px;
+      }
+      .net-form .row > input {
+        flex: 1;
+        min-width: 0;
+      }
+      .net-form label {
+        display: grid;
+        gap: 5px;
+        font-size: 12px;
+        color: var(--muted);
+      }
+      .net-form output {
+        display: block;
+        min-height: 18px;
+        color: var(--dim);
+        font-size: 12px;
+      }
+      .net-form button {
+        align-self: start;
+      }
+      .gateway-frame .link-panel {
+        display: grid;
+        gap: 7px;
+      }
+      .gateway-frame .link-panel .metric-value {
+        font-size: 22px;
+      }
+      .gateway-frame .link-panel .metrics {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        margin-top: 0;
+      }
+      .small-note {
+        font-size: 12px;
+        color: var(--muted);
+        line-height: 1.45;
+      }
+      .panel-frame {
+        max-width: 880px;
+        margin: auto;
+        padding: 26px 21px 42px;
+        display: grid;
+        gap: 18px;
+      }
+      .panel-frame .page-heading {
+        margin: 0;
+      }
+      .panel-layout {
+        display: grid;
+        grid-template-columns: minmax(0, 516px) minmax(0, 1fr);
+        gap: 16px;
+        align-items: start;
+      }
+      .tft-shell {
+        background: #040b12;
+        border: 1px solid #3b536a;
+        border-radius: 13px;
+        padding: 12px;
+        width: 100%;
+        max-width: 506px;
+        justify-self: center;
+      }
+      .tft-sizing {
+        position: relative;
+        width: 100%;
+        max-width: 480px;
+        aspect-ratio: 3 / 2;
+        overflow: hidden;
+        background: #081322;
+        outline: 1px solid #2b4258;
+      }
+      .tft {
+        --tft-bg: #081322;
+        --tft-surface: #122239;
+        --tft-line: #34516e;
+        --tft-text: #f1f7ff;
+        --tft-secondary: #afc5de;
+        --tft-accent: #4ce8cd;
+        --tft-blue: #76c2ff;
+        background: var(--tft-bg);
+        color: var(--tft-text);
+        width: 480px;
+        height: 320px;
+        position: absolute;
+        left: 0;
+        top: 0;
+        transform-origin: top left;
+        font-size: 13px;
+        padding: 10px 12px 7px;
+        display: grid;
+        grid-template-rows: 33px minmax(0, 1fr) 40px;
+        gap: 5px;
+        overflow: hidden;
+        --muted: var(--tft-secondary);
+        --line: var(--tft-line);
+      }
+      .tft[data-theme='light'] {
+        color-scheme: light;
+        --tft-bg: #e9f0f7;
+        --tft-surface: #fff;
+        --tft-line: #b0c6d5;
+        --tft-text: #10243c;
+        --tft-secondary: #485e73;
+        --tft-accent: #007c72;
+        --tft-blue: #0968bf;
+      }
+      .tft-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        border-bottom: 1px solid var(--tft-line);
+        padding-bottom: 5px;
+      }
+      .tft-brand {
+        font-size: 19px;
+        font-weight: 680;
+        line-height: 1;
+        color: var(--tft-text);
+      }
+      .tft-brand span {
+        color: var(--tft-accent);
+      }
+      .tft-header-right {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        font-size: 12px;
+        color: var(--tft-secondary);
+      }
+      .tft-header-right i {
+        font-style: normal;
+        white-space: nowrap;
+      }
+      .tft .tft-nav {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        gap: 5px;
+        border-top: 1px solid var(--tft-line);
+        padding-top: 5px;
+      }
+      .tft button {
+        background: var(--tft-surface);
+        color: var(--tft-text);
+        border: 1px solid var(--tft-line);
+        border-radius: 5px;
+        font-size: 13px;
+        padding: 3px 6px;
+        min-height: 34px;
+        white-space: nowrap;
+        line-height: 1.3;
+      }
+      .tft button:hover:not(:disabled) {
+        border-color: var(--tft-blue);
+        background: var(--tft-surface);
+      }
+      .tft button[aria-pressed='true'] {
+        background: #153e44;
+        color: var(--tft-accent);
+        border-color: #317a78;
+      }
+      .tft[data-theme='light'] button[aria-pressed='true'] {
+        background: #d6f3ef;
+        border-color: #48998c;
+        color: var(--tft-accent);
+      }
+      .tft .tft-nav button {
+        min-height: 35px;
+        font-weight: 650;
+        color: var(--tft-secondary);
+      }
+      .tft .tft-nav button[aria-pressed='true'] {
+        color: var(--tft-accent);
+      }
+      .tft-page {
+        overflow: hidden;
+        display: grid;
+        min-height: 0;
+        gap: 8px;
+      }
+      .tft-box {
+        background: var(--tft-surface);
+        border-radius: 6px;
+        border: 1px solid var(--tft-line);
+        padding: 7px 9px;
+        min-width: 0;
+      }
+      .tft-box .tft-label {
+        font-size: 12px;
+        color: var(--tft-secondary);
+        line-height: 1.3;
+      }
+      .tft-number {
+        font-size: 24px;
+        font-weight: 650;
+        line-height: 1.28;
+        letter-spacing: -0.5px;
+        white-space: nowrap;
+      }
+      .tft-number small {
+        font-size: 12px;
+        color: var(--tft-secondary);
+        font-weight: 500;
+      }
+      .tft-monitor {
+        grid-template-rows: 66px minmax(0, 1fr) 38px;
+      }
+      .tft-topline {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 6px;
+      }
+      .tft-motion {
+        display: grid;
+        grid-template-columns: repeat(2, 1fr);
+        gap: 6px;
+      }
+      .tft-metric {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 7px;
+        font-size: 12px;
+        line-height: 1.5;
+        white-space: nowrap;
+        margin-top: 3px;
+      }
+      .tft-metric b {
+        font:
+          600 13px ui-monospace,
+          monospace;
+        color: var(--tft-text);
+      }
+      .tft-footerstat {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-size: 11px;
+        color: var(--tft-secondary);
+        gap: 7px;
+      }
+      .tft-lights {
+        grid-template-columns: 157px 1fr;
+        grid-template-rows: 1fr auto;
+        gap: 8px;
+      }
+      .tft-lights .matrix {
+        width: 102px;
+        margin: 5px auto 8px;
+        gap: 4px;
+      }
+      .tft-lights .matrix-column {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+      }
+      .tft-controls {
+        display: grid;
+        align-content: start;
+        gap: 7px;
+      }
+      .tft-modes {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 5px;
+      }
+      .tft-bright {
+        display: grid;
+        grid-template-columns: 44px 1fr 44px;
+        align-items: center;
+        gap: 6px;
+      }
+      .tft-bright > div {
+        text-align: center;
+      }
+      .tft-bright .value {
+        font-size: 20px;
+        font-weight: 650;
+      }
+      .tft-bright button {
+        height: 35px;
+        font-size: 20px;
+        min-height: 34px;
+      }
+      .tft-themes {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 6px;
+      }
+      .tft-lights .tft-knob {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 5px;
+        grid-column: 1 / -1;
+      }
+      .tft-knob button {
+        min-height: 29px;
+      }
+      .tft-clock {
+        grid-template-rows: 91px 1fr;
+        gap: 7px;
+      }
+      .tft-clock-main {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 10px 14px;
+      }
+      .tft-clock-main b {
+        font:
+          700 32px ui-monospace,
+          monospace;
+        line-height: 1.1;
+      }
+      .tft-clock-main .tft-label {
+        margin-top: 6px;
+      }
+      .tft-clock-rest {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 8px;
+      }
+      .tft-clock-rest button {
+        min-height: 32px;
+        margin-top: 6px;
+      }
+      .tft-clock-rest input {
+        font-size: 14px;
+        min-height: 34px;
+        margin-top: 5px;
+        width: 100%;
+        background: var(--tft-bg);
+        color: var(--tft-text);
+        border: 1px solid var(--tft-line);
+        border-radius: 5px;
+        padding: 3px 6px;
+      }
+      .tft-comm {
+        grid-template-rows: auto auto 1fr;
+        gap: 6px;
+      }
+      .tft-comm .tft-links {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 6px;
+      }
+      .tft-link-label {
+        font-weight: 650;
+        font-size: 14px;
+        margin-top: 5px;
+        white-space: nowrap;
+      }
+      .tft-comm .tft-stats {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 6px;
+      }
+      .tft-comm .tft-stats .tft-number {
+        font-size: 18px;
+      }
+      .tft-log {
+        font:
+          12px/1.4 ui-monospace,
+          monospace;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .tft-log-list {
+        display: grid;
+        gap: 3px;
+        overflow: hidden;
+      }
+      .tft [data-tft-state='green'] {
+        color: var(--tft-accent);
+      }
+      .tft [data-tft-state='warn'] {
+        color: #ffbd67;
+      }
+      .tft [data-tft-state='bad'] {
+        color: #ff9ba0;
+      }
+      .tft[data-theme='light'] [data-tft-state='warn'] {
+        color: #9c5500;
+      }
+      .tft[data-theme='light'] [data-tft-state='bad'] {
+        color: #b7262c;
+      }
+      .tft .badge {
+        font-size: 11px;
+      }
+      .tft .calibration-box {
+        position: absolute;
+        inset: 49px 12px 51px;
+        background: var(--tft-bg);
+        z-index: 3;
+        border: 1px solid var(--tft-line);
+        border-radius: 6px;
+        display: grid;
+        place-items: center;
+        text-align: center;
+        gap: 8px;
+        padding: 12px;
+      }
+      .cal-target {
+        width: 45px;
+        height: 45px;
+        border-radius: 50% !important;
+        color: var(--tft-accent) !important;
+        border: 2px solid var(--tft-accent) !important;
+        font-size: 22px !important;
+        position: absolute;
+        transform: translate(-50%, -50%);
+      }
+      .tft .cal-cancel {
+        align-self: end;
+      }
+      .tft-cal-head {
+        align-self: start;
+        font-size: 13px;
+      }
+      .panel-side {
+        display: grid;
+        gap: 13px;
+      }
+      .panel-side .card {
+        padding: 13px;
+      }
+      .panel-side .card-head {
+        margin-bottom: 10px;
+      }
+      .key-grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 8px;
+      }
+      .key-grid button {
+        font-size: 12px;
+        line-height: 1.5;
+        padding: 7px 8px;
+        white-space: normal;
+        min-height: 52px;
+        text-align: left;
+      }
+      .key-grid button strong {
+        display: block;
+        font-size: 13px;
+        color: var(--accent);
+        font-family: ui-monospace, monospace;
+      }
+      .key-grid button small {
+        font-size: 11px;
+        color: var(--dim);
+      }
+      .key-explain {
+        color: var(--muted);
+        font-size: 12px;
+        margin-top: 10px;
+        line-height: 1.6;
+      }
+      .panel-hint {
+        font-size: 12px;
+        color: var(--muted);
+        text-align: center;
+        margin-top: 10px;
+      }
+      .board-panel-meta {
+        display: grid;
+        grid-template-columns: repeat(2, 1fr);
+        gap: 8px;
+        font-size: 12px;
+      }
+      .board-panel-meta b {
+        display: block;
+        margin-top: 3px;
+        color: var(--text);
+        font-weight: 650;
+        font-size: 14px;
+      }
+      .board-panel-meta span {
+        color: var(--dim);
+      }
+      .log-caption {
+        font-size: 12px;
+        color: var(--muted);
+        line-height: 1.5;
+        margin-bottom: 10px;
+      }
+      .download-note {
+        font-size: 12px;
+        color: var(--dim);
+        min-height: 20px;
+        margin: 7px 0;
+      }
+      .replay-summary {
+        display: flex;
+        gap: 16px;
+        flex-wrap: wrap;
+        font-size: 12px;
+        padding: 9px 11px;
+        background: #142437;
+        border-radius: 7px;
+        margin-bottom: 12px;
+      }
+      .replay-summary b {
+        color: var(--text);
+        margin-left: 4px;
+      }
+      .replay-summary .sub {
+        color: var(--dim);
+      }
+      .replay-table td {
+        max-width: 210px;
+        overflow-wrap: anywhere;
+      }
+      .replay-table .action-cell {
+        white-space: normal;
+        font-weight: 570;
+      }
+      .raw-io {
+        font-size: 11px;
+        color: var(--dim);
+        overflow-wrap: anywhere;
+        line-height: 1.65;
+        max-height: 125px;
+        overflow: auto;
+      }
+      @media (max-width: 1150px) {
+        .server-frame {
+          grid-template-columns: 188px minmax(0, 1fr);
+        }
+        .sidebar {
+          padding: 18px 10px;
+        }
+        .topology {
+          grid-template-columns: minmax(110px, 1fr) 88px minmax(110px, 1fr) 88px minmax(110px, 1fr);
+          gap: 6px;
+        }
+        .node {
+          padding: 9px 8px;
+          gap: 7px;
+        }
+        .node .node-chip {
+          width: 28px;
+          height: 30px;
+          font-size: 11px;
+        }
+        .node-name {
+          font-size: 12px;
+        }
+        .link .sub {
+          font-size: 11px;
+        }
+        .overview-grid {
+          grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
+        }
+        .switches {
+          gap: 6px;
+        }
+      }
+      @media (max-width: 880px) {
+        .topbar {
+          padding: 10px 17px;
+          flex-wrap: wrap;
+          justify-content: space-between;
+          gap: 10px;
+        }
+        .topbar .view-tabs {
+          order: 3;
+          width: 100%;
+          justify-content: space-between;
+        }
+        .topbar .view-tabs button {
+          flex: 1;
+          padding: 8px 9px;
+          font-size: 13px;
+        }
+        .scenario {
+          padding: 9px 17px;
+          display: grid;
+          gap: 8px;
+        }
+        .scenario-heading span {
+          display: none;
+        }
+        .switches {
+          gap: 7px;
+        }
+        .server-frame {
+          display: block;
+        }
+        .sidebar {
+          min-height: auto;
+          position: static;
+          border: 0;
+          border-bottom: 1px solid var(--line);
+          padding: 10px 15px;
+          display: flex;
+          align-items: center;
+          gap: 12px;
+          flex-wrap: wrap;
+        }
+        .sidebar .section-label,
+        .sidebar .sidebar-end {
+          display: none;
+        }
+        .sidebar .device-choice {
+          margin: 0;
+          padding: 6px 8px;
+        }
+        .sidebar nav {
+          display: flex;
+          gap: 4px;
+          flex-wrap: wrap;
+        }
+        .sidebar nav button {
+          padding: 7px 9px;
+          font-size: 12px;
+          min-height: 34px;
+        }
+        .sidebar nav button span:last-child {
+          display: none;
+        }
+        .workspace {
+          padding: 20px 17px;
+        }
+        .page-heading {
+          align-items: start;
+        }
+        .overview-grid {
+          grid-template-columns: 1.2fr 1fr;
+        }
+        .panel-layout {
+          grid-template-columns: 1fr;
+          justify-items: stretch;
+        }
+        .panel-side {
+          grid-template-columns: 1fr 1fr;
+        }
+        .tft-shell {
+          max-width: 506px;
+        }
+        .panel-frame {
+          max-width: 620px;
+        }
+        .gateway-frame {
+          padding: 20px 17px;
+        }
+        .panel-frame {
+          padding: 20px 17px;
+        }
+      }
+      @media (max-width: 650px) {
+        .brand {
+          font-size: 16px;
+        }
+        .brand-mark {
+          width: 28px;
+          height: 28px;
+        }
+        .demo-tag {
+          font-size: 11px;
+        }
+        .topbar .view-tabs button {
+          font-size: 12px;
+          padding: 8px 5px;
+        }
+        .scenario .switch {
+          font-size: 12px;
+        }
+        .scenario .switches {
+          gap: 5px;
+        }
+        .scenario .switch {
+          padding: 5px 8px;
+        }
+        .scenario button {
+          min-height: 34px;
+        }
+        .sidebar {
+          display: grid;
+          gap: 7px;
+        }
+        .sidebar .device-choice {
+          width: fit-content;
+        }
+        .sidebar nav {
+          display: grid;
+          grid-template-columns: repeat(4, 1fr);
+          width: 100%;
+          gap: 4px;
+        }
+        .sidebar nav button {
+          justify-content: center;
+          padding: 7px 5px;
+          white-space: nowrap;
+        }
+        .page-heading {
+          display: grid;
+          justify-items: start;
+          gap: 9px;
+          margin-bottom: 15px;
+        }
+        .heading-badges {
+          justify-content: flex-start;
+        }
+        .page-heading h1 {
+          font-size: 23px;
+        }
+        .topology {
+          grid-template-columns: 1fr;
+          gap: 6px;
+        }
+        .node {
+          padding: 8px 9px;
+        }
+        .node .node-chip {
+          width: 32px;
+          height: 32px;
+        }
+        .link {
+          grid-template-columns: minmax(0, 1fr) 105px minmax(0, 1fr);
+          align-items: center;
+          gap: 7px;
+          justify-items: end;
+          padding: 2px 15px;
+        }
+        .link-label {
+          justify-self: start;
+        }
+        .link-line {
+          width: 100%;
+        }
+        .link .sub {
+          justify-self: start;
+        }
+        .metrics {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+          gap: 8px;
+        }
+        .metric {
+          padding: 9px 10px;
+        }
+        .metric-value {
+          font-size: 23px;
+        }
+        .overview-grid,
+        .metric-grid-2,
+        .gateway-top {
+          grid-template-columns: 1fr;
+        }
+        .overview-grid > .card {
+          height: auto;
+        }
+        .card {
+          padding: 13px 12px;
+        }
+        .card-head {
+          margin-bottom: 11px;
+        }
+        .sensor-mini {
+          gap: 8px;
+        }
+        .sensor-mini .vector-label {
+          font-size: 11px;
+        }
+        .vector-axis b {
+          font-size: 12px;
+        }
+        .gateway-toolbar {
+          align-items: start;
+          flex-wrap: wrap;
+        }
+        .gateway-frame .definition dd {
+          font-size: 13px;
+        }
+        .gateway-frame .metric-grid-2 {
+          grid-template-columns: 1fr;
+        }
+        .panel-frame .page-heading {
+          display: grid;
+        }
+        .panel-side {
+          grid-template-columns: 1fr;
+        }
+        .panel-frame {
+          gap: 12px;
+        }
+        .tft-shell {
+          padding: 9px;
+        }
+        .log-toolbar input:not([type='file']),
+        .log-toolbar select {
+          font-size: 16px;
+          min-height: 40px;
+        }
+        .log-toolbar input {
+          width: 168px;
+        }
+        .net-form input:not([type='file']) {
+          font-size: 16px;
+        }
+        .log-table {
+          min-width: 650px;
+        }
+        .log-card .table-wrap {
+          border-bottom: 1px solid #293f56;
+        }
+        .replay-summary {
+          gap: 9px;
+        }
+        .replay-table {
+          min-width: 730px;
+        }
+        .gateway-frame .link-panel .metric-value {
+          font-size: 20px;
+        }
+        .chart {
+          height: 145px;
+        }
+      }
+      .step.history::before {
+        background: #516983;
+      }
+      .command-body .micro-msg:empty {
+        display: none;
+      }
+      .server-frame .heading-badges [data-badge='serverReach'].green {
+        display: none;
+      }
+      .server-frame .card,
+      .sidebar .device-choice {
+        border-color: transparent;
+      }
+      .server-frame .node .node-chip,
+      .device-icon {
+        color: var(--dim);
+        border: 0;
+        background: #20334b;
+      }
+      .server-frame .topology + .connection-note:not(.warn) {
+        display: none;
+      }
+      @media (max-width: 650px) {
+        .sidebar > div:first-child,
+        .workspace .page-heading .path,
+        .workspace .heading-badges .badge.green {
+          display: none;
+        }
+        .scenario,
+        .sidebar {
+          padding: 7px 12px;
+        }
+        .scenario-heading strong {
+          font-size: 12px;
+        }
+        .scenario-heading span {
+          display: block;
+          font-size: 11px;
+        }
+        .scenario .switches {
+          display: grid;
+          grid-template-columns: repeat(3, minmax(0, 1fr)) auto;
+          gap: 4px;
+        }
+        .scenario .switch {
+          gap: 5px;
+          justify-content: center;
+          padding: 5px;
+        }
+        .scenario .switch .switch-track {
+          display: none;
+        }
+        .scenario .switch[aria-pressed='true']:not(.state-wait) {
+          color: var(--green);
+        }
+        .scenario .switch[data-act='crc'] span {
+          display: none;
+        }
+        .scenario .switch[data-act='crc']::after {
+          content: '注入 CRC';
+        }
+        .workspace {
+          padding: 14px 12px;
+        }
+        .workspace .page-heading {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          flex-wrap: wrap;
+          margin-bottom: 11px;
+        }
+        .workspace .page-heading h1 {
+          font-size: 19px;
+        }
+        .workspace .heading-badges {
+          gap: 5px;
+        }
+        .server-frame .topology .node > div:last-child {
+          display: grid;
+          grid-template-columns: 1fr auto;
+          align-items: center;
+          flex: 1;
+        }
+        .server-frame .node-meta {
+          grid-column: 2;
+          grid-row: 1 / span 2;
+          margin: 0;
+        }
+        .server-frame .topology .node {
+          padding: 6px 8px;
+        }
+        .topology .link {
+          grid-template-columns: 1fr minmax(36px, 1.4fr) 1fr;
+          gap: 10px;
+        }
+        .server-frame .topology .node-name,
+        .link-label,
+        .link .sub {
+          font-size: 12px;
+        }
+        .server-frame .topology .link .sub {
+          justify-self: end;
+        }
+        .topology {
+          gap: 3px;
+        }
+      }
+      @media (max-width: 374px) {
+        .scenario .switch {
+          gap: 3px;
+          font-size: 11px;
+          padding: 4px 2px;
+        }
+        .topology .link {
+          padding: 2px 6px;
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        *,
+        *::after,
+        *::before {
+          animation: none !important;
+          transition: none !important;
+          scroll-behavior: auto !important;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">◈</span
+        ><span class="brand-type">Gienah<strong>OS</strong></span>
+      </div>
+      <nav class="view-tabs" aria-label="三端预览">
+        <button data-view="server" aria-pressed="true">Server 控制台</button>
+        <button data-view="gateway" aria-pressed="false">ESP8266 Web</button>
+        <button data-view="panel" aria-pressed="false">STM32 屏幕</button>
+      </nav>
+      <span class="demo-tag"><i aria-hidden="true"></i>交互原型 · 模拟数据</span>
+    </header>
+    <section class="scenario" aria-label="链路故障模拟">
+      <div class="scenario-heading"><strong>现场链路模拟</strong><span>点击切换连接或注入一次错误</span></div>
+      <div class="switches">
+        <button class="switch" data-toggle="uart" aria-pressed="true">
+          <span class="switch-track" aria-hidden="true"></span>UART <span data-value="simUart">连接</span>
+        </button>
+        <button class="switch" data-toggle="wifi" aria-pressed="true">
+          <span class="switch-track" aria-hidden="true"></span>Wi-Fi <span data-value="simWifi">连接</span>
+        </button>
+        <button class="switch" data-toggle="mqtt" aria-pressed="true">
+          <span class="switch-track" aria-hidden="true"></span>MQTT <span data-value="simMqtt">连接</span>
+        </button>
+        <button class="switch" data-act="crc" aria-label="注入 CRC 错误" title="模拟一次错误帧">
+          <span>注入 CRC 错误</span>
+        </button>
+      </div>
+    </section>
+    <main id="view"></main>
+    <div class="sr-only" id="live" role="status" aria-live="polite"></div>
+    <script>
+      'use strict';
+      const view = document.getElementById('view');
+      const pages = { overview: '设备总览', sensor: '监测指标', link: '通信诊断', logs: '通信日志' };
+      const panelPages = { monitor: '监测', lights: '外设', clock: '时间', comm: '通信' };
+      const labels = {
+        server: 'Server',
+        gateway: 'ESP8266',
+        panel: 'STM32',
+        uart: 'UART',
+        wifi: 'Wi-Fi',
+        mqtt: 'MQTT',
+        local: '面板',
+      };
+      const trendLabels = {
+        temp: {
+          title: '板上温度趋势',
+          unit: '°C',
+          series: ['MCU 温度', 'MPU6050 温度'],
+          keys: ['mcu', 'mpu'],
+          floor: 20,
+          ceil: 45,
+        },
+        light: { title: '环境光照趋势', unit: '%', series: ['光照强度'], keys: ['light'], floor: 0, ceil: 100 },
+        rtt: {
+          title: 'UART 往返延迟',
+          unit: 'ms',
+          series: ['PING/SAMPLE RTT'],
+          keys: ['rtt'],
+          floor: 0,
+          ceil: 30,
+        },
+      };
+      let activeView = 'server',
+        activePage = 'overview',
+        activePanelPage = 'monitor',
+        activeLogMode = 'live';
+      let activeTrend = 'temp';
+      const filters = { level: 'all', source: 'all', query: '', page: 1 };
+      const replayFilters = { seq: '', scope: 'all', source: 'all', page: 1 };
+      let replay = { name: '', rows: [], ignored: 0, invalid: 0, selected: null };
+      let resizeObserver = null,
+        logRevision = 0,
+        lastRenderedRevision = -1;
+      let touchDisabled = false,
+        calibrationStep = -1;
+      const startMs = Date.now(),
+        historicSeconds = 60;
+      const bootPanel = '0x1030A21B',
+        bootGateway = '0x8266007C';
+      const state = {
+        uart: true,
+        wifi: true,
+        mqttWanted: true,
+        mqtt: true,
+        uartReady: true,
+        uptime: 3607,
+        gatewayUp: 1218,
+        actual: 42,
+        mode: 'pattern',
+        running: true,
+        theme: 'dark',
+        knob: true,
+        ds0Mode: '慢闪',
+        sos: false,
+        muted: false,
+        crc: 1,
+        retries: 2,
+        rxFrames: 18422,
+        txFrames: 14381,
+        rxBytes: 2210648,
+        txBytes: 805336,
+        overflow: 0,
+        rtt: 12,
+        duplicates: 1,
+        rxQueue: 3,
+        logDrops: 0,
+        disconnects: 0,
+        sampleSeq: 1268,
+        lastLocalAt: Date.now(),
+        lastGatewayAt: Date.now(),
+        lastServerAt: Date.now(),
+        lastGatewayContact: Date.now(),
+        local: null,
+        gatewaySample: null,
+        serverSample: null,
+        gateNet: null,
+        history: [],
+        gatewayHistory: [],
+        localHistory: [],
+        logs: [],
+        commands: [],
+        commandCounter: 6,
+        pending: null,
+        desired: { server: 60, gateway: 60 },
+        lastCommand: { server: null, gateway: null },
+        feedback: { server: '', gateway: '', panel: '' },
+        rtcOffset: 0,
+        alarm: '07:30',
+        alarmEnabled: false,
+        keyCount: 72,
+        calibrated: true,
+        network: { ssid: 'Gienah-Lab', host: '192.168.1.10', port: 1883, ip: '192.168.1.105' },
+        reconnectTimer: null,
+      };
+      function esc(s) {
+        return String(s).replace(
+          /[&<>"']/g,
+          (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c],
+        );
+      }
+      function toNumber(value, fallback = 0) {
+        const n = Number(value);
+        return Number.isFinite(n) ? n : fallback;
+      }
+      function clamp(n, min, max) {
+        return Math.max(min, Math.min(max, n));
+      }
+      function round(n, d = 1) {
+        return Number(n.toFixed(d));
+      }
+      function time(t = Date.now()) {
+        return new Date(t).toLocaleTimeString('zh-CN', { hour12: false });
+      }
+      function shortAge(t) {
+        const s = Math.max(0, Math.floor((Date.now() - t) / 1000));
+        return s > 59 ? `${Math.floor(s / 60)} 分钟前` : `${s} 秒前`;
+      }
+      function uptime(seconds) {
+        return `${Math.floor(seconds / 3600)
+          .toString()
+          .padStart(2, '0')}:${Math.floor((seconds % 3600) / 60)
+          .toString()
+          .padStart(2, '0')}:${(seconds % 60).toString().padStart(2, '0')}`;
+      }
+      function nfmt(n) {
+        return n.toLocaleString('en-US');
+      }
+      function size(n) {
+        return n >= 1048576 ? `${(n / 1048576).toFixed(2)} MiB` : `${(n / 1024).toFixed(1)} KiB`;
+      }
+      function sampleAt(t, seq) {
+        const k = (t - startMs) / 1000;
+        return {
+          t,
+          seq,
+          light: clamp(Math.round(68 + 13 * Math.sin(k / 15) + 5 * Math.cos(k / 4.5)), 0, 100),
+          mcu: round(37.6 + 0.8 * Math.sin(k / 21) + 0.2 * Math.cos(k / 5)),
+          mpu: round(29.1 + 0.5 * Math.sin(k / 16) + 0.12 * Math.cos(k / 2)),
+          ax: round(0.012 + 0.008 * Math.sin(k / 4), 3),
+          ay: round(-0.006 + 0.006 * Math.cos(k / 5), 3),
+          az: round(1.001 + 0.009 * Math.cos(k / 5), 3),
+          gx: round(0.07 + 0.12 * Math.sin(k / 4), 2),
+          gy: round(-0.18 + 0.16 * Math.cos(k / 4), 2),
+          gz: round(0.04 + 0.11 * Math.sin(k / 3), 2),
+          heap: Math.round(4054 + 180 * Math.sin(k / 25)),
+          tasks: 8,
+          wd: true,
+          brightness: state.actual,
+          mode: state.mode,
+          sos: state.sos,
+          muted: state.muted,
+          rtt: state.rtt,
+        };
+      }
+      function snapshot(s) {
+        return { ...s };
+      }
+      function cloudReachable() {
+        return state.wifi && state.mqtt;
+      }
+      function endpointSample(endpoint) {
+        return endpoint === 'panel'
+          ? state.local
+          : endpoint === 'gateway'
+            ? state.gatewaySample
+            : state.serverSample;
+      }
+      function endpointAvailable(endpoint) {
+        return (
+          endpoint === 'panel' ||
+          (endpoint === 'gateway' ? state.uartReady : state.uartReady && cloudReachable())
+        );
+      }
+      function endpointAge(endpoint) {
+        return endpoint === 'panel'
+          ? state.lastLocalAt
+          : endpoint === 'gateway'
+            ? state.lastGatewayAt
+            : state.lastServerAt;
+      }
+      function isStale(endpoint) {
+        return (
+          endpoint !== 'panel' && (!endpointAvailable(endpoint) || Date.now() - endpointAge(endpoint) > 3500)
+        );
+      }
+      function endpointActual(endpoint) {
+        const data = endpointSample(endpoint);
+        return data ? data.brightness : null;
+      }
+      function log(level, source, target, kind, message, commandId = '', seq = null, when = Date.now()) {
+        const row = {
+          id: ++state.logSequence,
+          at: when,
+          level,
+          source,
+          target,
+          kind,
+          message,
+          commandId,
+          seq,
+          seen: new Set([source]),
+        };
+        state.logs.push(row);
+        if (state.logs.length > 320) {
+          state.logs.shift();
+          state.logDrops++;
+        }
+        if (state.uartReady && source === 'panel') row.seen.add('gateway');
+        if (cloudReachable() && row.seen.has('gateway')) row.seen.add('server');
+        if (source === 'server' && target === 'gateway' && cloudReachable()) row.seen.add('gateway');
+        logRevision++;
+        return row;
+      }
+      function syncLogs() {
+        let changed = false;
+        for (const row of state.logs) {
+          if (state.uartReady && row.seen.has('panel') && !row.seen.has('gateway')) {
+            row.seen.add('gateway');
+            changed = true;
+          }
+          if (cloudReachable() && row.seen.has('gateway') && !row.seen.has('server')) {
+            row.seen.add('server');
+            changed = true;
+          }
+        }
+        if (changed) logRevision++;
+      }
+      function publishSample(addHistory = true) {
+        state.local.brightness = state.actual;
+        state.local.mode = state.mode;
+        state.local.sos = state.sos;
+        state.local.muted = state.muted;
+        if (state.uartReady) {
+          state.gatewaySample = snapshot(state.local);
+          state.lastGatewayAt = state.local.t;
+        }
+        if (cloudReachable()) {
+          state.gateNet = {
+            uartReady: state.uartReady,
+            crc: state.crc,
+            retries: state.retries,
+            rtt: state.rtt,
+            rxFrames: state.rxFrames,
+            txFrames: state.txFrames,
+            rxBytes: state.rxBytes,
+            txBytes: state.txBytes,
+            overflow: state.overflow,
+            duplicates: state.duplicates,
+            rxQueue: state.rxQueue,
+            disconnects: state.disconnects,
+          };
+          state.lastGatewayContact = Date.now();
+          if (state.uartReady && state.gatewaySample) {
+            state.serverSample = snapshot(state.gatewaySample);
+            state.lastServerAt = state.gatewaySample.t;
+          }
+        }
+        if (addHistory) {
+          state.localHistory.push(snapshot(state.local));
+          state.gatewayHistory.push(state.uartReady ? snapshot(state.gatewaySample) : null);
+          state.history.push(cloudReachable() && state.uartReady ? snapshot(state.serverSample) : null);
+          [state.localHistory, state.gatewayHistory, state.history].forEach((history) => {
+            if (history.length > historicSeconds + 1) history.shift();
+          });
+        }
+      }
+      function announce(message) {
+        document.getElementById('live').textContent = message;
+      }
+      function feedback(endpoint, message) {
+        state.feedback[endpoint] = message;
+        announce(message);
+        paint();
+      }
+      function commandId() {
+        return `CMD-${(++state.commandCounter).toString().padStart(4, '0')}`;
+      }
+      function recordCommand(source, target) {
+        const item = {
+          id: commandId(),
+          source,
+          target,
+          created: Date.now(),
+          phase: 0,
+          failedAt: null,
+          status: 'pending',
+          message: '等待发送',
+          gatewaySeen: source === 'gateway',
+          applied: false,
+          serverObserved: false,
+          seq: null,
+        };
+        state.commands.push(item);
+        if (state.commands.length > 100) state.commands.shift();
+        state.lastCommand[source] = item;
+        state.pending = item;
+        state.feedback[source] = '';
+        announce(item.id + ' 正在提交');
+        return item;
+      }
+      function failCommand(cmd, message, failedAt, uncertain = false) {
+        cmd.status = uncertain ? 'unknown' : 'failed';
+        cmd.failedAt = failedAt;
+        cmd.message = message;
+        state.pending = null;
+        log('warn', cmd.source, cmd.source, 'COMMAND', message, cmd.id, cmd.seq);
+        announce(cmd.id + ' ' + message);
+        paint();
+      }
+      function finishCommand(cmd) {
+        cmd.phase = 4;
+        cmd.status = 'done';
+        cmd.message = `已确认实际亮度 ${cmd.target}%`;
+        cmd.finished = Date.now();
+        state.pending = null;
+        log('info', cmd.source, cmd.source, 'COMMAND', '执行结果已确认', cmd.id, cmd.seq);
+        announce(cmd.id + ' ' + cmd.message);
+        paint();
+      }
+      function requestBrightness(source) {
+        if (source === 'gateway' && !state.wifi) {
+          feedback(source, 'Wi-Fi 已断开，浏览器无法连接网关');
+          return;
+        }
+        if (!endpointAvailable(source)) {
+          feedback(
+            source,
+            source === 'server' && !cloudReachable()
+              ? '网关不可达，暂不可下发亮度'
+              : 'UART 未就绪，暂不可远程设置亮度',
+          );
+          return;
+        }
+        if (state.pending) {
+          feedback(source, '仍有命令等待结果，请稍候。');
+          return;
+        }
+        const target = clamp(Math.round(state.desired[source]), 0, 100),
+          cmd = recordCommand(source, target);
+        log('info', source, source, 'COMMAND', `建立亮度设置请求 ${target}%`, cmd.id);
+        cmd.phase = 1;
+        cmd.message = '请求已接收，等待转发';
+        paint();
+        setTimeout(() => {
+          if (!state.wifi || (source === 'server' && !cloudReachable())) {
+            failCommand(cmd, '网关不可达，未发送命令', 1);
+            return;
+          }
+          cmd.gatewaySeen = true;
+          state.lastCommand.gateway = cmd;
+          cmd.phase = 2;
+          cmd.message = '网关已接收，等待 STM32 执行';
+          log(
+            'info',
+            'gateway',
+            source === 'server' ? 'server' : 'gateway',
+            source === 'server' ? 'MQTT RX' : 'LOCAL WEB',
+            `收到亮度设置 ${target}%`,
+            cmd.id,
+          );
+          paint();
+          setTimeout(() => {
+            if (!state.uartReady) {
+              failCommand(cmd, 'UART 未就绪，STM32 未执行', 2);
+              return;
+            }
+            cmd.seq = ++state.sampleSeq;
+            state.txFrames++;
+            state.txBytes += 24;
+            log('info', 'gateway', 'panel', 'SET', `UART 发送亮度 ${target}%`, cmd.id, cmd.seq);
+            state.actual = target;
+            if (target > 0 && state.mode === 'off') state.mode = 'pattern';
+            state.knob = false;
+            cmd.applied = true;
+            cmd.phase = 3;
+            cmd.message = '等待执行结果回传';
+            state.rxFrames++;
+            state.rxBytes += 25;
+            log('info', 'panel', 'gateway', 'RESULT', `亮度已应用 ${target}%`, cmd.id, cmd.seq);
+            publishSample(false);
+            paint();
+            setTimeout(() => {
+              if (!state.uartReady) {
+                failCommand(cmd, '等待 UART 结果超时，执行状态待确认', 3, true);
+                return;
+              }
+              if (!state.wifi || (source === 'server' && !cloudReachable())) {
+                failCommand(cmd, '结果回传中断，实际执行状态待确认', 3, true);
+                return;
+              }
+              log(
+                'info',
+                'gateway',
+                source === 'server' ? 'server' : 'gateway',
+                'ACK',
+                `RESULT seq=${cmd.seq}，实际 ${target}%`,
+                cmd.id,
+                cmd.seq,
+              );
+              cmd.serverObserved = source === 'server';
+              finishCommand(cmd);
+            }, 560);
+          }, 480);
+        }, 420);
+      }
+      function localBrightness(value) {
+        state.actual = clamp(value, 0, 100);
+        state.knob = false;
+        if (state.actual > 0 && state.mode === 'off') state.mode = 'pattern';
+        state.sampleSeq++;
+        log('info', 'panel', 'panel', 'LOCAL', `触控或按键设置亮度 ${state.actual}%`, '', state.sampleSeq);
+        publishSample(false);
+        feedback('panel', `实际亮度 ${state.actual}%`);
+      }
+      function localMode(mode) {
+        state.mode = mode;
+        log('info', 'panel', 'panel', 'LOCAL', `灯光模式 ${mode}`);
+        publishSample(false);
+        feedback('panel', '已更新灯效模式');
+      }
+      function setFault(name) {
+        if (name === 'uart') {
+          state.uart = !state.uart;
+          if (!state.uart) state.disconnects++;
+          state.uartReady = false;
+          if (state.uart) {
+            log('info', 'gateway', 'panel', 'HELLO', 'UART 恢复，开始身份握手');
+            setTimeout(() => {
+              if (state.uart) {
+                state.uartReady = true;
+                log('info', 'panel', 'gateway', 'HELLO_ACK', '会话已重建，恢复采样');
+                publishSample(false);
+                syncLogs();
+                paint();
+              }
+            }, 420);
+          } else {
+            log('warn', 'panel', 'panel', 'LINK', '主控等待心跳超时，切入独立运行');
+            log('warn', 'gateway', 'panel', 'LINK', 'UART 失联，保留上次面板采样');
+          }
+        } else if (name === 'wifi') {
+          state.wifi = !state.wifi;
+          state.mqtt = false;
+          clearTimeout(state.reconnectTimer);
+          log(
+            state.wifi ? 'info' : 'warn',
+            'gateway',
+            'gateway',
+            'Wi-Fi',
+            state.wifi ? 'Station 已恢复连接，准备重连 MQTT' : 'Station 失联，保留本地 UART',
+          );
+          if (state.wifi && state.mqttWanted) reconnectMqtt();
+          if (!state.wifi) log('warn', 'server', 'server', 'PRESENCE', '网关 MQTT 会话失联，末次采样保留');
+        } else if (name === 'mqtt') {
+          state.mqttWanted = !state.mqttWanted;
+          clearTimeout(state.reconnectTimer);
+          state.mqtt = false;
+          log(
+            state.mqttWanted ? 'info' : 'warn',
+            'gateway',
+            'gateway',
+            'MQTT',
+            state.mqttWanted ? '开始 MQTT 重连' : '主动断开 MQTT 会话',
+          );
+          if (state.mqttWanted && state.wifi) reconnectMqtt();
+          else log('warn', 'server', 'server', 'PRESENCE', '设备会话失联');
+        }
+        publishSample(false);
+        syncLogs();
+        announce(`${labels[name]} 状态已更新`);
+        paint();
+      }
+      function reconnectMqtt() {
+        state.reconnectTimer = setTimeout(() => {
+          if (state.wifi && state.mqttWanted) {
+            state.mqtt = true;
+            log('info', 'gateway', 'server', 'MQTT', 'MQTT 会话恢复，补传待上报事件');
+            publishSample(false);
+            syncLogs();
+            paint();
+          }
+        }, 650);
+      }
+      function injectCrc() {
+        if (!state.uartReady) {
+          announce('UART 未就绪，无法发送错误帧');
+          return;
+        }
+        const seq = ++state.sampleSeq;
+        state.crc++;
+        state.retries++;
+        state.txFrames++;
+        state.txBytes += 23;
+        log('warn', 'panel', 'gateway', 'CRC', 'CRC16 校验失败，错误帧丢弃', '', seq);
+        log('info', 'gateway', 'panel', 'RETRY', '重发同序号，等待结果', '', seq);
+        publishSample(false);
+        paint();
+        announce('已注入 CRC 错误，统计与日志已更新');
+      }
+      function refresh(endpoint) {
+        if (endpoint === 'server' && !cloudReachable()) {
+          feedback(endpoint, '网关不可达，保留末次采样。');
+          log('warn', 'server', 'server', 'POLL', '即时采集失败，网关会话不可达');
+          return;
+        }
+        if (endpoint !== 'panel' && !state.uartReady) {
+          feedback(endpoint, 'UART 未就绪，无法取得 STM32 新采样。');
+          log('warn', endpoint, 'panel', 'POLL', '即时采集失败，UART 未就绪');
+          return;
+        }
+        state.local = sampleAt(Date.now(), ++state.sampleSeq);
+        state.lastLocalAt = state.local.t;
+        publishSample(true);
+        log('info', endpoint, 'panel', 'POLL', '立即采集成功');
+        feedback(endpoint, '已刷新当前采样');
+      }
+      function seed() {
+        state.logSequence = 0;
+        for (let i = historicSeconds; i >= 0; i--) {
+          const s = sampleAt(startMs - i * 1000, state.sampleSeq - i);
+          state.history.push(s);
+          state.localHistory.push(s);
+          state.gatewayHistory.push(s);
+        }
+        state.local = sampleAt(startMs, state.sampleSeq);
+        state.gatewaySample = snapshot(state.local);
+        state.serverSample = snapshot(state.local);
+        publishSample(false);
+        const at = startMs - 56000;
+        log('info', 'gateway', 'server', 'MQTT', 'Broker 会话建立', '', '', at);
+        log('info', 'gateway', 'panel', 'HELLO', '请求建立会话', '', 9, at + 1000);
+        log('info', 'panel', 'gateway', 'HELLO_ACK', '型号与 bootId 已确认', '', 9, at + 1140);
+        log('warn', 'panel', 'gateway', 'CRC', 'CRC16 校验失败，丢弃后继续接收', '', 12, at + 10470);
+        log('info', 'gateway', 'panel', 'RETRY', '序号 12 已重发并成功确认', '', 12, at + 10820);
+        log('info', 'server', 'gateway', 'COMMAND', '下发点阵亮度 42%', 'CMD-0006', 23, at + 35500);
+        log('info', 'gateway', 'panel', 'SET', '发送亮度 42%', 'CMD-0006', 23, at + 35700);
+        log('info', 'panel', 'gateway', 'RESULT', '实际亮度已设为 42%', 'CMD-0006', 23, at + 35880);
+        log('info', 'gateway', 'server', 'ACK', '执行结果已确认', 'CMD-0006', 23, at + 36020);
+        log('info', 'panel', 'gateway', 'SAMPLE', '传感器快照已同步', '', state.sampleSeq, startMs - 1000);
+        const seedCmd = {
+          id: 'CMD-0006',
+          source: 'server',
+          target: 42,
+          phase: 4,
+          status: 'done',
+          message: '已确认实际亮度 42%',
+          created: at + 35500,
+          gatewaySeen: true,
+          applied: true,
+          seq: 23,
+        };
+        state.commands.push(seedCmd);
+        state.lastCommand.server = seedCmd;
+        state.lastCommand.gateway = seedCmd;
+      }
+      function tick() {
+        state.uptime++;
+        state.gatewayUp++;
+        state.local = sampleAt(Date.now(), ++state.sampleSeq);
+        state.lastLocalAt = state.local.t;
+        if (state.uartReady) {
+          state.rxFrames += 2;
+          state.txFrames += 2;
+          state.rxBytes += 150;
+          state.txBytes += 46;
+          state.rtt = Math.round(11 + 3 * Math.sin(state.uptime / 5));
+          state.rxQueue = Math.round(3 + 2 * Math.sin(state.uptime / 4));
+          state.local.rtt = state.rtt;
+        } else state.rxQueue = 0;
+        publishSample();
+        if (state.uptime % 15 === 0) {
+          log(
+            'info',
+            'panel',
+            'gateway',
+            'SAMPLE',
+            `快照 seq=${state.sampleSeq} · ${state.local.light}% 光照`,
+            '',
+            state.sampleSeq,
+          );
+          syncLogs();
+        }
+        paint();
+      }
+      const value = (key, fallback = '—', classes = '') =>
+        `<span data-value="${key}" class="${classes}">${fallback}</span>`;
+      const badge = (key, label) =>
+        `<span class="badge muted" data-badge="${key}"><i class="status-dot" aria-hidden="true"></i><span>${label}</span></span>`;
+      const metric = (name, key, unit = '', detail = '', stale = false) =>
+        `<div class="metric" ${stale ? 'data-sample-metric' : ''}><div class="metric-name">${name}</div><div class="metric-value">${value(key)}${unit ? `<small>${unit}</small>` : ''}</div><div class="metric-detail">${detail}</div></div>`;
+      const definition = (pairs) =>
+        `<dl class="definition">${pairs.map(([label, key]) => `<div><dt>${label}</dt><dd>${value(key)}</dd></div>`).join('')}</dl>`;
+      function matrix(endpoint) {
+        return `<div class="matrix" data-matrix="${endpoint}" aria-label="五乘五点阵亮度预览">${Array.from({ length: 25 }, (_, i) => `<i class="${Math.abs((i % 5) - 2) + Math.abs(Math.floor(i / 5) - 2) <= 2 ? 'lit' : ''}"></i>`).join('')}</div>`;
+      }
+      function topology() {
+        return `<section class="card"><div class="card-head"><div><h2>端到端链路</h2><p class="sub">panel-001 · UART 115200 / MQTT 3.1.1</p></div><span class="sub">状态 ${value('gatewayContact')} 更新</span></div><div class="topology"><div class="node"><div class="node-chip">STM</div><div><div class="node-name">STM32 面板</div><span class="node-id mono">F103ZET6</span><div class="node-meta" data-value="serverPanelState"></div></div></div><div class="link"><span data-value="serverUartStatus" class="link-label green"></span><i class="link-line" data-wire="serverUart" aria-hidden="true"></i><span class="sub">双向 UART</span></div><div class="node"><div class="node-chip">ESP</div><div><div class="node-name">ESP8266 网关</div><span class="node-id mono">NodeMCU</span><div class="node-meta" data-value="serverGatewayState"></div></div></div><div class="link"><span data-value="serverNetworkStatus" class="link-label green"></span><i class="link-line" data-wire="serverNetwork" aria-hidden="true"></i><span class="sub">Wi-Fi / MQTT</span></div><div class="node"><div class="node-chip">MQ</div><div><div class="node-name">Gienah Server</div><span class="node-id mono">:1883</span><div class="node-meta">Broker 就绪</div></div></div></div><div class="connection-note" data-connection></div><div class="metrics">${metric('MCU 温度', 'sampleMcu', '°C', 'STM32 内置温度', true)}${metric('MPU6050 温度', 'sampleMpu', '°C', `采样 ${value('sampleAge')}`, true)}${metric('UART 往返延迟', 'linkRtt', 'ms', `CRC ${value('linkCrc')} · 重发 ${value('linkRetries')}`)}${metric('环境光照', 'sampleLight', '%', `点阵实际亮度 ${value('sampleBrightness')}%`, true)}</div></section>`;
+      }
+      function chartCard() {
+        return `<section class="card"><div class="card-head"><div><h2 id="chart-title">${trendLabels[activeTrend].title}</h2><p class="sub">近 60 秒 · 1 秒采样</p></div><div class="trend-tabs" aria-label="趋势指标">${[
+          ['temp', '双温度'],
+          ['light', '光照'],
+          ['rtt', 'UART RTT'],
+        ]
+          .map(
+            ([key, label]) =>
+              `<button data-trend="${key}" aria-pressed="${key === activeTrend}">${label}</button>`,
+          )
+          .join(
+            '',
+          )}</div></div><canvas class="chart" aria-label="最近六十秒指标趋势图" role="img"></canvas><div class="legend" data-legend></div><p class="micro-msg" data-chart-note></p><div class="sensor-mini"><div><div class="vector-label">加速度 · g</div><div class="vector-axis">${['ax', 'ay', 'az'].map((key, i) => `<span>${['X', 'Y', 'Z'][i]}<b data-value="sample${key}">—</b></span>`).join('')}</div></div><div><div class="vector-label">角速度 · °/s</div><div class="vector-axis">${['gx', 'gy', 'gz'].map((key, i) => `<span>${['X', 'Y', 'Z'][i]}<b data-value="sample${key}">—</b></span>`).join('')}</div></div></div></section>`;
+      }
+      function commandCard(endpoint) {
+        return `<section class="card"><div class="card-head"><div><h2>点阵亮度控制</h2><p class="sub">以 STM32 回报为准</p></div></div><div class="command-body"><div class="brightness-preview">${matrix(endpoint)}<div><div class="sub">${endpoint === 'server' ? 'Server 最近上报亮度' : '网关最近同步亮度'}</div><div class="value">${value('sampleBrightness')}<small class="sub">%</small></div><div class="sub" data-value="sampleAge"></div></div></div><div><label class="range-label" for="${endpoint}-range"><span data-target-label>目标亮度</span> <output data-value="desired">${state.desired[endpoint]}%</output></label><input id="${endpoint}-range" data-range="${endpoint}" type="range" min="0" max="100" value="${state.desired[endpoint]}"><div class="range-ends"><span>0%</span><span>100%</span></div></div><div class="command-footer"><div class="command-status"><span data-command-message>—</span><span class="sub mono" data-command-id></span></div><button class="primary" data-send="${endpoint}">应用亮度</button></div><div class="steps" data-steps></div><p class="micro-msg" data-feedback="${endpoint}" aria-live="polite"></p></div></section>`;
+      }
+      function sampleResources() {
+        return `<section class="card panel-data" data-panel-data><div class="card-head"><div><h2>STM32 资源</h2><p class="sub">F103ZET6 · 512 KiB Flash / 64 KiB SRAM</p></div>${badge('sampleFresh', '已同步')}</div><div class="resource-group"><div><div class="spread"><span class="small">静态 RAM / 64 KiB</span><strong class="small">44.3 / 64 KiB</strong></div><div class="resource-bar"><span style="width:69%"></span></div></div><div><div class="spread"><span class="small">RTOS 动态堆</span><strong class="small">${value('sampleHeap')} / 16 KiB</strong></div><div class="resource-bar"><span data-bar="heap" style="width:25%"></span></div></div></div>${definition(
+          [
+            ['任务槽（实板预算）', 'sampleTasks'],
+            ['看门狗', 'sampleWatchdog'],
+            ['运行时间', 'sampleUptime'],
+            ['Boot ID', 'panelBoot'],
+            ['最后采样', 'sampleTime'],
+          ],
+        )}</section>`;
+      }
+      function sampleDetails() {
+        return `<section class="card panel-data" data-panel-data><div class="card-head"><div><h2>STM32 传感采样</h2><p class="sub">MPU6050 · 内置 ADC · 6 轴</p></div>${badge('sampleFresh', '已同步')}</div><div class="metrics" style="margin-top:0;grid-template-columns:repeat(3,minmax(0,1fr))">${metric('MCU', 'sampleMcu', '°C', 'MCU 温度', true)}${metric('MPU6050', 'sampleMpu', '°C', '模组温度', true)}${metric('光照', 'sampleLight', '%', '相对强度', true)}</div>${definition(
+          [
+            ['加速度 X / Y / Z · g', 'accel'],
+            ['角速度 X / Y / Z · °/s', 'gyro'],
+            ['采样序号', 'sampleSeq'],
+            ['末次采样时间', 'sampleTime'],
+            ['采样年龄', 'sampleAge'],
+          ],
+        )}</section>`;
+      }
+      function gatewayResources() {
+        return `<section class="card"><div class="card-head"><div><h2>ESP8266 资源</h2><p class="sub">NONOS SDK · lwIP · GienahOS</p></div>${badge(activeView === 'gateway' ? 'wifiStatus' : 'serverReach', '在线')}</div>${definition(
+          [
+            ['CPU 频率', 'espCpu'],
+            ['lwIP 空闲堆', 'espHeap'],
+            ['最小空闲堆', 'espMinHeap'],
+            ['最大可用块', 'espMaxBlock'],
+            ['Flash', 'espFlash'],
+            ['Boot ID', 'gatewayBoot'],
+            ['运行时间', 'gatewayUptime'],
+          ],
+        )}</section>`;
+      }
+      function linkDetails() {
+        return `<section class="card"><div class="card-head"><div><h2>UART 通信</h2><p class="sub">COBS + CRC16-CCITT · 序号确认 · 115200 8N1</p></div>${badge(activeView === 'gateway' ? 'uartStatus' : 'serverUart', '连接正常')}</div><div class="metrics" style="margin-top:0;grid-template-columns:repeat(3,minmax(0,1fr))">${metric('往返延迟', 'linkRtt', 'ms', '最近 PING/PONG')}${metric('CRC 失败', 'linkCrc', '次', '累计校验错误')}${metric('重发', 'linkRetries', '次', '累计重试')}</div>${definition(
+          [
+            ['RX / TX 帧数', 'linkFrames'],
+            ['RX / TX 字节', 'linkBytes'],
+            ['RX / TX 吞吐', 'linkRate'],
+            ['接收队列', 'linkQueue'],
+            ['重复帧 / 溢出', 'linkErrors'],
+            ['链路断开次数', 'linkDisconnects'],
+            ['STM32 Boot ID', 'panelBoot'],
+            ['ESP8266 Boot ID', 'gatewayBoot'],
+          ],
+        )}<p class="resource-note">CRC 与重试分开计数。累计指标以各自 bootId 为边界。</p></section>`;
+      }
+      function networkDetails() {
+        return `<section class="card"><div class="card-head"><div><h2>Wi-Fi / MQTT</h2><p class="sub">网络与应用会话独立监测</p></div>${badge(activeView === 'gateway' ? 'mqttStatus' : 'serverReach', '正常')}</div>${definition(
+          [
+            ['Wi-Fi 状态', 'displayWifi'],
+            ['STA 地址', 'ip'],
+            ['SSID · 2.4 GHz', 'ssid'],
+            ['信号强度 / 信道', 'rssi'],
+            ['MQTT 会话', 'displayMqtt'],
+            ['Broker', 'broker'],
+            ['最近网关心跳', 'gatewayContact'],
+            ['末次 STM32 快照', 'sampleAge'],
+          ],
+        )}<div class="connection-note" data-connection></div></section>`;
+      }
+      function logsCard(endpoint, full) {
+        return `<section class="card log-card"><div class="card-head"><div><h2>${full ? '结构化通信日志' : '最近通信事件'}</h2><p class="sub">${full ? '方向、帧序号、级别与命令关联' : '按消息实际到达位置记录'}</p></div>${full ? `<button class="text-button" data-act="export-live">导出筛选 CSV</button>` : endpoint === 'server' ? `<button class="text-button" data-page="logs">查看全部 →</button>` : ''}</div>${full ? `<div class="log-toolbar"><label>级别<select data-filter="level"><option value="all">全部级别</option><option value="info">INFO</option><option value="warn">WARN / ERROR</option></select></label><label>源节点<select data-filter="source"><option value="all">全部节点</option><option value="server">Server</option><option value="gateway">ESP8266</option><option value="panel">STM32</option></select></label><label>命令 ID / seq / 消息<input type="search" data-filter="query" placeholder="CMD-0006" value="${esc(filters.query)}"></label><button data-act="clear-log-filters">清除筛选</button></div><div id="trace" hidden></div>` : ''}<div class="table-wrap"><table class="log-table"><thead><tr><th>时间</th><th>源 → 目标</th><th>类型</th><th>级别</th><th>消息</th><th>命令 / seq</th></tr></thead><tbody data-logs="${endpoint}" data-full="${full}"></tbody></table></div>${full ? `<div class="pager"><span data-log-count></span><div class="row"><button data-page-log="-1">上一页</button><button data-page-log="1">下一页</button></div></div>` : ''}</section>`;
+      }
+      function replayCard() {
+        return `<section class="card"><div class="card-head"><div><h2>QEMU 双端串口回放</h2><p class="sub">读取本地 wire.jsonl · 不接入模拟指标</p></div><span class="badge muted">文件记录</span></div><p class="log-caption">双 QEMU 测试的原始发送、断链和故障注入记录。业务帧仅计两端实际发出的协议帧。其余保留记录含测试指令、统计和故障注入，已过滤队列与普通转发。导入文件仅在本地读取。</p><div class="log-toolbar"><label class="push-left">导入 JSONL 日志<input type="file" id="replay-file" accept=".jsonl,.ndjson,.txt,application/json" aria-label="导入 QEMU JSONL 日志"></label><label>帧序号<input type="search" data-replay-filter="seq" placeholder="如 3" inputmode="numeric" value="${esc(replayFilters.seq)}"></label><label>记录类型<select data-replay-filter="scope"><option value="all">全部记录</option><option value="anomaly">仅异常 / 注入</option><option value="guest">业务帧</option></select></label><label>源节点<select data-replay-filter="source"><option value="all">全部节点</option><option value="stm32">STM32</option><option value="esp8266">ESP8266</option><option value="host">Host</option></select></label><button data-act="clear-replay-filters">清除筛选</button></div><p class="download-note" id="replay-notice" role="status"></p><div class="replay-summary"><span>保留记录 <b data-replay-count></b></span><span>业务帧 <b data-replay-guests></b></span><span>异常 / 注入 <b data-replay-anomalies></b></span><span>过滤记录 <b data-replay-ignored></b></span><span>异常 JSON <b data-replay-invalid></b></span></div><div class="table-wrap"><table class="log-table replay-table"><thead><tr><th>相对时间</th><th>动作</th><th>源 → 目标</th><th>帧类型</th><th>seq</th><th>测试阶段</th><th>原始记录</th></tr></thead><tbody id="replay-rows"></tbody></table></div><div class="pager"><span data-replay-page></span><div class="row"><button data-replay-page-step="-1">上一页</button><button data-replay-page-step="1">下一页</button></div></div><div class="log-detail" id="replay-detail" hidden><div class="spread"><h3>原始 JSON 记录</h3><button class="text-button" data-act="close-replay-detail">关闭</button></div><pre id="replay-raw"></pre></div></section>`;
+      }
+      function renderServer() {
+        const body =
+          activePage === 'overview'
+            ? `${topology()}<div class="overview-grid">${chartCard()}${commandCard('server')}</div>${logsCard('server', false)}`
+            : activePage === 'sensor'
+              ? `<div class="metric-grid-2">${sampleDetails()}${sampleResources()}</div><div class="metric-grid-2">${chartCard()}${gatewayResources()}</div>`
+              : activePage === 'link'
+                ? `<div class="metric-grid-2">${linkDetails()}${networkDetails()}</div>${topology()}`
+                : `<div class="subtabs"><button data-log-mode="live" aria-pressed="${activeLogMode === 'live'}">实时样例日志</button><button data-log-mode="replay" aria-pressed="${activeLogMode === 'replay'}">QEMU 文件回放</button></div>${activeLogMode === 'live' ? logsCard('server', true) : replayCard()}`;
+        return `<div class="server-frame"><aside class="sidebar"><div><p class="section-label">设备管理</p><div class="device-choice"><span class="device-icon">MCU</span><div><strong>panel-001</strong><span class="sub">双板环境监测</span></div><i class="status-dot" data-color="serverReach"></i></div></div><nav aria-label="Server 设备页面">${Object.entries(
+          pages,
+        )
+          .map(
+            ([key, label], i) =>
+              `<button data-page="${key}" ${activePage === key ? 'aria-current="page"' : ''}>${label}<span>${['⌂', '···', '⇄', '≡'][i]}</span></button>`,
+          )
+          .join(
+            '',
+          )}</nav><div class="sidebar-end"><div><strong>F103-Z400</strong><p>Gienah Panel / RTOS</p></div><div><strong>ESP8266 NodeMCU</strong><p>Gienah Node / Wi-Fi Gateway</p></div></div></aside><section class="workspace"><header class="page-heading"><div><div class="path">设备 / panel-001 / ${pages[activePage]}</div><h1>${activePage === 'overview' ? '环境监测面板' : pages[activePage]}</h1></div><div class="heading-badges">${badge('serverReach', '在线')}${badge('sampleFresh', '已同步')}<button data-refresh="server">立即采集</button></div></header><div class="stack">${body}</div><p class="panel-hint" data-feedback="server" aria-live="polite"></p></section></div>`;
+      }
+      function renderGateway() {
+        return `<section class="gateway-frame"><header class="gateway-toolbar"><div class="gateway-heading"><p class="path">本地管理 / ESP8266</p><h1>Gienah 网关</h1><p class="sub mono">gateway-001 · ${state.network.ip}</p></div><div class="flow"><span class="badge muted">本地维护演示</span><button data-refresh="gateway">立即采集</button></div></header><div class="gateway-top"><section class="card gateway-link-details"><div class="card-head"><h2>连接状态</h2>${badge('uartStatus', '连接正常')}</div><div class="node"><div class="node-chip">STM</div><div><div class="node-name">F103-Z400 · panel-001</div><div class="node-meta">${value('sampleAge')} · ${value('panelBoot')}</div></div></div><div class="gw-hops"><div class="hop-stat"><div class="sub">UART</div><b data-value="localUart"></b></div><div class="hop-stat"><div class="sub">Wi-Fi</div><b data-value="localWifi"></b></div><div class="hop-stat"><div class="sub">MQTT</div><b data-value="localMqtt"></b></div></div><div class="connection-note" data-connection></div><div class="metrics" style="grid-template-columns:repeat(2,minmax(0,1fr))">${metric('RX / TX 吞吐', 'linkRate', '', '')}${metric('往返延迟', 'linkRtt', 'ms', `错误 ${value('linkCrc')} · 重发 ${value('linkRetries')}`)}</div></section>${commandCard('gateway')}</div><div class="metric-grid-2">${sampleDetails()}${gatewayResources()}${linkDetails()}<section class="card"><div class="card-head"><div><h2>联网设置</h2><p class="sub">当前连接与模拟参数</p></div>${badge('wifiStatus', '已连接')}</div>${definition(
+          [
+            ['STA IP', 'ip'],
+            ['RSSI / 信道', 'rssi'],
+            ['MQTT 会话', 'displayMqtt'],
+          ],
+        )}<form class="net-form" id="network-form"><label>Wi-Fi SSID<input name="ssid" maxlength="32" value="${esc(state.network.ssid)}" required></label><label>Broker IPv4<input name="host" inputmode="decimal" maxlength="15" value="${esc(state.network.host)}" required></label><label>Broker 端口<input name="port" type="number" min="1" max="65535" value="${state.network.port}" required></label><button type="submit" class="primary">保存模拟设置</button><output data-feedback="gateway"></output></form></section></div>${logsCard('gateway', true)}</section>`;
+      }
+      function tftHeader() {
+        return `<header class="tft-header"><span class="tft-brand">◈ Gienah<span>OS</span></span><div class="tft-header-right"><i data-tft-bind="uartStatus" data-prefix="UART">UART</i><i data-tft-bind="wifiPanelStatus" data-prefix="Wi-Fi">Wi-Fi</i><i data-tft-bind="mqttPanelStatus" data-prefix="MQTT">MQTT</i><span data-value="rtcShort" class="mono"></span></div></header>`;
+      }
+      function tftMonitor() {
+        return `<section class="tft-page tft-monitor"><div class="tft-topline">${[
+          ['MCU 温度', 'sampleMcu', '°C'],
+          ['MPU 温度', 'sampleMpu', '°C'],
+          ['环境光', 'sampleLight', '%'],
+        ]
+          .map(
+            ([label, key, unit]) =>
+              `<div class="tft-box"><div class="tft-label">${label}</div><div class="tft-number">${value(key)} <small>${unit}</small></div></div>`,
+          )
+          .join('')}</div><div class="tft-motion">${[
+          ['加速度 · g', ['ax', 'ay', 'az']],
+          ['角速度 · °/s', ['gx', 'gy', 'gz']],
+        ]
+          .map(
+            ([label, keys]) =>
+              `<div class="tft-box"><div class="tft-label">${label}</div>${keys.map((key, i) => `<div class="tft-metric"><span>${['X', 'Y', 'Z'][i]}</span><b>${value('sample' + key)}</b></div>`).join('')}</div>`,
+          )
+          .join(
+            '',
+          )}</div><div class="tft-box tft-footerstat"><span>Heap ${value('sampleHeap')}/16 KiB</span><span>任务 ${value('sampleTasks')} 预算</span><span>WD <b data-tft-state="green">OK</b></span></div></section>`;
+      }
+      function tftLights() {
+        return `<section class="tft-page tft-lights"><div class="tft-box matrix-column"><div class="tft-label">点阵 · ${value('sampleBrightness')}%</div>${matrix('panel')}<div class="small" style="color:var(--tft-secondary)">5 × 5 WS2812</div></div><div class="tft-controls"><div class="tft-modes">${[
+          ['off', '关闭'],
+          ['on', '常亮'],
+          ['chase', '流水'],
+          ['breathe', '呼吸'],
+          ['pattern', '图案'],
+        ]
+          .map(
+            ([key, label]) =>
+              `<button data-mode="${key}" aria-pressed="${state.mode === key}">${label}</button>`,
+          )
+          .join(
+            '',
+          )}<button data-act="run-mode" aria-pressed="${state.running}">${state.running ? '暂停' : '继续'}</button></div><div class="tft-box tft-bright"><button data-local-bright="-5" aria-label="本地降低亮度">−</button><div><div class="tft-label">亮度</div><div class="value">${value('sampleBrightness')}%</div></div><button data-local-bright="5" aria-label="本地提高亮度">+</button></div><div class="tft-themes">${[
+          ['auto', '自动'],
+          ['light', '明亮'],
+          ['dark', '暗色'],
+        ]
+          .map(
+            ([key, label]) =>
+              `<button data-theme="${key}" aria-pressed="${state.theme === key}">${label}</button>`,
+          )
+          .join(
+            '',
+          )}</div></div><div class="tft-box tft-knob"><span class="tft-label">旋钮 ${value('knobValue')} · ${value('modeLabel')}</span><button data-act="knob" aria-pressed="${state.knob}">旋钮联动 ${state.knob ? 'ON' : 'OFF'}</button></div></section>`;
+      }
+      function tftClock() {
+        return `<section class="tft-page tft-clock"><div class="tft-box tft-clock-main"><div><b data-value="rtcTime"></b><div class="tft-label" data-value="rtcDate"></div></div><div class="tft-label">RTC 本地时钟<br><span data-tft-state="green">LSE 正常</span></div></div><div class="tft-clock-rest"><div class="tft-box"><div class="tft-label">闹钟</div><input type="time" aria-label="闹钟时间" id="alarm-time" value="${state.alarm}"><button data-act="alarm" aria-pressed="${state.alarmEnabled}">闹钟 ${state.alarmEnabled ? 'ON' : 'OFF'}</button></div><div class="tft-box"><div class="tft-label">校时与触控</div><button data-act="rtc-sync">本机时间校准</button><button data-act="calibration">触摸校准</button></div></div></section>`;
+      }
+      function tftComm() {
+        return `<section class="tft-page tft-comm"><div class="tft-links">${[
+          ['UART', 'uartStatus'],
+          ['Wi-Fi', 'wifiPanelStatus'],
+          ['MQTT', 'mqttPanelStatus'],
+        ]
+          .map(
+            ([label, key]) =>
+              `<div class="tft-box"><div class="tft-label">${label}</div><div class="tft-link-label" data-tft-bind="${key}"></div></div>`,
+          )
+          .join('')}</div><div class="tft-stats">${[
+          ['RTT', 'linkRtt', 'ms'],
+          ['CRC / 重试', 'panelError', ''],
+          ['心跳年龄', 'panelAge', ''],
+        ]
+          .map(
+            ([label, key, unit]) =>
+              `<div class="tft-box"><div class="tft-label">${label}</div><div class="tft-number">${value(key)} <small>${unit}</small></div></div>`,
+          )
+          .join(
+            '',
+          )}</div><div class="tft-box"><div class="spread"><span class="tft-label">最近通信事件</span><span class="tft-label">${value('localMode')}</span></div><div class="tft-log-list" id="tft-logs"></div></div></section>`;
+      }
+      function renderPanel() {
+        const content = { monitor: tftMonitor, lights: tftLights, clock: tftClock, comm: tftComm }[
+          activePanelPage
+        ]();
+        return `<section class="panel-frame"><header class="page-heading"><div><p class="path">Gienah Panel / F103-Z400</p><h1>STM32 本地面板</h1><p class="sub">480 × 320 TFT · ${bootPanel}</p></div>${badge('uartStatus', 'UART 连接')}</header><div class="panel-layout"><div class="tft-shell"><div class="tft-sizing"><div class="tft" data-theme="${state.theme === 'light' ? 'light' : state.theme === 'auto' && state.local.light > 50 ? 'light' : 'dark'}">${tftHeader()}${content}<nav class="tft-nav" aria-label="TFT 页面">${Object.entries(
+          panelPages,
+        )
+          .map(
+            ([key, label]) =>
+              `<button data-panel-page="${key}" aria-pressed="${key === activePanelPage}">${label}</button>`,
+          )
+          .join(
+            '',
+          )}</nav>${calibrationStep >= 0 ? `<div class="calibration-box"><div class="tft-cal-head">校准点 ${calibrationStep + 1} / 4</div><button class="cal-target" style="left:${[13, 87, 87, 13][calibrationStep]}%;top:${[20, 20, 75, 75][calibrationStep]}%" data-act="cal-target" aria-label="确认校准点">+</button><button class="cal-cancel" data-act="cal-cancel">退出</button></div>` : ''}</div></div><p class="panel-hint">实际屏幕渲染尺度 ${value('tftScale', '480 × 320')} · 可操作原型</p></div><aside class="panel-side"><section class="card"><div class="card-head"><h2>实体按键降级</h2></div><div class="key-grid"><button data-key="ds0-next"><strong>KEY0</strong><small>短按 · 下个 DS0 灯效</small></button><button data-key="ds0-prev"><strong>KEY1</strong><small>短按 · 上个 DS0 灯效</small></button><button data-key="sos"><strong>KEY2</strong><small>SOS / 恢复</small></button><button data-key="mute"><strong>KEY_UP</strong><small>关灯静音 / 恢复</small></button><button data-key="prev"><strong>KEY0 长按</strong><small>上一页</small></button><button data-key="next"><strong>KEY1 长按</strong><small>下一页</small></button><button data-key="down"><strong>IR −</strong><small>红外减亮</small></button><button data-key="up"><strong>IR +</strong><small>红外增亮</small></button></div><p class="small-note" style="margin-top:9px">DS0 / 蜂鸣器 ${value('ds0Status')}</p><div class="flow" style="margin-top:10px"><button data-act="touch-toggle" aria-pressed="${touchDisabled}" class="switch">触屏${touchDisabled ? '停用' : '正常'}</button></div><p class="key-explain">短按保留现有灯效和 SOS 逻辑，长按翻页为拟议映射。触控停用或通信中断时仍可用红外调亮度，SOS 优先。</p><p class="small-note" data-feedback="panel" role="status"></p></section><section class="card"><div class="card-head"><h2>本地资源</h2></div><div class="board-panel-meta"><div><span>点阵亮度</span><b>${value('sampleBrightness')}%</b></div><div><span>运行状态</span><b data-value="localMode" class="green"></b></div><div><span>任务槽（实板预算）</span><b data-value="sampleTasks"></b></div><div><span>启动时长</span><b data-value="sampleUptime" class="mono"></b></div><div><span>实体按键</span><b data-value="keyCount"></b></div><div><span>触摸校准</span><b data-value="touchCal"></b></div></div></section></aside></div></section>`;
+      }
+      function status(key) {
+        const reach = cloudReachable();
+        const states = {
+          serverReach: reach ? ['green', '网关在线'] : ['bad', '网关离线'],
+          sampleFresh: isStale(activeView) ? ['warn', '末次采样'] : ['green', '采样实时'],
+          uartStatus: state.uartReady
+            ? ['green', '已连接']
+            : state.uart
+              ? ['warn', '握手中']
+              : ['bad', '已断开'],
+          serverUart: reach
+            ? state.uartReady
+              ? ['green', 'UART 正常']
+              : state.uart
+                ? ['warn', '重新握手']
+                : ['bad', 'UART 失联']
+            : ['muted', 'UART 未知'],
+          wifiStatus: state.wifi ? ['green', 'STA 已连接'] : ['bad', 'STA 离线'],
+          mqttStatus: state.mqtt
+            ? ['green', 'MQTT 正常']
+            : state.mqttWanted && state.wifi
+              ? ['warn', '重连中']
+              : ['bad', 'MQTT 离线'],
+          wifiPanelStatus: !state.uartReady
+            ? ['warn', '未知']
+            : state.wifi
+              ? ['green', '在线']
+              : ['bad', '离线'],
+          mqttPanelStatus: !state.uartReady
+            ? ['warn', '未知']
+            : state.mqtt
+              ? ['green', '在线']
+              : ['bad', '离线'],
+          serverNetwork: reach ? ['green', 'MQTT 在线'] : ['bad', '网关不可达'],
+        };
+        return states[key] || ['muted', '未知'];
+      }
+      function formatSnapshot() {
+        const endpoint = activeView,
+          sample = endpointSample(endpoint) || {},
+          gate = endpoint === 'server' ? state.gateNet : state,
+          reach = cloudReachable(),
+          stale = isStale(endpoint);
+        const actual = endpointActual(endpoint);
+        const rtc = new Date(Date.now() + state.rtcOffset);
+        const values = {
+          simUart: state.uartReady ? '连接' : state.uart ? '握手' : '断开',
+          simWifi: state.wifi ? '连接' : '断开',
+          simMqtt: state.mqtt ? '连接' : state.mqttWanted && state.wifi ? '重连' : '断开',
+          sampleMcu: sample.mcu ?? '—',
+          sampleMpu: sample.mpu ?? '—',
+          sampleLight: sample.light ?? '—',
+          sampleBrightness: actual ?? '—',
+          sampleAge: shortAge(endpointAge(endpoint)),
+          sampleTime: time(endpointAge(endpoint)),
+          sampleSeq: sample.seq ?? '—',
+          sampleHeap: ((sample.heap ?? 0) / 1024).toFixed(1),
+          sampleTasks: sample.tasks ? `${sample.tasks}/8` : '—',
+          sampleWatchdog: sample.wd ? '正常' : '未知',
+          sampleUptime: uptime(
+            Math.max(0, state.uptime - Math.floor((Date.now() - endpointAge(endpoint)) / 1000)),
+          ),
+          accel: [sample.ax, sample.ay, sample.az].map((v) => v?.toFixed(3) ?? '—').join(' / '),
+          gyro: [sample.gx, sample.gy, sample.gz].map((v) => v?.toFixed(2) ?? '—').join(' / '),
+          linkRtt:
+            gate &&
+            ((endpoint === 'server' && (!gate.uartReady || !reach)) ||
+              (endpoint !== 'server' && !state.uartReady))
+              ? '—'
+              : (gate?.rtt ?? '—'),
+          linkCrc: gate?.crc ?? '—',
+          linkRetries: gate?.retries ?? '—',
+          linkFrames: gate ? `${nfmt(gate.rxFrames)} / ${nfmt(gate.txFrames)}` : '—',
+          linkBytes: gate ? `${size(gate.rxBytes)} / ${size(gate.txBytes)}` : '—',
+          linkRate:
+            gate && state.uartReady && (endpoint !== 'server' || reach)
+              ? '150 / 46 B/s'
+              : endpoint === 'server' && !reach
+                ? '—'
+                : '0 / 0 B/s',
+          linkQueue: gate ? `${gate.rxQueue} / 32 B` : '—',
+          linkErrors: gate ? `${gate.duplicates} / ${gate.overflow}` : '—',
+          linkDisconnects: gate?.disconnects ?? '—',
+          panelBoot: bootPanel,
+          gatewayBoot: bootGateway,
+          espCpu: '80 MHz',
+          espHeap: endpoint === 'server' && !reach ? '—' : '30.8 KiB',
+          espMinHeap: endpoint === 'server' && !reach ? '—' : '25.6 KiB',
+          espMaxBlock: endpoint === 'server' && !reach ? '—' : '20.3 KiB',
+          espFlash: '4 MiB',
+          gatewayUptime: uptime(
+            Math.max(
+              0,
+              state.gatewayUp -
+                (endpoint === 'server' ? Math.floor((Date.now() - state.lastGatewayContact) / 1000) : 0),
+            ),
+          ),
+          displayWifi:
+            endpoint === 'server' && !reach ? '未知 · 网关离线' : state.wifi ? 'Station 在线' : 'Station 断开',
+          displayMqtt: state.mqtt ? '已连接' : '会话离线',
+          ip:
+            endpoint === 'server' && !reach
+              ? '末次 ' + state.network.ip
+              : state.wifi
+                ? state.network.ip
+                : '未获取 STA 地址',
+          ssid: state.network.ssid,
+          rssi: endpoint === 'server' && !reach ? '—' : state.wifi ? '-56 dBm / CH 6' : '—',
+          broker: `${state.network.host}:${state.network.port}`,
+          gatewayContact: shortAge(state.lastGatewayContact),
+          localUart: status('uartStatus')[1],
+          localWifi: state.wifi ? '已连接' : '已断开',
+          localMqtt: state.mqtt ? '已连接' : '已断开',
+          serverUartStatus: status('serverUart')[1],
+          serverNetworkStatus: status('serverNetwork')[1],
+          serverGatewayState: reach ? '网关在线' : `末次 ${shortAge(state.lastGatewayContact)}`,
+          serverPanelState: stale ? `末次 ${shortAge(state.lastServerAt)}` : '运行正常',
+          desired: `${state.desired[endpoint] ?? state.actual}%`,
+          rtcTime: rtc.toLocaleTimeString('zh-CN', { hour12: false }),
+          rtcShort: rtc.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false }),
+          rtcDate: rtc.toLocaleDateString('zh-CN', {
+            year: 'numeric',
+            month: '2-digit',
+            day: '2-digit',
+            weekday: 'short',
+          }),
+          knobValue: state.knob ? 'ON' : 'OFF',
+          modeLabel: state.sos
+            ? 'SOS 优先'
+            : { off: '关闭', on: '常亮', chase: '流水', breathe: '呼吸', pattern: '图案' }[state.mode],
+          ds0Status: state.sos ? 'SOS 报警' : state.muted ? '关灯静音' : state.ds0Mode + ' · 静音',
+          panelError: `${state.crc} / ${state.retries}`,
+          panelAge: state.uartReady ? '0 秒' : shortAge(state.lastGatewayAt),
+          localMode: state.uartReady ? '已连接网关' : '独立运行',
+          keyCount: state.keyCount,
+          touchCal: state.calibrated ? '已校准' : '待校准',
+        };
+        for (const axis of ['ax', 'ay', 'az', 'gx', 'gy', 'gz']) {
+          values['sample' + axis] = sample[axis]?.toFixed(axis.startsWith('a') ? 3 : 2) ?? '—';
+        }
+        for (const [key, val] of Object.entries(values))
+          document.querySelectorAll(`[data-value="${key}"]`).forEach((el) => {
+            const string = String(val);
+            if (el.textContent !== string) el.textContent = string;
+          });
+        document.querySelectorAll('[data-badge]').forEach((el) => {
+          const [cls, text] = status(el.dataset.badge);
+          el.className = 'badge ' + cls;
+          el.lastElementChild.textContent = text;
+        });
+        document
+          .querySelectorAll('[data-color]')
+          .forEach((el) => (el.className = 'status-dot ' + status(el.dataset.color)[0]));
+        document.querySelectorAll('[data-tft-bind]').forEach((el) => {
+          const [cls, text] = status(el.dataset.tftBind);
+          el.dataset.tftState = cls;
+          el.textContent = el.dataset.prefix ? el.dataset.prefix + ' ' + text : text;
+        });
+        document
+          .querySelectorAll('[data-wire]')
+          .forEach((el) => (el.className = 'link-line ' + status(el.dataset.wire)[0]));
+        document.querySelectorAll('.link-label[data-value]').forEach((el) => {
+          el.className =
+            'link-label ' + status(el.dataset.value === 'serverUartStatus' ? 'serverUart' : 'serverNetwork')[0];
+        });
+        document.querySelectorAll('[data-connection]').forEach((el) => {
+          const message =
+            endpoint === 'server' && !reach
+              ? '网关会话不可达 · STM32 / UART 当前状态未知，显示历史快照。'
+              : !state.uartReady
+                ? 'UART 未就绪 · STM32 继续本地运行，远程采样与控制不可用。'
+                : endpoint === 'gateway' && !state.wifi
+                  ? 'Wi-Fi 断开 · 仅预览网关内部状态，局域网页暂不可达。'
+                  : endpoint === 'gateway' && !reach
+                    ? 'MQTT 未连接 · 本地 UART 采样、控制与日志继续。'
+                    : '采样、命令与回执均可达 · 每秒同步最新快照。';
+          el.textContent = message;
+          el.classList.toggle('warn', !state.uartReady || !reach);
+        });
+        document.querySelectorAll('[data-sample-metric],[data-panel-data]').forEach((el) => {
+          el.dataset.stale = String(stale);
+          el.classList.toggle('stale', stale);
+        });
+        document
+          .querySelectorAll('[data-bar="heap"]')
+          .forEach((el) => (el.style.width = clamp(((sample.heap ?? 0) / 16384) * 100, 0, 100) + '%'));
+        document.querySelectorAll('[data-toggle]').forEach((el) => {
+          const k = el.dataset.toggle,
+            on = k === 'uart' ? state.uart : k === 'wifi' ? state.wifi : state.mqttWanted,
+            ready = k === 'uart' ? state.uartReady : k === 'wifi' ? state.wifi : state.mqtt;
+          el.setAttribute('aria-pressed', String(on));
+          el.classList.toggle('state-off', !on);
+          el.classList.toggle('state-wait', on && !ready);
+        });
+        document.querySelectorAll('[data-act="crc"]').forEach((el) => (el.disabled = !state.uartReady));
+        document.querySelectorAll('[data-matrix]').forEach((el) => {
+          const sam = endpointSample(el.dataset.matrix),
+            brightness = sam?.brightness ?? 0;
+          el.dataset.off = String(sam?.mode === 'off' || brightness === 0);
+          el.dataset.sos = String(!!sam?.sos);
+          el.querySelectorAll('.lit').forEach(
+            (i) => (i.style.opacity = (0.16 + brightness * 0.0084).toFixed(2)),
+          );
+        });
+        document
+          .querySelectorAll('[data-feedback]')
+          .forEach((el) => (el.textContent = state.feedback[el.dataset.feedback] || ''));
+        if (endpoint === 'gateway') {
+          document
+            .querySelectorAll('[data-refresh],#network-form input,#network-form button')
+            .forEach((el) => (el.disabled = !state.wifi));
+        }
+        if (endpoint === 'panel') {
+          const tft = document.querySelector('.tft');
+          if (tft)
+            tft.dataset.theme =
+              state.theme === 'light' || (state.theme === 'auto' && state.local.light > 50) ? 'light' : 'dark';
+          document.querySelectorAll('.tft button,.tft input').forEach((b) => (b.disabled = touchDisabled));
+        }
+      }
+      function commandSteps(cmd) {
+        const stepLabels = ['接收请求', '到达网关', 'UART 发送', '结果确认'];
+        return stepLabels
+          .map((name, i) => {
+            let cls = '';
+            if (cmd) {
+              if (i < cmd.phase) cls = cmd.status === 'done' ? 'history' : 'done';
+              if (i === cmd.phase && cmd.status === 'pending') cls = 'pending';
+              if (cmd.failedAt === i) cls = 'failed';
+              if (i === 3 && cmd.status === 'unknown') cls = 'failed';
+            }
+            return `<div class="step ${cls}">${name}</div>`;
+          })
+          .join('');
+      }
+      function paintCommand() {
+        const endpoint = activeView;
+        if (endpoint === 'panel') return;
+        const cmd = state.lastCommand[endpoint];
+        const networkLost = endpoint === 'server' ? !cloudReachable() : !state.wifi;
+        const available = endpointAvailable(endpoint) && !networkLost;
+        const inFlight = cmd && cmd.status === 'pending';
+        const blocked = networkLost
+          ? endpoint === 'server'
+            ? '网关不可达，暂停远程控制'
+            : 'Wi-Fi 断开，网页不可达'
+          : 'UART 未就绪，暂停远程控制';
+        const pendingOther = !!state.pending && !inFlight;
+        const headline =
+          !available && !inFlight
+            ? blocked
+            : pendingOther
+              ? '另一端有命令执行中'
+              : !cmd
+                ? '可下发'
+                : inFlight
+                  ? cmd.message
+                  : cmd.status === 'done'
+                    ? '上次回执 · 已应用 ' + cmd.target + '%'
+                    : cmd.status === 'unknown'
+                      ? '上次命令 · 结果未确认'
+                      : '上次命令 · ' + cmd.message;
+        const showId = !!cmd && !pendingOther && (available || inFlight || cmd.status === 'unknown');
+        document
+          .querySelectorAll('[data-send],[data-range]')
+          .forEach((el) => (el.disabled = !!state.pending || !available));
+        document.querySelectorAll('[data-target-label]').forEach((el) => {
+          const requested = state.desired[endpoint];
+          const label =
+            inFlight && cmd.source === endpoint
+              ? '发送中'
+              : !available
+                ? '暂停下发'
+                : endpointActual(endpoint) === requested
+                  ? '与采样一致'
+                  : '待发送';
+          el.textContent = '目标亮度 · ' + label;
+        });
+        document.querySelectorAll('[data-command-message]').forEach((el) => {
+          el.textContent = headline;
+          el.className =
+            !available || cmd?.status === 'unknown' || cmd?.status === 'failed'
+              ? 'warn'
+              : inFlight
+                ? 'secondary'
+                : '';
+        });
+        document.querySelectorAll('[data-command-id]').forEach((el) => {
+          el.textContent = showId
+            ? [
+                cmd.id,
+                cmd.source === 'server' ? 'Server' : '本地 Web',
+                time(cmd.created),
+                cmd.status === 'unknown' ? '未确认' : '',
+              ]
+                .filter(Boolean)
+                .join(' · ')
+            : '';
+        });
+        document.querySelectorAll('[data-steps]').forEach((el) => {
+          const html = commandSteps(showId ? cmd : null);
+          if (el.innerHTML !== html) el.innerHTML = html;
+        });
+      }
+      function drawChart() {
+        const canvas = document.querySelector('canvas.chart');
+        if (!canvas) return;
+        const data =
+            activeView === 'panel'
+              ? state.localHistory
+              : activeView === 'gateway'
+                ? state.gatewayHistory
+                : state.history,
+          trend = trendLabels[activeTrend],
+          rect = canvas.getBoundingClientRect();
+        if (rect.width === 0) return;
+        const ratio = Math.min(devicePixelRatio || 1, 2),
+          w = Math.round(rect.width),
+          h = Math.round(rect.height);
+        if (canvas.width !== Math.round(w * ratio) || canvas.height !== Math.round(h * ratio)) {
+          canvas.width = Math.round(w * ratio);
+          canvas.height = Math.round(h * ratio);
+        }
+        const c = canvas.getContext('2d');
+        c.setTransform(ratio, 0, 0, ratio, 0, 0);
+        c.clearRect(0, 0, w, h);
+        const left = 38,
+          right = w - 8,
+          top = 10,
+          bottom = h - 21;
+        const colors = ['#7ab8ff', '#53dcb8'];
+        c.font = '11px system-ui';
+        c.lineWidth = 1;
+        c.textAlign = 'right';
+        c.textBaseline = 'middle';
+        for (let i = 0; i < 5; i++) {
+          const y = top + (i * (bottom - top)) / 4;
+          c.strokeStyle = '#294058';
+          c.beginPath();
+          c.moveTo(left, y + 0.5);
+          c.lineTo(right, y + 0.5);
+          c.stroke();
+          c.fillStyle = '#a1b7d0';
+          c.fillText(String(Math.round(trend.ceil - ((trend.ceil - trend.floor) * i) / 4)), left - 6, y);
+        }
+        c.textBaseline = 'top';
+        c.textAlign = 'center';
+        for (let i = 0; i < 5; i++) {
+          const x = left + ((right - left) * i) / 4;
+          c.fillStyle = '#91a8c2';
+          c.fillText(i === 4 ? '现在' : `${60 - i * 15}s`, x, bottom + 7);
+        }
+        trend.keys.forEach((key, index) => {
+          c.beginPath();
+          c.strokeStyle = colors[index];
+          c.lineWidth = 2;
+          let has = false;
+          data.forEach((sample, i) => {
+            if (!sample) {
+              has = false;
+              return;
+            }
+            const x = left + ((right - left) * i) / historicSeconds,
+              y =
+                bottom -
+                ((clamp(sample[key], trend.floor, trend.ceil) - trend.floor) / (trend.ceil - trend.floor)) *
+                  (bottom - top);
+            if (has) c.lineTo(x, y);
+            else c.moveTo(x, y);
+            has = true;
+          });
+          c.stroke();
+          const recent = data[data.length - 1];
+          if (recent) {
+            const y =
+              bottom -
+              ((clamp(recent[key], trend.floor, trend.ceil) - trend.floor) / (trend.ceil - trend.floor)) *
+                (bottom - top);
+            c.beginPath();
+            c.arc(right, y, 3, 0, Math.PI * 2);
+            c.fillStyle = colors[index];
+            c.fill();
+          }
+        });
+        canvas.setAttribute(
+          'aria-label',
+          `${trend.title}，最新 ${trend.keys.map((key, i) => `${trend.series[i]} ${endpointSample(activeView)?.[key] ?? '无样本'} ${trend.unit}`).join('，')}`,
+        );
+        document
+          .querySelectorAll('[data-legend]')
+          .forEach(
+            (el) =>
+              (el.innerHTML = trend.series
+                .map(
+                  (name, i) =>
+                    `<span class="${i ? 'second' : ''}"><i aria-hidden="true"></i>${name} · ${trend.unit}</span>`,
+                )
+                .join('')),
+          );
+        const hint = document.querySelector('[data-chart-note]');
+        if (hint)
+          hint.textContent = isStale(activeView)
+            ? '采样缺口表示链路中断，保留历史数据与最后采样。'
+            : '趋势按收到的采样绘制，时间轴持续更新。';
+      }
+      function visibleLogs(endpoint, full) {
+        let rows = state.logs
+          .filter((row) => row.seen.has(endpoint))
+          .slice()
+          .reverse();
+        if (full) {
+          if (filters.level === 'warn') rows = rows.filter((r) => r.level !== 'info');
+          else if (filters.level !== 'all') rows = rows.filter((r) => r.level === filters.level);
+          if (filters.source !== 'all') rows = rows.filter((r) => r.source === filters.source);
+          const q = filters.query.toLowerCase().trim();
+          if (q)
+            rows = rows.filter((r) =>
+              [r.commandId, r.seq, r.kind, r.message].join(' ').toLowerCase().includes(q),
+            );
+        }
+        return rows;
+      }
+      function paintLogs(force = false) {
+        const tbody = document.querySelector('[data-logs]');
+        if (tbody && (force || lastRenderedRevision !== logRevision)) {
+          if (!force && document.activeElement?.closest('tbody') === tbody) return;
+          lastRenderedRevision = logRevision;
+          const endpoint = tbody.dataset.logs,
+            full = tbody.dataset.full === 'true',
+            rows = visibleLogs(endpoint, full),
+            per = full ? 20 : 5,
+            pagesTotal = Math.max(1, Math.ceil(rows.length / per));
+          filters.page = clamp(filters.page, 1, pagesTotal);
+          const shown = rows.slice(full ? (filters.page - 1) * per : 0, (full ? filters.page : 1) * per);
+          tbody.innerHTML = shown.length
+            ? shown
+                .map(
+                  (r) =>
+                    `<tr><td class="when mono">${time(r.at)}</td><td class="source-cell">${labels[r.source] || r.source} → ${labels[r.target] || r.target}</td><td class="mono ev-type">${esc(r.kind)}</td><td><span class="level ${r.level === 'warn' ? 'warn' : r.level === 'error' ? 'bad' : 'info'}">${r.level.toUpperCase()}</span></td><td class="message">${esc(r.message)}</td><td>${r.commandId ? `<button class="trace-link mono" data-trace="${r.commandId}">${r.commandId}</button>` : `<span class="mono muted">${r.seq ?? '—'}</span>`}</td></tr>`,
+                )
+                .join('')
+            : `<tr><td colspan="6" class="empty">没有符合条件的通信事件</td></tr>`;
+          if (full) {
+            document.querySelector('[data-log-count]').textContent =
+              `${rows.length} 条 · 第 ${filters.page} / ${pagesTotal} 页`;
+            document.querySelector('[data-page-log="-1"]').disabled = filters.page === 1;
+            document.querySelector('[data-page-log="1"]').disabled = filters.page === pagesTotal;
+            const trace = document.getElementById('trace');
+            if (trace) {
+              const cmd = state.commands.find((c) => c.id === filters.query.trim());
+              trace.hidden = !cmd;
+              if (cmd)
+                trace.innerHTML = `<div class="trace-box"><div class="trace-title"><strong class="mono">${cmd.id}</strong><span class="${cmd.status === 'done' ? 'green' : 'warn'}">${cmd.status === 'unknown' ? '结果未确认' : cmd.message}</span></div><div class="steps">${commandSteps(cmd)}</div><p class="sub">目标亮度 ${cmd.target}% · ${time(cmd.created)}${cmd.seq ? ` · UART seq=${cmd.seq}` : ''}</p></div>`;
+            }
+          }
+        }
+        const tftLogs = document.getElementById('tft-logs');
+        if (tftLogs && (force || tftLogs.dataset.rev !== String(logRevision))) {
+          tftLogs.dataset.rev = String(logRevision);
+          tftLogs.innerHTML = state.logs
+            .filter((r) => r.seen.has('panel'))
+            .slice(-3)
+            .reverse()
+            .map(
+              (r) =>
+                `<div class="tft-log" data-tft-state="${r.level === 'warn' ? 'warn' : 'green'}" title="${esc(r.message)}">${time(r.at)} ${esc(r.kind)} ${esc(r.message)}</div>`,
+            )
+            .join('');
+        }
+      }
+      const businessFrame = (r) =>
+        r.action === 'guest_tx' &&
+        ['PING', 'SAMPLE', 'HELLO', 'HELLO_ACK', 'SET', 'RESULT', 'GATEWAY_STATUS', 'LINK_STATS'].includes(r.kind);
+      const anomalous = (r) =>
+        Boolean(r.fault) || r.action.startsWith('drop_') || ['corrupt_crc', 'replay', 'link_down'].includes(r.action);
+      function replayRows() {
+        return replay.rows.filter(
+          (r) =>
+            (!replayFilters.seq || String(r.seq ?? '') === replayFilters.seq.trim()) &&
+            (replayFilters.scope === 'all' ||
+              (replayFilters.scope === 'guest' && businessFrame(r)) ||
+              (replayFilters.scope === 'anomaly' && anomalous(r))) &&
+            (replayFilters.source === 'all' || r.source === replayFilters.source),
+        );
+      }
+      function renderReplay() {
+        const tbody = document.getElementById('replay-rows');
+        if (!tbody) return;
+        const rows = replayRows(),
+          per = 20,
+          total = Math.max(1, Math.ceil(rows.length / per));
+        replayFilters.page = clamp(replayFilters.page, 1, total);
+        tbody.replaceChildren();
+        const add = (row, text, cls = '') => {
+          const td = document.createElement('td');
+          td.textContent = String(text ?? '—');
+          if (cls) td.className = cls;
+          row.append(td);
+          return td;
+        };
+        if (!rows.length) {
+          const tr = document.createElement('tr');
+          const td = add(
+            tr,
+            replay.name ? '没有符合条件的记录' : '请选择双机 QEMU 输出的 wire.jsonl',
+            'empty',
+          );
+          td.colSpan = 7;
+          tbody.append(tr);
+        }
+        rows.slice((replayFilters.page - 1) * per, replayFilters.page * per).forEach((rec) => {
+          const tr = document.createElement('tr');
+          add(tr, Number.isFinite(rec.elapsed_ms) ? `${(rec.elapsed_ms / 1000).toFixed(3)} s` : '—', 'mono');
+          add(tr, rec.fault || rec.action, 'mono action-cell ' + (anomalous(rec) ? 'warn' : 'info'));
+          add(tr, `${rec.source ?? '—'} → ${rec.target ?? '—'}`, 'mono');
+          add(tr, rec.kind, 'mono ev-type');
+          add(tr, rec.seq, 'mono');
+          add(tr, rec.stage);
+          const td = document.createElement('td');
+          const btn = document.createElement('button');
+          btn.className = 'trace-link';
+          btn.textContent = '详情';
+          btn.addEventListener('click', () => {
+            replay.selected = rec;
+            paintReplayDetail();
+          });
+          td.append(btn);
+          tr.append(td);
+          tbody.append(tr);
+        });
+        document.querySelector('[data-replay-count]').textContent = replay.rows.length;
+        document.querySelector('[data-replay-guests]').textContent = replay.rows.filter(businessFrame).length;
+        document.querySelector('[data-replay-anomalies]').textContent = replay.rows.filter(anomalous).length;
+        document.querySelector('[data-replay-ignored]').textContent = replay.ignored;
+        document.querySelector('[data-replay-invalid]').textContent = replay.invalid;
+        document.querySelector('[data-replay-page]').textContent =
+          `${rows.length} 条 · 第 ${replayFilters.page} / ${total} 页`;
+        document.querySelector('[data-replay-page-step="-1"]').disabled = replayFilters.page === 1;
+        document.querySelector('[data-replay-page-step="1"]').disabled = replayFilters.page === total;
+        document.getElementById('replay-notice').textContent = replay.name
+          ? '已读取 ' + replay.name
+          : '尚未导入测试文件';
+        paintReplayDetail();
+      }
+      function paintReplayDetail() {
+        const box = document.getElementById('replay-detail');
+        if (!box) return;
+        box.hidden = !replay.selected;
+        if (replay.selected)
+          document.getElementById('replay-raw').textContent = JSON.stringify(replay.selected, null, 2);
+      }
+      let fileGeneration = 0;
+      async function importFile(file) {
+        const generation = ++fileGeneration;
+        const notice = document.getElementById('replay-notice');
+        if (!file) return;
+        if (file.size > 8 * 1024 * 1024) {
+          if (notice) notice.textContent = '文件超过原型 8 MiB 内存上限';
+          return;
+        }
+        if (notice) notice.textContent = '正在读取文件…';
+        try {
+          const content = await file.text();
+          const rows = [];
+          let ignored = 0,
+            invalid = 0;
+          for (const line of content.split(/\r?\n/)) {
+            if (!line.trim()) continue;
+            let item;
+            try {
+              item = JSON.parse(line);
+            } catch {
+              invalid++;
+              continue;
+            }
+            if (!item || typeof item !== 'object' || typeof item.action !== 'string') {
+              invalid++;
+              continue;
+            }
+            if (item.action.startsWith('queue_') || item.action === 'forward') {
+              ignored++;
+              continue;
+            }
+            rows.push(item);
+          }
+          if (generation !== fileGeneration) return;
+          replay = { name: file.name, rows, ignored, invalid, selected: null };
+          replayFilters.page = 1;
+          renderReplay();
+        } catch (error) {
+          if (generation === fileGeneration && notice) notice.textContent = '无法读取日志文件，请重试。';
+        }
+      }
+      function paint() {
+        formatSnapshot();
+        paintCommand();
+        drawChart();
+        paintLogs();
+      }
+      function scaleTft() {
+        const box = document.querySelector('.tft-sizing');
+        if (!box) return;
+        const tft = box.querySelector('.tft');
+        const width = box.clientWidth;
+        tft.style.transform = `scale(${width / 480})`;
+        document
+          .querySelectorAll('[data-value="tftScale"]')
+          .forEach((el) => (el.textContent = `${width} × ${Math.round((width * 2) / 3)}`));
+      }
+      function render() {
+        if (resizeObserver) {
+          resizeObserver.disconnect();
+          resizeObserver = null;
+        }
+        view.innerHTML =
+          activeView === 'server' ? renderServer() : activeView === 'gateway' ? renderGateway() : renderPanel();
+        document
+          .querySelectorAll('[data-view]')
+          .forEach((el) => el.setAttribute('aria-pressed', String(el.dataset.view === activeView)));
+        document.querySelectorAll('[data-filter]').forEach((el) => (el.value = filters[el.dataset.filter]));
+        document
+          .querySelectorAll('[data-replay-filter]')
+          .forEach((el) => (el.value = replayFilters[el.dataset.replayFilter]));
+        lastRenderedRevision = -1;
+        paint();
+        renderReplay();
+        if (activeView === 'panel') {
+          scaleTft();
+          resizeObserver = new ResizeObserver(scaleTft);
+          resizeObserver.observe(document.querySelector('.tft-sizing'));
+        } else {
+          const chart = document.querySelector('canvas.chart');
+          if (chart) {
+            resizeObserver = new ResizeObserver(drawChart);
+            resizeObserver.observe(chart);
+          }
+        }
+      }
+      function cyclePanel(amount) {
+        const keys = Object.keys(panelPages);
+        activePanelPage = keys[(keys.indexOf(activePanelPage) + amount + keys.length) % keys.length];
+        render();
+      }
+      function exportLive() {
+        const rows = visibleLogs(activeView, true);
+        const cell = (value) => '"' + String(value ?? '').replace(/"/g, '""') + '"';
+        const csv = [
+          ['recorded_at', 'source', 'target', 'kind', 'level', 'message', 'command_id', 'seq'],
+          ...rows.map((r) => [
+            new Date(r.at).toISOString(),
+            r.source,
+            r.target,
+            r.kind,
+            r.level,
+            r.message,
+            r.commandId,
+            r.seq,
+          ]),
+        ]
+          .map((r) => r.map(cell).join(','))
+          .join('\r\n');
+        const url = URL.createObjectURL(new Blob(['\ufeff', csv], { type: 'text/csv;charset=utf-8' }));
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'gienah-demo-events.csv';
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 500);
+        announce('已导出当前模拟日志筛选结果');
+      }
+      function act(name) {
+        switch (name) {
+          case 'crc':
+            injectCrc();
+            break;
+          case 'clear-log-filters':
+            Object.assign(filters, { level: 'all', source: 'all', query: '', page: 1 });
+            render();
+            break;
+          case 'clear-replay-filters':
+            Object.assign(replayFilters, { seq: '', scope: 'all', source: 'all', page: 1 });
+            render();
+            break;
+          case 'close-replay-detail':
+            replay.selected = null;
+            paintReplayDetail();
+            break;
+          case 'export-live':
+            exportLive();
+            break;
+          case 'run-mode':
+            state.running = !state.running;
+            render();
+            break;
+          case 'knob':
+            state.knob = !state.knob;
+            render();
+            break;
+          case 'alarm':
+            state.alarmEnabled = !state.alarmEnabled;
+            render();
+            break;
+          case 'rtc-sync':
+            state.rtcOffset = 0;
+            feedback('panel', 'RTC 已用浏览器当前时间校准（模拟）');
+            break;
+          case 'calibration':
+            calibrationStep = 0;
+            state.calibrated = false;
+            render();
+            break;
+          case 'cal-target':
+            calibrationStep++;
+            if (calibrationStep >= 4) {
+              calibrationStep = -1;
+              state.calibrated = true;
+              state.feedback.panel = '触控四点校准完成（模拟）';
+            }
+            render();
+            break;
+          case 'cal-cancel':
+            calibrationStep = -1;
+            render();
+            break;
+          case 'touch-toggle':
+            touchDisabled = !touchDisabled;
+            render();
+            break;
+        }
+      }
+      document.addEventListener('click', (e) => {
+        const b = e.target.closest('button');
+        if (!b || b.disabled) return;
+        const d = b.dataset;
+        if (d.view) {
+          activeView = d.view;
+          filters.page = 1;
+          render();
+          return;
+        }
+        if (d.toggle) {
+          setFault(d.toggle);
+          return;
+        }
+        if (d.page) {
+          activePage = d.page;
+          render();
+          return;
+        }
+        if (d.trend) {
+          activeTrend = d.trend;
+          document
+            .querySelectorAll('[data-trend]')
+            .forEach((el) => el.setAttribute('aria-pressed', String(el.dataset.trend === activeTrend)));
+          const title = document.getElementById('chart-title');
+          if (title) title.textContent = trendLabels[activeTrend].title;
+          drawChart();
+          return;
+        }
+        if (d.refresh) {
+          refresh(d.refresh);
+          return;
+        }
+        if (d.send) {
+          requestBrightness(d.send);
+          return;
+        }
+        if (d.panelPage) {
+          activePanelPage = d.panelPage;
+          render();
+          return;
+        }
+        if (d.localBright) {
+          localBrightness(state.actual + Number(d.localBright));
+          render();
+          return;
+        }
+        if (d.mode) {
+          localMode(d.mode);
+          render();
+          return;
+        }
+        if (d.theme) {
+          state.theme = d.theme;
+          render();
+          return;
+        }
+        if (d.logMode) {
+          activeLogMode = d.logMode;
+          render();
+          return;
+        }
+        if (d.key) {
+          state.keyCount++;
+          if (d.key === 'prev' || d.key === 'next') {
+            cyclePanel(d.key === 'prev' ? -1 : 1);
+          } else if (d.key === 'up' || d.key === 'down') {
+            localBrightness(state.actual + (d.key === 'up' ? 5 : -5));
+            activePanelPage = 'lights';
+            render();
+          } else {
+            if (d.key === 'sos') {
+              state.sos = !state.sos;
+              state.muted = false;
+            } else if (d.key === 'mute') {
+              state.sos = false;
+              state.muted = !state.muted;
+            } else if (d.key === 'ds0-next' || d.key === 'ds0-prev') {
+              const modes = ['慢闪', '快闪', '双闪', '常亮'];
+              state.ds0Mode = modes[(modes.indexOf(state.ds0Mode) + (d.key === 'ds0-next' ? 1 : 3)) % 4];
+              state.sos = false;
+              state.muted = false;
+            }
+            log(
+              'info',
+              'panel',
+              'panel',
+              'LOCAL',
+              state.sos ? 'SOS 报警' : state.muted ? '本地关灯静音' : 'DS0 ' + state.ds0Mode,
+            );
+            publishSample(false);
+            render();
+          }
+          return;
+        }
+        if (d.trace) {
+          filters.query = d.trace;
+          filters.level = 'all';
+          filters.source = 'all';
+          filters.page = 1;
+          if (activeView === 'server') {
+            activePage = 'logs';
+            activeLogMode = 'live';
+          }
+          render();
+          return;
+        }
+        if (d.pageLog) {
+          filters.page += Number(d.pageLog);
+          paintLogs(true);
+          return;
+        }
+        if (d.replayPageStep) {
+          replayFilters.page += Number(d.replayPageStep);
+          renderReplay();
+          return;
+        }
+        if (d.act) act(d.act);
+      });
+      document.addEventListener('input', (e) => {
+        const d = e.target.dataset;
+        if (d.range) {
+          state.desired[d.range] = Number(e.target.value);
+          document
+            .querySelectorAll('[data-value="desired"]')
+            .forEach((el) => (el.textContent = state.desired[d.range] + '%'));
+          paintCommand();
+        }
+        if (d.filter === 'query') {
+          filters.query = e.target.value;
+          filters.page = 1;
+          paintLogs(true);
+        }
+        if (d.replayFilter === 'seq') {
+          replay.selected = null;
+          replayFilters.seq = e.target.value;
+          replayFilters.page = 1;
+          renderReplay();
+        }
+      });
+      document.addEventListener('change', (e) => {
+        const d = e.target.dataset;
+        if (d.filter && d.filter !== 'query') {
+          filters[d.filter] = e.target.value;
+          filters.page = 1;
+          paintLogs(true);
+        }
+        if (d.replayFilter && d.replayFilter !== 'seq') {
+          replay.selected = null;
+          replayFilters[d.replayFilter] = e.target.value;
+          replayFilters.page = 1;
+          renderReplay();
+        }
+        if (e.target.id === 'replay-file') importFile(e.target.files[0]);
+        if (e.target.id === 'alarm-time') state.alarm = e.target.value;
+      });
+      document.addEventListener('submit', (e) => {
+        if (e.target.id !== 'network-form') return;
+        e.preventDefault();
+        const f = new FormData(e.target),
+          host = String(f.get('host')).trim(),
+          port = Number(f.get('port'));
+        if (
+          !/^\d{1,3}(\.\d{1,3}){3}$/.test(host) ||
+          host.split('.').some((n) => Number(n) > 255) ||
+          !Number.isInteger(port) ||
+          port < 1 ||
+          port > 65535
+        ) {
+          feedback('gateway', '请输入合法 IPv4 地址及 1–65535 端口');
+          return;
+        }
+        state.network = { ...state.network, ssid: String(f.get('ssid')).trim(), host, port };
+        log('info', 'gateway', 'gateway', 'CONFIG', '保存模拟网络配置');
+        feedback('gateway', '设置已保存至当前原型会话');
+      });
+      seed();
+      const params = new URLSearchParams(location.search);
+      if (['server', 'gateway', 'panel'].includes(params.get('view'))) activeView = params.get('view');
+      if (Object.keys(pages).includes(params.get('page'))) activePage = params.get('page');
+      if (Object.keys(panelPages).includes(params.get('panel'))) activePanelPage = params.get('panel');
+      if (params.get('log') === 'replay') activeLogMode = 'replay';
+      render();
+      setInterval(tick, 1000);
+    </script>
+  </body>
+</html>

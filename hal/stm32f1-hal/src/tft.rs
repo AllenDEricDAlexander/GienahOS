@@ -35,11 +35,57 @@ trait Bus {
         }
     }
 
-    fn window(&mut self, cmd: u8, last: u16) {
+    fn window(&mut self, cmd: u8, first: u16, last: u16) {
         self.command(cmd);
-        for byte in [0, 0, (last >> 8) as u8, last as u8] {
+        for byte in [
+            (first >> 8) as u8,
+            first as u8,
+            (last >> 8) as u8,
+            last as u8,
+        ] {
             self.data(byte.into());
         }
+    }
+
+    fn landscape_window(&mut self) {
+        self.window(0x2a, 0, 479);
+        self.window(0x2b, 0, 319);
+    }
+}
+
+/// Synchronous (left, top, width, RGB565 pixels) write. Height is implicit.
+pub type Blit<'a> = dyn FnMut(u16, u16, u16, &[u16]) + 'a;
+
+fn update(bus: &mut impl Bus, draw: impl FnOnce(&mut Blit<'_>)) -> Result<(), HalError> {
+    let mut valid = true;
+    draw(&mut |x, y, w, pixels| {
+        if !valid
+            || w == 0
+            || x >= 480
+            || y >= 320
+            || w > 480 - x
+            || pixels.is_empty()
+            || pixels.len() % w as usize != 0
+            || pixels.len() / w as usize > (320 - y) as usize
+        {
+            valid = false;
+            return;
+        }
+        let h = (pixels.len() / w as usize) as u16;
+        bus.window(0x2a, x, x + w - 1);
+        bus.window(0x2b, y, y + h - 1);
+        bus.command(0x2c);
+        for &rgb in pixels {
+            bus.data(panel_color(rgb));
+        }
+    });
+    // SWRESET preserves the last window on this panel. Always restore it,
+    // including after malformed input, so the next probe sees the full size.
+    bus.landscape_window();
+    if valid {
+        Ok(())
+    } else {
+        Err(HalError::InvalidChannel)
     }
 }
 
@@ -70,8 +116,7 @@ fn show(
         }
     }
     bus.command(0x13);
-    bus.window(0x2a, 479);
-    bus.window(0x2b, 319);
+    bus.landscape_window();
     if bus.window_end(0x2a) != 479 || bus.window_end(0x2b) != 319 {
         return Err(HalError::ProtocolError);
     }
@@ -141,10 +186,44 @@ mod hardware {
     impl Drop for Port<'_> {
         fn drop(&mut self) {
             dsb();
-            let _ = Stm32GpioPin::into_push_pull_output(G, 12, true);
+            cortex_m::interrupt::free(|_| {
+                let _ = Stm32GpioPin::into_push_pull_output(G, 12, true);
+            });
             self.fsmc.bcr4().modify(|_, w| w.mbken().disabled());
             dsb();
         }
+    }
+
+    /// Write a batch of rectangles without resetting, blanking or probing.
+    ///
+    /// # Safety
+    /// A successful `show_ne4` must have configured the bus and panel. Keep
+    /// those pins and timings intact and exclude concurrent FSMC accesses.
+    pub unsafe fn update_ne4(
+        fsmc: &mut pac::FSMC,
+        draw: impl FnOnce(&mut Blit<'_>),
+    ) -> Result<(), HalError> {
+        if fsmc.bcr3().read().mbken().bit_is_set() || fsmc.bcr4().read().mbken().bit_is_set() {
+            return Err(HalError::Busy);
+        }
+        // Animation batches only write. Keep the 7-clock address setup,
+        // use 13 clocks for data, then restore the slower read/probe timing.
+        let saved = fsmc.btr4().read().bits();
+        fsmc.btr4().write(|w| w.bits(6 | (12 << 8) | (1 << 16)));
+        fsmc.bcr4().modify(|_, w| w.mbken().enabled());
+        dsb();
+        // PG12 shares CRH with general-purpose pins. Only mask interrupts
+        // for the register read/modify/write, never during pixel transfer.
+        cortex_m::interrupt::free(|_| config_crl_crh(G, 12, 0b1011));
+        let result = update(
+            &mut Port {
+                fsmc,
+                cycles_per_ms: 0,
+            },
+            draw,
+        );
+        fsmc.btr4().write(|w| w.bits(saved));
+        result
     }
 
     /// Paint a complete 480 x 320 RGB565 image as (color, length) runs.
@@ -211,7 +290,7 @@ mod hardware {
 }
 
 #[cfg(all(target_arch = "arm", not(feature = "qemu")))]
-pub use hardware::show_ne4;
+pub use hardware::{show_ne4, update_ne4};
 
 #[cfg(test)]
 mod tests {
@@ -229,6 +308,8 @@ mod tests {
         inverted: bool,
         stuck: bool,
         missing: Option<u8>,
+        patch: Option<[[u8; 4]; 2]>,
+        last_pixel: u16,
     }
 
     impl Bus for Panel {
@@ -257,10 +338,15 @@ mod tests {
                 COLMOD if !self.stuck => self.format = value as u8,
                 0x2a | 0x2b => self.windows[(self.cmd - 0x2a) as usize][self.pos] = value as u8,
                 0x2c => {
-                    assert_eq!(self.windows, [[0, 0, 1, 0xdf], [0, 0, 1, 0x3f]]);
+                    if self.enabled {
+                        assert!(self.inverted);
+                        self.patch = Some(self.windows);
+                    } else {
+                        assert_eq!(self.windows, [[0, 0, 1, 0xdf], [0, 0, 1, 0x3f]]);
+                    }
                     assert_eq!(self.format, 0x55);
-                    assert!(!self.enabled);
                     self.pixels += 1;
+                    self.last_pixel = value;
                 }
                 _ => {}
             }
@@ -331,6 +417,59 @@ mod tests {
             assert_eq!(panel.pixels, 480 * 320);
             assert_eq!(panel.mode, mode);
             assert!(panel.enabled && panel.inverted);
+        }
+    }
+
+    #[test]
+    fn patch_preserves_mode_inversion_and_full_window_for_reprobe() {
+        let mut p = Panel::default();
+        let fill = |span: &mut dyn FnMut(u16, u16)| {
+            for _ in 0..320 {
+                span(0, 480);
+            }
+        };
+        show(&mut p, 0xe0, fill).unwrap();
+        p.pixels = 0;
+        update(&mut p, |blit| {
+            blit(0, 0, 1, &[0xffff]);
+            blit(478, 318, 2, &[0x1234, 0x5678, 0x9abc, 0xf800]);
+        })
+        .unwrap();
+        assert_eq!(p.patch, Some([[1, 222, 1, 223], [1, 62, 1, 63]]));
+        assert_eq!((p.pixels, p.last_pixel), (5, 0x001f));
+        assert!(p.enabled && p.inverted && p.mode == 0xe0);
+        assert_eq!(p.windows, [[0, 0, 1, 223], [0, 0, 1, 63]]);
+        show(&mut p, 0x60, fill).unwrap();
+    }
+
+    #[test]
+    fn invalid_patches_stop_the_batch_and_restore_both_axes() {
+        let mut p = Panel {
+            enabled: true,
+            inverted: true,
+            format: 0x55,
+            ..Panel::default()
+        };
+        for (x, y, w, n) in [
+            (0, 0, 0, 1),
+            (2, 3, 1, 0),
+            (0, 0, 2, 3),
+            (479, 0, 2, 2),
+            (1, 319, 1, 2),
+            (u16::MAX, u16::MAX, 1, 1),
+            (1, 1, u16::MAX, 2),
+        ] {
+            p.pixels = 0;
+            assert_eq!(
+                update(&mut p, |blit| {
+                    blit(1, 2, 1, &[7]);
+                    blit(x, y, w, &[0; 3][..n]);
+                    blit(5, 6, 1, &[8]);
+                }),
+                Err(HalError::InvalidChannel)
+            );
+            assert_eq!(p.pixels, 1);
+            assert_eq!(p.windows, [[0, 0, 1, 223], [0, 0, 1, 63]]);
         }
     }
 

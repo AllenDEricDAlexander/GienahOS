@@ -222,7 +222,7 @@ def resolve(data, board, name, qemu=False):
         features.add("qemu")
 
     # Match the board stack declarations. Dynamic stacks already live in
-    # the kernel heap. The idle stack and trial-check stack are static.
+    # the kernel heap. Idle, trial check and the ZET6 TFT worker use static stacks.
     task_stacks = {}
     if not sdk:
         task_stacks["IDLE"] = 1024
@@ -230,6 +230,9 @@ def resolve(data, board, name, qemu=False):
             task_stacks["os_shell"] = 2304 if arm else 3328
         if demo:
             task_stacks.update(worker_rx=1152 if arm else 1408, sensor_tx=768, led_blinky=768)
+        if board == STM32_CORE and not qemu:
+            # Worst case: a detected TFT at 72 MHz starts the animation task.
+            task_stacks["tft_anim"] = 2048
         if net:
             task_stacks.update(iot_led_fx=1280, iot_btn_rst=2048)
             if web:
@@ -239,7 +242,7 @@ def resolve(data, board, name, qemu=False):
                 4608 if ota else 3072 if mqtt else 2304
             )
     needed = len(task_stacks) + int(rollback)
-    dynamic = [size for task, size in task_stacks.items() if task != "IDLE"]
+    dynamic = [size for task, size in task_stacks.items() if task not in ("IDLE", "tft_anim")]
     reserved = sum(dynamic) + 64 * len(dynamic)
     max_tasks = limit("max_tasks", 12, 4, 32)
     max_timers = limit("max_timers", 4, 1, 32)

@@ -86,7 +86,8 @@ def exercise(exe, profile, reuse):
             s.cmd("fs info", "FS Ram")
             s.until("stats", r"heartbeats=[1-9]\d*s, packets=[1-9]\d*, led_toggles=[1-9]")
         s.until("sys", r"Watchdog enabled=true clients=1 feeds=[1-9]\d* expired=false")
-        s.cmd("ps", *plan.task_stacks.keys())
+        # The optional animation task must not start without the panel.
+        s.cmd("ps", *(t for t in plan.task_stacks if t != "tft_anim"), absent=("tft_anim",))
         s.cmd("free", "failed=0")
         end = s.clock()
         check(all(a > b for a, b in zip(end, start)), "Ticks or context switches stopped")

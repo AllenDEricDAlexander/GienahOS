@@ -33,6 +33,8 @@ pub enum FlashStatus {
     Offline(HalError, Option<[u8; 3]>),
 }
 
+// Even without a shell, the board sets and owns the LED and button pins.
+#[cfg_attr(not(feature = "shell"), allow(dead_code))]
 struct Controls {
     led1: ActiveLowLed<Pin>,
     key0: Pin,
@@ -42,6 +44,21 @@ struct Controls {
 }
 
 static CONTROLS: SyncCell<Option<Controls>> = SyncCell::new(None);
+
+// Let a preempted TFT batch inherit the shell's priority and finish first.
+#[cfg(not(feature = "qemu"))]
+static CONTROL_LOCK: gienah_kernel::Mutex<()> = gienah_kernel::Mutex::new(());
+
+#[cfg(any(feature = "shell", not(feature = "qemu")))]
+fn with_controls<T>(f: impl FnOnce(&mut Controls) -> Result<T, HalError>) -> Result<T, HalError> {
+    #[cfg(not(feature = "qemu"))]
+    let _guard = CONTROL_LOCK
+        .lock(Timeout::from_ms(15))
+        .map_err(|_| HalError::Busy)?;
+    CONTROLS
+        .try_with(|io| f(io.as_mut().ok_or(HalError::NotAttached)?))
+        .unwrap_or(Err(HalError::Busy))
+}
 
 // Exclude USB, SWJ, BOOT1, SDIO, LSE, LCD/touch and the shared FSMC bus.
 // Dedicated controllers below use OS leases, including the ADC/PWM aliases.
@@ -153,18 +170,15 @@ fn command(args: &str, out: &mut dyn core::fmt::Write) {
     #[cfg(feature = "demo")]
     if args == "sram" {
         #[cfg(not(feature = "qemu"))]
-        let result = CONTROLS
-            .try_with(|panel| {
-                // U2 and the JP5 LCD connector share the bus. Keep NE4 high.
-                F.require_clock()?;
-                G.require_clock()?;
-                let _lcd_cs = Pin::into_push_pull_output(G, 12, true);
-                let panel = panel.as_mut().ok_or(HalError::NotAttached)?;
-                // All FSMC pins are excluded by header_pin and the memory is
-                // outside the allocator and application linker regions.
-                unsafe { gienah_stm32f1_hal::sram::check_sram_ne3(&mut panel.lcd.fsmc) }
-            })
-            .unwrap_or(Err(HalError::Busy));
+        let result = with_controls(|panel| {
+            // U2 and the JP5 LCD connector share the bus. Keep NE4 high.
+            F.require_clock()?;
+            G.require_clock()?;
+            let _lcd_cs = Pin::into_push_pull_output(G, 12, true);
+            // All FSMC pins are excluded by header_pin and the memory is
+            // outside the allocator and application linker regions.
+            unsafe { gienah_stm32f1_hal::sram::check_sram_ne3(&mut panel.lcd.fsmc) }
+        });
         #[cfg(feature = "qemu")]
         let result = Err::<(), _>(HalError::Unsupported);
         match result {
@@ -201,8 +215,7 @@ fn command(args: &str, out: &mut dyn core::fmt::Write) {
         }
         return;
     }
-    let state = CONTROLS.try_with(|panel| {
-        let io = panel.as_mut()?;
+    let state = with_controls(|io| {
         match args {
             "" | "keys" => {}
             "led1 on" => io.led1.turn_on(),
@@ -211,11 +224,11 @@ fn command(args: &str, out: &mut dyn core::fmt::Write) {
             "key0 down" | "key0 up" => io.key0.set_level(args.ends_with("down")),
             #[cfg(feature = "qemu")]
             "wk_up down" | "wk_up up" => io.key_up.set_level(args.ends_with("down")),
-            _ => return None,
+            _ => return Err(HalError::InvalidChannel),
         }
-        Some((io.led1.is_on(), io.key0.is_high(), io.key_up.is_high()))
+        Ok((io.led1.is_on(), io.key0.is_high(), io.key_up.is_high()))
     });
-    if let Some(Some((on, key0, key_up))) = state {
+    if let Ok((on, key0, key_up)) = state {
         let key = |high| if high { "down" } else { "up" };
         let _ = writeln!(
             out,
@@ -229,6 +242,8 @@ fn command(args: &str, out: &mut dyn core::fmt::Write) {
             key(key0),
             key(key_up)
         );
+    } else if matches!(state, Err(HalError::Busy)) {
+        let _ = writeln!(out, "Board controls busy");
     } else {
         let _ = writeln!(
             out,

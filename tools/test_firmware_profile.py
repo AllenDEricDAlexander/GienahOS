@@ -35,6 +35,7 @@ class Profiles(unittest.TestCase):
                 self.assertEqual("bootloader" in plan.features, name != "diagnostics")
                 self.assertTrue({"24c02", "w25q128", "gd25q128"} <= set(plan.drivers))
                 self.assertEqual("tft-dcs" in plan.drivers, not qemu)
+                self.assertEqual(plan.task_stacks.get("tft_anim"), None if qemu else 2048)
                 self.assertIsNone(plan.app)
                 self.assertEqual(
                     firmware.startup_file(plan),
@@ -75,6 +76,11 @@ class Profiles(unittest.TestCase):
         self.assertEqual(load("diagnostics", ESP).boot, "direct")
 
     def test_idle_and_trial_use_no_task_heap(self):
+        for profile in ("diagnostics", "core", "files"):
+            physical = load(profile, STM32_CORE)
+            simulated = load(profile, STM32_CORE, qemu=True)
+            self.assertEqual(physical.heap_min_bytes, simulated.heap_min_bytes)
+            self.assertEqual(physical.task_slots_needed, simulated.task_slots_needed + 1)
         for profile, board in (("xtensa-trial", ESP), ("dual-slot", ARM)):
             p = load(profile, board, qemu=True)
             self.assertEqual(p.task_slots_needed, len(p.task_stacks) + 1)

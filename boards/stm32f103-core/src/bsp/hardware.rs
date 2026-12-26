@@ -1,4 +1,5 @@
 use super::*;
+use crate::banner::effects;
 use cortex_m::singleton;
 use gienah_stm32f1_hal::stm32f1xx_hal::pac::{self, interrupt};
 use gienah_stm32f1_hal::{
@@ -9,14 +10,16 @@ pub type Pin = gienah_stm32f1_hal::Stm32GpioPin;
 #[cfg(feature = "watchdog")]
 pub type Watchdog = pac::IWDG;
 
-// The external SRAM shares the parallel bus. The LCD refreshes from its
-// own GRAM after a draw and needs no periodic work or heap allocation.
+// The LCD refreshes from its own GRAM between short, exclusive bus leases.
 pub(super) struct Lcd {
     pub(super) fsmc: pac::FSMC,
     backlight: Pin,
     hclk: u32,
     mode: u8,
     online: bool,
+    stack: Option<&'static mut [u8; 2048]>,
+    worker: bool,
+    animation: effects::Animation,
 }
 
 // JP5 mounted as on the tested 3.5" Puzhong module. Swap axes and reverse
@@ -36,15 +39,64 @@ impl Lcd {
             })?;
         }
         self.online = true;
+        self.animation.reset();
         self.backlight.set_high();
+        // Leave the banner static at the fallback clock. A missing panel
+        // consumes no task slot and a later successful reset can start it.
+        if hclk == 72_000_000 {
+            if let Some(stack) = self.stack.take() {
+                self.worker = gienah_kernel::spawn_static(
+                    "tft_anim",
+                    1,
+                    stack,
+                    animate,
+                    core::ptr::null_mut(),
+                )
+                .is_ok();
+                self.animation.enabled = self.worker;
+            }
+        }
         Ok(())
+    }
+
+    fn draw_batch(&mut self) -> Result<bool, HalError> {
+        if !self.online || !self.backlight.is_set_high() {
+            return Ok(false);
+        }
+        let Some((part, time, lit)) = self.animation.next() else {
+            return Ok(false);
+        };
+        // SAFETY: show_ne4 configured the panel. with_controls excludes
+        // the other FSMC user (SRAM) and all mode changes for this batch.
+        unsafe {
+            gienah_stm32f1_hal::tft::update_ne4(&mut self.fsmc, |blit| {
+                effects::batch(part, time, lit, blit);
+            })?;
+        }
+        Ok(self.animation.complete())
+    }
+}
+
+fn animate(_: *mut ()) {
+    use gienah_kernel::{delay_ticks, tick_count};
+    const PERIOD: u32 = gienah_kernel::config::TICK_RATE_HZ / 25;
+    loop {
+        let start = tick_count();
+        for _ in 0..effects::BATCHES {
+            if !matches!(with_controls(|io| io.lcd.draw_batch()), Ok(true)) {
+                break;
+            }
+        }
+        // Never catch up with a busy loop. Idle needs time to service IWDG.
+        let elapsed = tick_count().wrapping_sub(start);
+        delay_ticks(PERIOD.saturating_sub(elapsed).max(2));
     }
 }
 
 #[cfg(feature = "shell")]
 pub(super) fn lcd_command(action: &str, out: &mut dyn core::fmt::Write) {
-    let result = CONTROLS.try_with(|io| {
-        let lcd = &mut io.as_mut().ok_or(HalError::NotAttached)?.lcd;
+    let result = with_controls(|io| {
+        let lcd = &mut io.lcd;
         if !lcd.online && action != "reset" {
             return Err(HalError::NotAttached);
         }
@@ -52,6 +104,9 @@ pub(super) fn lcd_command(action: &str, out: &mut dyn core::fmt::Write) {
             "" => {}
             "on" => lcd.backlight.set_high(),
             "off" => lcd.backlight.set_low(),
+            "fx on" if !lcd.worker => return Err(HalError::Unsupported),
+            "fx on" => lcd.animation.enabled = true,
+            "fx off" => lcd.animation.enabled = false,
             "mirror" | "flip" | "reset" => {
                 lcd.mode = match action {
                     "mirror" => lcd.mode ^ 0x80, // MV swaps row and column
@@ -62,19 +117,43 @@ pub(super) fn lcd_command(action: &str, out: &mut dyn core::fmt::Write) {
             }
             _ => return Err(HalError::InvalidChannel),
         }
-        Ok((lcd.backlight.is_set_high(), lcd.mode))
+        Ok((
+            lcd.backlight.is_set_high(),
+            lcd.mode,
+            lcd.animation.enabled,
+            lcd.animation.frames,
+        ))
     });
-    match result.unwrap_or(Err(HalError::Busy)) {
-        Ok((lit, mode)) => {
+    match result {
+        Ok((lit, mode, enabled, frames)) => {
             let state = if lit { "on" } else { "off" };
+            let fx = if !enabled {
+                "off"
+            } else if lit {
+                "on"
+            } else {
+                "paused"
+            };
             let _ = writeln!(
                 out,
-                "TFT 480x320 RGB565 backlight={} MADCTL={:#04x}",
-                state, mode
+                "TFT 480x320 RGB565 backlight={} MADCTL={:#04x} fx={} frames={}",
+                state, mode, fx, frames
             );
         }
         Err(HalError::InvalidChannel) => {
-            let _ = writeln!(out, "Usage: board lcd [on|off|mirror|flip|reset]");
+            let _ = writeln!(
+                out,
+                "Usage: board lcd [on|off|fx on|fx off|mirror|flip|reset]"
+            );
+        }
+        Err(HalError::Busy) => {
+            let _ = writeln!(out, "TFT busy");
+        }
+        Err(HalError::Unsupported) if action == "fx on" => {
+            let _ = writeln!(
+                out,
+                "TFT effects unavailable (requires 72 MHz and a task slot)"
+            );
         }
         Err(e) => {
             let _ = writeln!(out, "TFT offline: {:?}", e);
@@ -129,6 +208,11 @@ pub(super) fn init() -> (Board, Controls) {
             hclk: clock.sysclk_hz,
             mode: LANDSCAPE,
             online: false,
+            // The default Cortex-M heap is 6 KiB, already shared by the
+            // shell and demo tasks. Keep this stack out of the allocator.
+            stack: singleton!(: [u8; 2048] = [0; 2048]),
+            worker: false,
+            animation: effects::Animation::default(),
         },
     };
 

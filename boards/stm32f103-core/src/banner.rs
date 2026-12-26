@@ -1,4 +1,6 @@
 //! Stream one landscape frame without allocating a framebuffer or a line buffer.
+#[path = "effects.rs"]
+pub mod effects;
 const ART: &[u8] = include_bytes!("../assets/gienah.rle");
 const SKY: u16 = 0x0884;
 const LABEL: u16 = 0x9dba;

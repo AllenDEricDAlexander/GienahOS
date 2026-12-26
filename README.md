@@ -2,7 +2,7 @@
 
 GienahOS 是面向单核 MCU 的 Rust `no_std` 实时操作系统。应用、驱动和可选服务在构建时静态链接到同一份固件。原生内核按优先级抢占调度，任务共用地址空间。项目不要求 UEFI、MMU、用户态进程或运行时动态装载器，也不承诺 FreeRTOS 的 API 或 ABI 兼容。
 
-目前支持 ESP8266、STM32F103C8 BluePill 和 [STM32F103ZET6 核心板 V1.3](boards/stm32f103-core/README.md)。ZET6 版支持 3.5 寸 TFT 开机画面、板载 SPI Flash 和 1 MiB 外部 SRAM 诊断，接上 USB_TTL 即可通过串口操作。
+目前支持 ESP8266、STM32F103C8 BluePill 和 [STM32F103ZET6 核心板 V1.3](boards/stm32f103-core/README.md)。ZET6 版支持 3.5 寸 TFT 动态开机画面、板载 SPI Flash 和 1 MiB 外部 SRAM 诊断，接上 USB_TTL 即可通过串口操作。
 
 ## 先运行一块板
 
@@ -148,7 +148,7 @@ make firmware BOARD=stm32f103-core PROFILE=diagnostics
 
 首次使用 ZET6 时，选 `BOARD=stm32f103-core PROFILE=diagnostics`。把生成的 `target/firmware/stm32f103-core/diagnostics/hardware/direct/factory.hex` 写入并校验。HEX 自带地址，使用同目录的 `factory.bin` 时起始地址为 `0x08000000`。旧的 `make build-stm32` 和 `make qemu-stm32` 固定选择 BluePill。
 
-连接板载 **USB_TTL**，以 **115200、8N1** 打开串口。接入兼容的 3.5 寸 TFT 后，启动时显示 GienahOS 图标、芯片型号、实际时钟和固件版本。无屏时仍可使用 Shell。运行 `sys`、`stats` 和 `board lcd` 查看系统与屏幕状态。接线、串口下载和显示方向调整见[上板指南](boards/stm32f103-core/README.md)。
+连接板载 **USB_TTL**，以 **115200、8N1** 打开串口。接入兼容的 3.5 寸 TFT 后，72 MHz 下默认显示带欧泊流光字标和星尘粒子的 GienahOS 开机画面。用 `board lcd` 查看帧计数，`board lcd fx off` 恢复静态画面，`board lcd fx on` 重新开启动画。无屏时仍可使用 Shell。接线、串口下载和显示方向调整见[上板指南](boards/stm32f103-core/README.md)。
 
 ### ESP8266
 

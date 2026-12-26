@@ -32,11 +32,6 @@ fn main() -> ! {
     kinfo!("USART1 PA9(TX)/PA10(RX) 115200 8N1 | JP3 1-2,3-4 | USB_TTL");
     #[cfg(feature = "qemu")]
     kinfo!("QEMU lm3s6965evb | PL011 UART0 | simulated board peripherals");
-    #[cfg(not(feature = "qemu"))]
-    match bsp::show_banner() {
-        Ok(()) => kinfo!("TFT 480x320 RGB565 | FSMC NE4 | GienahOS banner"),
-        Err(e) => kinfo!("TFT offline: {:?}", e),
-    }
     match board.flash {
         bsp::FlashStatus::Online(name, [a, b, c]) => kinfo!(
             "{} JEDEC={:02X}{:02X}{:02X} files={}",
@@ -68,6 +63,12 @@ fn main() -> ! {
     }
     #[cfg(feature = "bootloader")]
     boot::init();
+    // Reserve the mandatory task slots before the optional animation worker.
+    #[cfg(not(feature = "qemu"))]
+    match bsp::show_banner() {
+        Ok(()) => kinfo!("TFT 480x320 RGB565 | FSMC NE4 | GienahOS banner"),
+        Err(e) => kinfo!("TFT offline: {:?}", e),
+    }
     #[cfg(feature = "watchdog")]
     bsp::enable_watchdog(board.watchdog);
 

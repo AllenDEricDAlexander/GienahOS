@@ -24,22 +24,26 @@
 
 接入兼容的 320×480、16 位 8080 并口屏后，三个硬件配置都会自动探测屏幕，横屏显示 GienahOS、芯片型号、当前主频和固件版本。屏幕缺失或寄存器回读失败时打印 `TFT offline`，继续启动 Shell。可选的 `disp0` 仍然指外接 SSD1306，未接 OLED 时它离线不影响 TFT。
 
+72 MHz 下默认启用[欧泊流光与星尘](src/effects.rs)。彩光沿字形移动，68 颗粒子在背景中升起、闪烁和淡出。图标和底部信息保持静止。低优先级任务 `tft_anim` 以 25 帧/秒为目标，分批更新字标与粒子区域，每批结束后释放 FSMC，允许 `board sram` 在两批之间访问外部 SRAM。硬件固件为该任务预留 2 KiB 静态栈。未接屏时不启动动画任务，回退到 8 MHz 时显示静态画面。
+
 实测使用普中 3.5 寸 TFT。断电后按引脚定义核对接口及供电。核心板原理图中的 JP5 为 32 针，其他版本的插座针数和排列可能不同。数据总线 D0–D15 与外部 SRAM 共用，PG12 接 NE4，PG0 接 A10，PD4 接 RD，PD5 接 WR，PB0 为背光控制信号，复位与 NRST 共用。[FSMC 并口连接参考](https://www.st.com/resource/en/application_note/an2790-tft-lcd-interfacing-with-the-highdensity-stm32f10xxx-fsmc-stmicroelectronics.pdf)
 
 | 串口命令 | 功能 |
 | --- | --- |
-| `board lcd` | 查看 TFT 状态、背光控制和扫描方向 |
+| `board lcd` | 查看背光、扫描方向、特效状态和已完成的动画帧数。连续查询时 `fx=on` 对应的 `frames` 应递增 |
+| `board lcd fx off`、`board lcd fx on` | 恢复静态画面、重新开启动画。设置在本次运行期间有效 |
 | `board lcd mirror`、`board lcd flip` | 分别切换镜像和 180° 旋转，立即重绘 |
 | `board lcd reset` | 恢复默认方向并重新探测和绘制，仅复位 LCD 控制器 |
-| `board lcd off`、`board lcd on` | 切换 PB0 背光信号，实际亮灭取决于模块接线 |
+| `board lcd off`、`board lcd on` | 切换 PB0 背光信号，关闭时暂停刷新，开启时沿用原特效设置。实际亮灭取决于模块接线 |
 
 方向调整保存在 RAM，重启恢复默认值。实测模块的型号寄存器返回零，[驱动](../../hal/stm32f1-hal/src/tft.rs) 会检查原生窗口、扫描方向、像素格式和显示状态。该模块需要反色并交换红蓝通道，其他屏即使尺寸相同也可能需要不同的初始化序列。
 
-图标使用 [SVG 源文件](assets/gienah.svg) 和随代码提交的 RGB565 游程数据。[绘制代码](src/banner.rs) 直接写入屏幕显存，完成后释放 NE4，无需 300 KiB 整屏缓冲区。正常编译不依赖图形工具。修改 SVG 后，在仓库根目录执行以下命令重新生成 `assets/gienah.rle`，再重新构建硬件镜像。
+图标使用 [SVG 源文件](assets/gienah.svg) 和随代码提交的 RGB565 游程数据。[绘制代码](src/banner.rs) 直接写入屏幕显存，无需 300 KiB 整屏缓冲区。正常编译不依赖图形工具。修改 SVG 后，在仓库根目录执行以下命令。若移动了字标或图标，还需同步调整动画区域和粒子位置。主机测试会检查 256 个相位的局部更新、循环接缝和静态画面恢复。
 
 ```sh
 npm install --prefix target/tft-art --no-save --ignore-scripts @resvg/resvg-js@2.6.2
 NODE_PATH="$PWD/target/tft-art/node_modules" node boards/stm32f103-core/assets/pack.cjs
+python3 tools/test_stm32_tft.py
 ```
 
 ## 验收
@@ -48,7 +52,7 @@ NODE_PATH="$PWD/target/tft-art/node_modules" node boards/stm32f103-core/assets/p
 
 | 串口命令 | 检查项 |
 | --- | --- |
-| `sys`、`uptime`、`ps`、`free` | tick 和切换次数递增，5 个任务，空闲任务定期喂狗，`failed=0`。重复查看 `sys` 确认 `feeds` 递增 |
+| `sys`、`uptime`、`ps`、`free` | 诊断版有 5 个基础任务，启动动画后共 6 个。tick、切换次数和 `feeds` 递增，堆分配 `failed=0` |
 | `adc 4` | 读 PA4。每行的 `raw` 和毫伏来自同一次 12 位转换，毫伏值按 `raw × 3300 / 4095` 向下取整。浮空输入只适合检查命令链路 |
 | `pwm set 2 1000 500`、`pwm get 2`、`pwm off 2` | 先确认 PA2 没有其他输出驱动。输出期间 `adc 2` 会报告忙，关闭后可重新采样。用示波器或逻辑分析仪核对 PA2 波形 |
 | `stats` | `heartbeats`、`packets`、`led_toggles` 持续增长 |
@@ -87,7 +91,7 @@ uv run tools/check_stm32_core.py --port /dev/cu.usbserial-123
 | TIM2 | PA2 实测 50 Hz、1 kHz、10 kHz 和 0% 至 100% 多档占空比。1 Hz 切到 1 kHz、50% 时首个下降沿约 503 µs。读取 GPIO 输入电平，用同源 DWT 计时，未用示波器校准 |
 | 外部 SRAM | NE3 覆盖 1 MiB、524,288 个半字，逐块写入、验证两个字节通道并恢复，零错误。Shell 的 `board sram` 只做 21 点抽检 |
 | 独立看门狗 | 停止心跳后，喂狗计数停止增长，约 8.05 秒后自动重启，串口报告 `reset=IWDG` |
-| TFT | 按实物调整扫描方向和颜色，读回 480×320 共 153,600 个像素与预期一致。运行 SRAM 抽检后再次读屏，结果一致 |
+| TFT | 静态画面 480×320 共 153,600 个像素逐个比对通过。动态画面连续读回 256 帧及回绕后的两帧，逐帧显存校验值与主机渲染一致。穿插 SRAM 抽检后画面保持，关闭特效后恢复静态画面 |
 
 `core`、`files` 的引导和外部 NOR 文件写入由构建、主机测试及仿真覆盖。本次未在实板上擦写外部 NOR 或写入 EEPROM，也未进行物理断电试验。
 

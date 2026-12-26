@@ -32,6 +32,11 @@ mod rx_queue;
     any(test, all(target_arch = "arm", not(feature = "qemu")))
 ))]
 pub mod sram;
+#[cfg(all(
+    feature = "high",
+    any(test, all(target_arch = "arm", not(feature = "qemu")))
+))]
+pub mod tft;
 #[cfg(all(target_arch = "arm", not(feature = "qemu")))]
 pub use rx::BufferedUart1;
 #[cfg(all(target_arch = "arm", not(feature = "qemu")))]

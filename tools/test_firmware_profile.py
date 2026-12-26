@@ -34,6 +34,7 @@ class Profiles(unittest.TestCase):
                 self.assertEqual("flash-fs" in plan.features, name == "files")
                 self.assertEqual("bootloader" in plan.features, name != "diagnostics")
                 self.assertTrue({"24c02", "w25q128", "gd25q128"} <= set(plan.drivers))
+                self.assertEqual("tft-dcs" in plan.drivers, not qemu)
                 self.assertIsNone(plan.app)
                 self.assertEqual(
                     firmware.startup_file(plan),

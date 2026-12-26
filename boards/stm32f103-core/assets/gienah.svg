@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="256" viewBox="0 0 480 256" role="img" aria-label="GienahOS">
+  <title>GienahOS</title>
+  <defs>
+    <linearGradient id="night" x2="0" y2="1">
+      <stop stop-color="#080f22"/>
+      <stop offset=".4" stop-color="#101934"/>
+      <stop offset="1" stop-color="#081021"/>
+    </linearGradient>
+    <linearGradient id="rise" x1=".14" y1=".94" x2=".85" y2=".06">
+      <stop stop-color="#3973ff"/>
+      <stop offset=".48" stop-color="#52e5ff"/>
+      <stop offset="1" stop-color="#a2fff2"/>
+    </linearGradient>
+    <linearGradient id="set" x1=".88" y1=".08" x2=".24" y2=".92">
+      <stop stop-color="#4e95ff"/>
+      <stop offset=".58" stop-color="#7768ff"/>
+      <stop offset="1" stop-color="#bd9aff"/>
+    </linearGradient>
+    <linearGradient id="star" x2=".15" y2="1">
+      <stop stop-color="#8bf8ff"/>
+      <stop offset=".55" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#a9bfff"/>
+    </linearGradient>
+    <linearGradient id="ice" x2="0" y2="1">
+      <stop stop-color="#91f9ef"/>
+      <stop offset="1" stop-color="#49caff"/>
+    </linearGradient>
+    <path id="spark" d="M0-5Q.6-.6 4 0Q.6.6 0 5Q-.6.6-4 0Q-.6-.6 0-5Z"/>
+  </defs>
+  <path fill="url(#night)" d="M0 0h480v256H0z"/>
+  <!-- Two quiet constellations flank the mark. -->
+  <g fill="none" stroke="#23355a" stroke-width=".9">
+    <path d="M0 132L33 114 72 121 101 76 141 64M33 114L22 70"/>
+    <path d="M339 124L371 84 417 99 455 53 480 62M417 99L445 145 480 148"/>
+  </g>
+  <g fill="#567fb5">
+    <circle cx="33" cy="114" r="1.9"/><circle cx="22" cy="70" r="1.3"/>
+    <circle cx="72" cy="121" r="1.4"/><circle cx="141" cy="64" r="1.5"/>
+    <circle cx="339" cy="124" r="1.5"/><circle cx="417" cy="99" r="2"/>
+    <circle cx="455" cy="53" r="1.4"/><circle cx="445" cy="145" r="1.6"/>
+    <circle cx="63" cy="35" r="1.2"/><circle cx="167" cy="43" r="1.1"/>
+    <circle cx="320" cy="34" r="1.3"/><circle cx="400" cy="43" r="1.2"/>
+    <circle cx="128" cy="143" r="1.1"/><circle cx="375" cy="150" r="1.1"/>
+    <circle cx="44" cy="222" r="1.1"/><circle cx="413" cy="186" r="1.2"/>
+  </g>
+  <g fill="#426098">
+    <path d="M29 26h2v2h-2zM74 164h2v2h-2zM151 93h2v2h-2zM52 68h1v1h-1zM136 26h1v1h-1zM195 19h2v2h-2zM261 28h1v1h-1zM354 33h1v1h-1zM425 64h2v2h-2zM359 190h1v1h-1zM459 186h2v2h-2zM407 224h2v2h-2zM69 201h1v1h-1zM44 146h1v1h-1zM121 172h2v2h-2zM392 125h1v1h-1zM15 186h2v2h-2zM311 142h2v2h-2zM179 144h2v2h-2z"/>
+  </g>
+  <g fill="#91c7ff">
+    <use href="#spark" x="101" y="76"/><use href="#spark" x="371" y="84"/>
+    <use href="#spark" x="48" y="174"/><use href="#spark" x="440" y="213"/>
+  </g>
+  <!-- A four-point star and two interlocking facets echo the console diamond. -->
+  <g transform="translate(240 96)">
+    <ellipse rx="102" ry="24" transform="rotate(-20)" fill="none" stroke="#405e9c" stroke-width="1.25"/>
+    <path fill="#0f1934" d="M-61 0L0-61 61 0 0 61Z"/>
+    <path fill="url(#rise)" d="M-23 45L-58 10Q-68 0-58-10L-10-58Q0-68 10-58L31-37 19-25 0-44-44 0-17 27Z"/>
+    <path fill="url(#set)" d="M23-45L58-10Q68 0 58 10L10 58Q0 68-10 58L-31 37-19 25 0 44 44 0 17-27Z"/>
+    <path fill="url(#star)" d="M0-31C4-11 8-6 30 0 8 6 4 11 0 31-4 11-8 6-30 0-8-6-4-11 0-31Z"/>
+    <path d="M-102 0A102 24 0 0 0 102 0" transform="rotate(-20)" stroke="#9deafa" stroke-width="1.7" fill="none"/>
+    <circle cx="77" cy="-13.2" r="4" fill="#8cf8f0"/>
+    <circle cx="-74" cy="10" r="2.4" fill="#9d96ff"/>
+  </g>
+  <!-- Original outlined wordmark, independent of host fonts. -->
+  <g fill="#f5f8ff" transform="translate(89 181)" fill-rule="evenodd">
+    <path d="M42 8L36 14Q31 8 23 8C14 8 8.5 14.6 8.5 23.5S14.5 39 24 39Q30 39 35 35.8V27.5H23V20H43V40Q35 47 23.5 47C9.5 47 0 37 0 23.5S9.8 0 23 0Q35 0 42 8Z"/>
+    <path d="M50 12H58V46H50ZM49.3 3.3A4.7 4.7 0 1 1 58.7 3.3A4.7 4.7 0 1 1 49.3 3.3Z"/>
+    <path d="M97 31.5H72C73 37 77 40 82.5 40Q89 40 93 36L97 41Q92 47 82 47C71 47 64 39 64 29S71 11 81 11C92 11 99 20 97 31.5ZM72 25.8H89.8C89 20.4 85.8 17.6 81 17.6S73.2 20.5 72 25.8Z"/>
+    <path d="M104 12H112V16.3Q116.3 11 123 11C131 11 136 16.2 136 25.1V46H128V26.4C128 20.9 125 18.4 120.8 18.4C115.2 18.4 112 22.1 112 27.3V46H104Z"/>
+    <path d="M143 15.7Q149 11 158 11Q173 11 173 25.8V46H165.4V42Q161.3 47 154 47C146 47 141 42.3 141 36C141 29.8 145.6 25 155.3 25H165V24Q165 17.7 157 17.7Q151 17.7 146.3 21.2ZM165 30.8H156.2Q149 30.8 149 35.7Q149 40.7 155.9 40.7Q162.5 40.7 165 34.7Z"/>
+    <path d="M181-1H189V16.3Q193.3 11 200 11C208 11 213 16.2 213 25.1V46H205V26.4C205 20.9 202 18.4 197.8 18.4C192.2 18.4 189 22.1 189 27.3V46H181Z"/>
+    <g fill="url(#ice)">
+      <path d="M219 23.5A23.5 23.5 0 1 1 266 23.5A23.5 23.5 0 1 1 219 23.5ZM227.5 23.5C227.5 32.5 233.6 39 242.5 39S257.5 32.5 257.5 23.5 251.4 8 242.5 8 227.5 14.5 227.5 23.5Z"/>
+      <path d="M301 6L297 12Q291.5 7.5 284.5 7.5Q277.5 7.5 277.5 12.5C277.5 16.5 281 17.6 288.8 19.5C298.2 21.8 303 25.2 303 33.2C303 42 296.2 47 286 47Q275 47 267.8 39.8L272.8 33.8Q278.6 39.5 286.2 39.5Q294.8 39.5 294.8 34C294.8 30.4 292 28.9 284 26.9C274.3 24.6 269.4 21.2 269.4 13.1C269.4 5.3 275.8 0 285.2 0Q294.8 0 301 6Z"/>
+    </g>
+  </g>
+</svg>

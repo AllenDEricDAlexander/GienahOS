@@ -37,8 +37,8 @@ struct Controls {
     led1: ActiveLowLed<Pin>,
     key0: Pin,
     key_up: Pin,
-    #[cfg(all(feature = "demo", not(feature = "qemu")))]
-    fsmc: gienah_stm32f1_hal::stm32f1xx_hal::pac::FSMC,
+    #[cfg(not(feature = "qemu"))]
+    lcd: platform::Lcd,
 }
 
 static CONTROLS: SyncCell<Option<Controls>> = SyncCell::new(None);
@@ -111,9 +111,9 @@ pub fn init() -> Board {
     gienah_os::shell::register_command(
         "board",
         if cfg!(feature = "demo") {
-            "Keys | led1 on/off | eeprom <0..255> | sram (sample and restore)"
+            "Keys | led1 on/off | eeprom <0..255> | lcd | sram (sample and restore)"
         } else {
-            "Keys | led1 on/off | eeprom <0..255>"
+            "Keys | led1 on/off | eeprom <0..255> | lcd"
         },
         command,
     )
@@ -134,8 +134,22 @@ pub fn init() -> Board {
 #[cfg(feature = "watchdog")]
 pub use platform::enable_watchdog;
 
+#[cfg(not(feature = "qemu"))]
+pub fn show_banner() -> Result<(), HalError> {
+    CONTROLS
+        .try_with(|io| io.as_mut().ok_or(HalError::NotAttached)?.lcd.show())
+        .unwrap_or(Err(HalError::Busy))
+}
+
 #[cfg(feature = "shell")]
 fn command(args: &str, out: &mut dyn core::fmt::Write) {
+    if args == "lcd" || args.starts_with("lcd ") {
+        #[cfg(feature = "qemu")]
+        let _ = writeln!(out, "TFT unavailable in QEMU");
+        #[cfg(not(feature = "qemu"))]
+        platform::lcd_command(args[3..].trim(), out);
+        return;
+    }
     #[cfg(feature = "demo")]
     if args == "sram" {
         #[cfg(not(feature = "qemu"))]
@@ -148,7 +162,7 @@ fn command(args: &str, out: &mut dyn core::fmt::Write) {
                 let panel = panel.as_mut().ok_or(HalError::NotAttached)?;
                 // All FSMC pins are excluded by header_pin and the memory is
                 // outside the allocator and application linker regions.
-                unsafe { gienah_stm32f1_hal::sram::check_sram_ne3(&mut panel.fsmc) }
+                unsafe { gienah_stm32f1_hal::sram::check_sram_ne3(&mut panel.lcd.fsmc) }
             })
             .unwrap_or(Err(HalError::Busy));
         #[cfg(feature = "qemu")]
@@ -216,6 +230,9 @@ fn command(args: &str, out: &mut dyn core::fmt::Write) {
             key(key_up)
         );
     } else {
-        let _ = writeln!(out, "Usage: board [keys | led1 on/off | eeprom <0..255>]");
+        let _ = writeln!(
+            out,
+            "Usage: board [keys | led1 on/off | eeprom <0..255> | lcd]"
+        );
     }
 }

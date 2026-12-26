@@ -222,6 +222,7 @@ def exercise_core_board(s, banner, devices, demo):
     s.cmd("board key0 up", "KEY0(PE4)=up", "WK_UP(PA0)=down")
     s.cmd("board wk_up up", "WK_UP(PA0)=up")
     s.cmd("board led1 off", "LED1(PE5)=off")
+    s.cmd("board lcd", "TFT unavailable in QEMU")
     s.cmd("board eeprom 255", "24C02[255]=0xFF")
     s.cmd("board eeprom 256", "Usage:")
     if demo:

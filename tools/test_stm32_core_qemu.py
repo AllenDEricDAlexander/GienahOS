@@ -58,13 +58,14 @@ def exercise(exe, profile, reuse):
         check("STM32F103ZET6" in banner and "USART1 PA9" in banner, banner)
         check(("BOOT CONFIRMED A" in banner) == (plan.boot == "stm32-loader"), banner)
         # The model provides USART and SPI registers but no RCC, NOR, or I2C pins.
-        for marker in ("HSI fallback", "SPI NOR offline", "24C02 offline"):
+        for marker in ("HSI fallback", "SPI NOR offline", "24C02 offline", "TFT offline"):
             check(marker in banner, banner)
         start = s.clock()
         s.paste("help", "Show available commands")
         s.paste("gpio mode 68 out", "resource busy")
         s.paste("pwm set 0 1000 500", "resource busy")
         s.paste("board eeprom 255", "read failed")
+        s.paste("board lcd", "TFT offline")
         s.paste("adc 1", "timed out")
         s.paste("gpio get 102", "unsupported")
         s.paste("board", "KEY0(PE4)")

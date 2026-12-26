@@ -178,6 +178,8 @@ def resolve(data, board, name, qemu=False):
         raise ValueError(f"{board} has no file storage partition")
     if board == STM32_CORE:
         drivers.update(("24c02", "w25q128", "gd25q128"))
+        if not qemu:
+            drivers.add("tft-dcs")
     if not native and drivers & {"esp-at", "hspi"}:
         raise ValueError("This board does not route ESP-AT or HSPI")
     if native and net:

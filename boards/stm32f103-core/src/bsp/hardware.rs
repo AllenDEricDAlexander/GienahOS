@@ -9,6 +9,79 @@ pub type Pin = gienah_stm32f1_hal::Stm32GpioPin;
 #[cfg(feature = "watchdog")]
 pub type Watchdog = pac::IWDG;
 
+// The external SRAM shares the parallel bus. The LCD refreshes from its
+// own GRAM after a draw and needs no periodic work or heap allocation.
+pub(super) struct Lcd {
+    pub(super) fsmc: pac::FSMC,
+    backlight: Pin,
+    hclk: u32,
+    mode: u8,
+    online: bool,
+}
+
+// JP5 mounted as on the tested 3.5" Puzhong module. Swap axes and reverse
+// both scan directions. The default puts the symbol above the wordmark.
+const LANDSCAPE: u8 = 0xe0; // MADCTL: MY | MX | MV
+
+impl Lcd {
+    pub(super) fn show(&mut self) -> Result<(), HalError> {
+        self.backlight.set_low();
+        self.online = false;
+        let hclk = self.hclk;
+        // SAFETY: CONTROLS exclusively owns both FSMC clients and the
+        // board pin filter excludes NE3, NE4, RS, WR, RD and all data pins.
+        unsafe {
+            gienah_stm32f1_hal::tft::show_ne4(&mut self.fsmc, hclk, self.mode, |emit| {
+                crate::banner::paint(env!("CARGO_PKG_VERSION"), hclk, emit)
+            })?;
+        }
+        self.online = true;
+        self.backlight.set_high();
+        Ok(())
+    }
+}
+
+#[cfg(feature = "shell")]
+pub(super) fn lcd_command(action: &str, out: &mut dyn core::fmt::Write) {
+    let result = CONTROLS.try_with(|io| {
+        let lcd = &mut io.as_mut().ok_or(HalError::NotAttached)?.lcd;
+        if !lcd.online && action != "reset" {
+            return Err(HalError::NotAttached);
+        }
+        match action {
+            "" => {}
+            "on" => lcd.backlight.set_high(),
+            "off" => lcd.backlight.set_low(),
+            "mirror" | "flip" | "reset" => {
+                lcd.mode = match action {
+                    "mirror" => lcd.mode ^ 0x80, // MV swaps row and column
+                    "flip" => lcd.mode ^ 0xc0,
+                    _ => LANDSCAPE,
+                };
+                lcd.show()?;
+            }
+            _ => return Err(HalError::InvalidChannel),
+        }
+        Ok((lcd.backlight.is_set_high(), lcd.mode))
+    });
+    match result.unwrap_or(Err(HalError::Busy)) {
+        Ok((lit, mode)) => {
+            let state = if lit { "on" } else { "off" };
+            let _ = writeln!(
+                out,
+                "TFT 480x320 RGB565 backlight={} MADCTL={:#04x}",
+                state, mode
+            );
+        }
+        Err(HalError::InvalidChannel) => {
+            let _ = writeln!(out, "Usage: board lcd [on|off|mirror|flip|reset]");
+        }
+        Err(e) => {
+            let _ = writeln!(out, "TFT offline: {:?}", e);
+        }
+    }
+}
+
 #[interrupt]
 fn USART1() {
     BufferedUart1::on_interrupt();
@@ -50,8 +123,13 @@ pub(super) fn init() -> (Board, Controls) {
         led1: ActiveLowLed(Pin::into_push_pull_output(E, 5, true)),
         key0: Pin::into_pull_down_input(E, 4),
         key_up: Pin::into_pull_down_input(A, 0),
-        #[cfg(feature = "demo")]
-        fsmc: dp.FSMC,
+        lcd: Lcd {
+            fsmc: dp.FSMC,
+            backlight: Pin::into_push_pull_output(B, 0, false),
+            hclk: clock.sysclk_hz,
+            mode: LANDSCAPE,
+            online: false,
+        },
     };
 
     let gpio = singleton!(: Stm32GpioBank = Stm32GpioBank::with_filter(header_pin)).unwrap();

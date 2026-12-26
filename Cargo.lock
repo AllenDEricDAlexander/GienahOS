@@ -183,6 +183,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "gienah-board-stm32f103-core"
+version = "0.3.0"
+dependencies = [
+ "cortex-m",
+ "cortex-m-rt",
+ "gienah-bootloader-stm32",
+ "gienah-hal",
+ "gienah-kernel",
+ "gienah-os",
+ "gienah-stm32f1-hal",
+]
+
+[[package]]
 name = "gienah-bootloader"
 version = "0.1.0"
 

@@ -1,0 +1,221 @@
+//! Board wiring from STM32F103_CORE_BOARD_V1.3, sheets 1–3. Keep resource
+//! decisions common to the actual board and the Cortex-M3 simulation.
+
+#[cfg_attr(feature = "qemu", path = "bsp/qemu.rs")]
+#[cfg_attr(not(feature = "qemu"), path = "bsp/hardware.rs")]
+mod platform;
+
+use gienah_hal::FlashStorage;
+use gienah_os::drivers::SpiNor128;
+use gienah_os::prelude::*;
+use gienah_os::resource::{self, Owner, Resource};
+use gienah_os::{cell::SyncCell, device};
+use gienah_stm32f1_hal::{GpioPort::*, Stm32Clock};
+use platform::Pin;
+
+pub const NAME: &str = "STM32F103ZET6 ALIENTEK Core Board V1.3";
+pub const EEPROM: u8 = 0x50; // U4 A0/A1/A2 tied low
+const BAUD: u32 = 115_200;
+
+pub struct Board {
+    pub clock: Stm32Clock,
+    pub source: &'static str,
+    pub reset: &'static str,
+    pub console: &'static mut (dyn SerialPort + Send),
+    pub led0: ActiveLowLed<Pin>,
+    pub flash: FlashStatus,
+    #[cfg(feature = "watchdog")]
+    pub watchdog: platform::Watchdog,
+}
+
+pub enum FlashStatus {
+    Online(&'static str, [u8; 3]),
+    Offline(HalError, Option<[u8; 3]>),
+}
+
+struct Controls {
+    led1: ActiveLowLed<Pin>,
+    key0: Pin,
+    key_up: Pin,
+    #[cfg(all(feature = "demo", not(feature = "qemu")))]
+    fsmc: gienah_stm32f1_hal::stm32f1xx_hal::pac::FSMC,
+}
+
+static CONTROLS: SyncCell<Option<Controls>> = SyncCell::new(None);
+
+// Exclude USB, SWJ, BOOT1, SDIO, LSE, LCD/touch and the shared FSMC bus.
+// Dedicated controllers below use OS leases, including the ADC/PWM aliases.
+fn header_pin(pin: u8) -> bool {
+    let n = pin % 16;
+    match pin / 16 {
+        0 => n <= 10,                           // PA11..15 USB, SWD, JTAG
+        1 => n >= 5,                            // PB0..4 LCD, BOOT1, JTAG
+        2 => n < 8 || n == 13,                  // PC8..12 SDIO, PC14/15 LSE
+        3 => matches!(n, 3 | 6 | 7),            // PD2 SDIO CMD
+        4 => (2..=6).contains(&n),              // PE0/1 byte enables, PE7..15 data
+        5 => (6..=8).contains(&n),              // PF9..11 touch
+        6 => matches!(n, 6..=9 | 11 | 13..=15), // PG10 SRAM NE3, PG12 LCD NE4
+        _ => false,
+    }
+}
+
+fn register_flash<S: SpiBus + Send, C: OutputPin + Send>(
+    flash: &'static mut SpiNor128<S, C>,
+) -> FlashStatus {
+    let id = match flash.probe() {
+        Ok(id) => id,
+        Err(e) => return FlashStatus::Offline(e, flash.jedec_id()),
+    };
+    let name = flash.driver_name();
+    #[cfg(feature = "flash-fs")]
+    flash.enable_files();
+    match device::register_flash_named("flash0", flash) {
+        Ok(_) => FlashStatus::Online(name, id),
+        Err(e) => FlashStatus::Offline(e, Some(id)),
+    }
+}
+
+pub fn init() -> Board {
+    for (pin, owner) in [
+        (A.pin(9), Owner::CONSOLE),
+        (A.pin(10), Owner::CONSOLE),
+        (B.pin(5), Owner::LED),
+        (E.pin(5), Owner::LED),
+        (A.pin(0), Owner::BUTTON),
+        (E.pin(4), Owner::BUTTON),
+        (B.pin(6), Owner::I2C),
+        (B.pin(7), Owner::I2C),
+        (B.pin(12), Owner::SPI),
+        (B.pin(13), Owner::SPI),
+        (B.pin(14), Owner::SPI),
+        (B.pin(15), Owner::SPI),
+        (B.pin(0), Owner::DISPLAY),
+        (B.pin(1), Owner::DISPLAY),
+    ] {
+        resource::reserve_pin(pin, owner).expect("pin conflict");
+    }
+    resource::reserve(Resource::Irq(37), Owner::CONSOLE).expect("USART1 IRQ");
+    resource::reserve(Resource::Timer(2), Owner::PWM).expect("TIM2");
+    let (board, controls) = platform::init();
+    CONTROLS.try_with(|io| *io = Some(controls)).expect("panel");
+    let bus = device::find("i2c0").expect("I2C bus");
+    resource::reserve(Resource::I2cAddress { bus, addr7: EEPROM }, Owner::BOARD)
+        .expect("24C02 address");
+    #[cfg(feature = "ext-oled")]
+    {
+        use gienah_os::drivers::Ssd1306SharedI2c;
+        let oled = cortex_m::singleton!(: Ssd1306SharedI2c = Ssd1306SharedI2c::new()).unwrap();
+        device::register_display_named("disp0", oled).expect("display");
+    }
+    #[cfg(feature = "shell")]
+    gienah_os::shell::register_command(
+        "board",
+        if cfg!(feature = "demo") {
+            "Keys | led1 on/off | eeprom <0..255> | sram (sample and restore)"
+        } else {
+            "Keys | led1 on/off | eeprom <0..255>"
+        },
+        command,
+    )
+    .expect("board command");
+    gienah_kernel::set_stack_overflow_hook(Some(|id, name| {
+        gienah_os::console::write_emergency_fmt(format_args!(
+            "\n[STM32 PANIC] Stack overflow in task '{}' (slot={})\n",
+            name,
+            id.slot_index()
+        ));
+        loop {
+            core::hint::spin_loop();
+        }
+    }));
+    board
+}
+
+#[cfg(feature = "watchdog")]
+pub use platform::enable_watchdog;
+
+#[cfg(feature = "shell")]
+fn command(args: &str, out: &mut dyn core::fmt::Write) {
+    #[cfg(feature = "demo")]
+    if args == "sram" {
+        #[cfg(not(feature = "qemu"))]
+        let result = CONTROLS
+            .try_with(|panel| {
+                // U2 and the JP5 LCD connector share the bus. Keep NE4 high.
+                F.require_clock()?;
+                G.require_clock()?;
+                let _lcd_cs = Pin::into_push_pull_output(G, 12, true);
+                let panel = panel.as_mut().ok_or(HalError::NotAttached)?;
+                // All FSMC pins are excluded by header_pin and the memory is
+                // outside the allocator and application linker regions.
+                unsafe { gienah_stm32f1_hal::sram::check_sram_ne3(&mut panel.fsmc) }
+            })
+            .unwrap_or(Err(HalError::Busy));
+        #[cfg(feature = "qemu")]
+        let result = Err::<(), _>(HalError::Unsupported);
+        match result {
+            Ok(()) => {
+                let _ = writeln!(out, "FSMC NE3 SRAM sample PASS (21 words restored)");
+            }
+            Err(e) => {
+                let _ = writeln!(out, "FSMC NE3 SRAM sample: {:?}", e);
+            }
+        }
+        return;
+    }
+    if let Some(addr) = args.strip_prefix("eeprom ") {
+        let Ok(offset) = addr.parse::<u8>() else {
+            let _ = writeln!(out, "Usage: board eeprom <0..255>");
+            return;
+        };
+        let mut byte = [0];
+        let read = device::find("i2c0")
+            .ok_or(HalError::NotAttached)
+            .and_then(|bus| {
+                let opts = gienah_os::io::IoOptions::new(Owner::BOARD, Timeout::from_ms(100));
+                device::with_i2c_request(bus, opts, |i2c| {
+                    i2c.write_read(EEPROM, &[offset], &mut byte)
+                })
+            });
+        match read {
+            Ok(()) => {
+                let _ = writeln!(out, "24C02[{}]=0x{:02X}", offset, byte[0]);
+            }
+            Err(e) => {
+                let _ = writeln!(out, "24C02 read failed: {:?}", e);
+            }
+        }
+        return;
+    }
+    let state = CONTROLS.try_with(|panel| {
+        let io = panel.as_mut()?;
+        match args {
+            "" | "keys" => {}
+            "led1 on" => io.led1.turn_on(),
+            "led1 off" => io.led1.turn_off(),
+            #[cfg(feature = "qemu")]
+            "key0 down" | "key0 up" => io.key0.set_level(args.ends_with("down")),
+            #[cfg(feature = "qemu")]
+            "wk_up down" | "wk_up up" => io.key_up.set_level(args.ends_with("down")),
+            _ => return None,
+        }
+        Some((io.led1.is_on(), io.key0.is_high(), io.key_up.is_high()))
+    });
+    if let Some(Some((on, key0, key_up))) = state {
+        let key = |high| if high { "down" } else { "up" };
+        let _ = writeln!(
+            out,
+            "LED0(PB5)={} LED1(PE5)={} KEY0(PE4)={} WK_UP(PA0)={}",
+            if cfg!(feature = "demo") {
+                "blink"
+            } else {
+                "on"
+            },
+            if on { "on" } else { "off" },
+            key(key0),
+            key(key_up)
+        );
+    } else {
+        let _ = writeln!(out, "Usage: board [keys | led1 on/off | eeprom <0..255>]");
+    }
+}

@@ -11,7 +11,10 @@ ROOT = Path(__file__).resolve().parents[1]
 ESP = "esp8266-nodemcu"
 SDK = "esp8266-onboard-wifi"
 ARM = "stm32-bluepill"
-BOARDS = (ESP, SDK, ARM)
+STM32_CORE = "stm32f103-core"
+STM32 = {ARM: "stm32f103c8", STM32_CORE: "stm32f103ze"}
+STM32_PACKAGES = {ARM: "gienah-board-stm32f103", STM32_CORE: "gienah-board-stm32f103-core"}
+BOARDS = (ESP, SDK, *STM32)
 GIENAH_NODE = "gienah-node"
 IOT_BASE_SERVICES = {"led-effect", "wifi-scan"}
 IOT_SERVICES = IOT_BASE_SERVICES | {"http-server", "mqtt-client", "ota"}
@@ -129,7 +132,7 @@ def resolve(data, board, name, qemu=False):
     board = board or declared or ESP
     if board not in BOARDS:
         raise ValueError(f"Unsupported board {board!r}")
-    native, sdk, arm = board == ESP, board == SDK, board == ARM
+    native, sdk, arm = board == ESP, board == SDK, board in STM32
     if sdk and qemu:
         raise ValueError("QEMU LX106 does not emulate the NONOS Wi-Fi SDK. Use esp8266-nodemcu.")
 
@@ -169,8 +172,12 @@ def resolve(data, board, name, qemu=False):
         raise ValueError("The SDK image requires eboot")
     if sdk and not watchdog:
         raise ValueError("The vendor SDK owns its watchdog")
-    if arm and (net or files == "flash"):
-        raise ValueError("This BluePill BSP has no network backend or external NOR")
+    if arm and net:
+        raise ValueError(f"{board} has no network backend for Gienah Node")
+    if files == "flash" and board not in (ESP, STM32_CORE):
+        raise ValueError(f"{board} has no file storage partition")
+    if board == STM32_CORE:
+        drivers.update(("24c02", "w25q128", "gd25q128"))
     if not native and drivers & {"esp-at", "hspi"}:
         raise ValueError("This board does not route ESP-AT or HSPI")
     if native and net:
@@ -179,8 +186,8 @@ def resolve(data, board, name, qemu=False):
         raise ValueError("ESP-AT and HSPI both reserve GPIO12 and GPIO14")
     if native and qemu and ("hspi" in drivers or ("esp-at" in drivers and not net)):
         raise ValueError("The virtual AT modem requires IoT services. HSPI is physical-only.")
-    if rollback and not (qemu and secondary):
-        raise ValueError("Dual-slot rollback requires a QEMU bootloader")
+    if rollback and not (qemu and secondary and board in (ARM, ESP)):
+        raise ValueError("Dual-slot rollback requires the BluePill or LX106 QEMU bootloader")
     if rollback and ota:
         raise ValueError("The emulated second-stage slots cannot consume eboot OTA packages")
     if ota and not secondary:
@@ -236,7 +243,8 @@ def resolve(data, board, name, qemu=False):
     max_timers = limit("max_timers", 4, 1, 32)
     period = limit("time_slice_ticks", 5, 1, 1000)
     limit("tick_hz", 1000, 1000, 1000)
-    heap = limit("heap_bytes", 1024 if sdk else 6144 if arm else 20480, 1024, 65536)
+    default_heap = {SDK: 1024, ARM: 6144, STM32_CORE: 16384, ESP: 20480}
+    heap = limit("heap_bytes", default_heap[board], 1024, 65536)
     if heap % 16:
         raise ValueError("heap_bytes must be 16-byte aligned")
     if needed > max_tasks:

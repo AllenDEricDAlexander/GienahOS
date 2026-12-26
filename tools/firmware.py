@@ -18,7 +18,18 @@ from pathlib import Path
 import esp8266_ab_image
 import stm32_boot_image
 from esp8266_elf2bin import verify_container_footer
-from firmware_profile import ARM, BOARDS, ESP, PROFILES, ROOT, SDK, Plan, load
+from firmware_profile import (
+    BOARDS,
+    ESP,
+    PROFILES,
+    ROOT,
+    SDK,
+    STM32,
+    STM32_CORE,
+    STM32_PACKAGES,
+    Plan,
+    load,
+)
 from xtensa_release import build_release
 
 OUTPUT = ROOT / "target" / "firmware"
@@ -28,6 +39,7 @@ ARTIFACTS = (
     "slot-b.elf",
     "bootloader.elf",
     "factory.bin",
+    "factory.hex",
     "update.bin",
     "slot-a.bin",
     "slot-b.bin",
@@ -50,7 +62,7 @@ XTENSA = "xtensa-esp8266-none-elf"
 def environment(plan):
     env = os.environ.copy()
     env.update(plan.limits())
-    if plan.board == ARM:
+    if plan.board in STM32:
         # The physical F103C8 has 64 KiB, including loader and metadata.
         env["CARGO_PROFILE_RELEASE_OPT_LEVEL"] = "z"
     else:
@@ -90,6 +102,23 @@ def run(cmd, env, cwd=ROOT):
     subprocess.run(cmd, env=env, cwd=cwd, check=True)
 
 
+def source_paths(target, env):
+    # Panic locations are stored in the image. On LX106 even string literals
+    # consume DRAM. Merge with target rustflags so the linker script is kept.
+    toolchain = ["+esp"] if target == XTENSA else []
+    sysroot = Path(
+        subprocess.check_output(
+            ["rustc", *toolchain, "--print", "sysroot"], cwd=ROOT, env=env, text=True
+        ).strip()
+    )
+    flags = [
+        f"--remap-path-prefix={Path.home()}=/build",
+        f"--remap-path-prefix={ROOT}=.",
+        f"--remap-path-prefix={sysroot / 'lib/rustlib/src/rust/library'}=/rust",
+    ]
+    return ["--config", f"target.{target}.rustflags=" + json.dumps(flags, ensure_ascii=False)]
+
+
 def build_esp(plan, env, cache, out):
     firmware = out / "firmware.elf"
     binary = out / "factory.bin"
@@ -124,6 +153,7 @@ def build_esp(plan, env, cache, out):
         board = ROOT / "boards" / ESP
         linked = cache / XTENSA / "release/gienah-board-esp8266"
         if plan.qemu:
+            cmd.extend(source_paths(XTENSA, env))
             run(cmd, {**env, "GIENAH_BOOT_LABEL": "A"}, board)
         else:
             build_release(board, cmd, env, cache)
@@ -179,6 +209,10 @@ def build_esp(plan, env, cache, out):
 
 
 def build_arm(plan, env, cache, out):
+    package = STM32_PACKAGES[plan.board]
+    platform = "qemu" if plan.qemu else STM32[plan.board]
+    remap = source_paths(THUMB, env)
+
     def application(name, extra=()):
         features = ",".join((*plan.features, *extra))
         run(
@@ -192,15 +226,16 @@ def build_arm(plan, env, cache, out):
                 "--target-dir",
                 cache,
                 "-p",
-                "gienah-board-stm32f103",
+                package,
                 "--no-default-features",
                 "--features",
                 features,
+                *remap,
             ],
             env,
         )
         elf = out / name
-        shutil.copyfile(cache / THUMB / "release/gienah-board-stm32f103", elf)
+        shutil.copyfile(cache / THUMB / "release" / package, elf)
         return elf
 
     primary = application("firmware.elf")
@@ -208,7 +243,10 @@ def build_arm(plan, env, cache, out):
     if plan.boot == "direct":
         if plan.qemu:
             return primary
-        image = stm32_boot_image.read_elf_image(primary, 0x08000000, 65536, 0x20005000)
+        layout = stm32_boot_image.LAYOUTS[platform]
+        image = stm32_boot_image.read_elf_image(
+            primary, layout["base"], layout["size"], layout["ram_end"]
+        )
     else:
         loader = out / "bootloader.elf"
         args = [
@@ -224,16 +262,20 @@ def build_arm(plan, env, cache, out):
             cache / "loader",
             "--bin",
             "gienah-boot-stm32",
+            *remap,
         ]
         if plan.qemu:
             args.extend(["--features", "qemu"])
+        elif plan.board == STM32_CORE:
+            args.extend(["--features", platform])
         run(args, env)
         shutil.copyfile(cache / "loader" / THUMB / "release/gienah-boot-stm32", loader)
         second = application("slot-b.elf", ("slot-b",)) if plan.rollback else None
-        image = stm32_boot_image.build_image(
-            "qemu" if plan.qemu else "stm32f103c8", loader, primary, second
-        )
+        image = stm32_boot_image.build_image(platform, loader, primary, second)
     binary.write_bytes(image)
+    if plan.board == STM32_CORE and not plan.qemu:
+        base = stm32_boot_image.LAYOUTS[platform]["base"]
+        (out / "factory.hex").write_bytes(stm32_boot_image.intel_hex(base, image))
     return binary
 
 
@@ -243,6 +285,8 @@ def digest(path):
 
 def expected_artifacts(plan: Plan) -> set[str]:
     files = {"firmware.elf", startup_file(plan)}
+    if plan.board == STM32_CORE and not plan.qemu:
+        files.add("factory.hex")
     if plan.boot in ("stm32-loader", "xtensa-loader"):
         files.add("bootloader.elf")
     if plan.rollback:
@@ -269,13 +313,24 @@ def build(plan: Plan):
         fcntl.flock(lock, fcntl.LOCK_EX)
         work = Path(temp)
         env = environment(plan)
-        builder = build_arm if plan.board == ARM else build_esp
+        builder = build_arm if plan.board in STM32 else build_esp
         image = builder(plan, env, cache, work)
         stats = elf_map(work / "firmware.elf")
         if not image.stat().st_size:
             raise ValueError("Empty firmware image")
+        extra_meta = {}
+        if plan.board in STM32 and not plan.qemu:
+            platform = STM32[plan.board]
+            layout = stm32_boot_image.LAYOUTS[platform]
+            extra_meta.update(
+                chip=platform.upper(),
+                flash_address=f"0x{layout['base']:08x}",
+                flash_bytes=layout["size"],
+                sram_bytes=layout["ram_end"] - 0x20000000,
+            )
         manifest = dict(
             plan.manifest(),
+            **extra_meta,
             **stats,
             image=image.name,
             files={
@@ -338,7 +393,7 @@ def verify(plan, image):
 
 
 def qemu_command(plan, image):
-    if not plan.qemu or plan.board not in (ESP, ARM):
+    if not plan.qemu or plan.board not in (ESP, *STM32):
         raise ValueError("Use a native QEMU profile")
     if plan.boot == "xtensa-loader":
         slots = [
@@ -347,7 +402,7 @@ def qemu_command(plan, image):
         return esp8266_ab_image.qemu_command(image, slots)
     command = (
         ["qemu-system-arm", "-M", "lm3s6965evb", "-cpu", "cortex-m3"]
-        if plan.board == ARM
+        if plan.board in STM32
         else ["qemu-system-xtensa", "-M", "lx60-nommu", "-cpu", "lx106"]
     )
     return command + ["-nographic", "-monitor", "none", "-kernel", str(image)]
@@ -369,7 +424,7 @@ def main():
     if args.action == "plan":
         print(json.dumps(plan.manifest(), indent=2))
         return
-    if args.action == "flash" and (plan.qemu or plan.board == ARM):
+    if args.action == "flash" and (plan.qemu or plan.board in STM32):
         raise ValueError(
             "Serial flash supports physical ESP8266 only. Use factory.bin with a suitable STM32 programmer."
         )

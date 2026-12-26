@@ -18,15 +18,29 @@ static SIM_OLED_ATTACHED: AtomicBool = AtomicBool::new(true);
 static SIM_WIFI_ATTACHED: AtomicBool = AtomicBool::new(true);
 static SIM_BLE_ATTACHED: AtomicBool = AtomicBool::new(true);
 
+#[cfg(target_arch = "arm")]
+pub mod w25q128;
+
 /// Virtual I2C Bus simulating an `SSD1306` OLED at `0x3C` (hot-pluggable via `SIM_OLED_ATTACHED`)
-/// and a fixed onboard environmental sensor at `0x76` (`BME280`).
+/// and either a BME280 at 0x76 or a read-only 24C02 fixture at 0x50.
 pub struct VirtualI2cBus {
     pub oled_writes: u32,
+    eeprom: bool,
 }
 
 impl VirtualI2cBus {
     pub const fn new() -> Self {
-        Self { oled_writes: 0 }
+        Self {
+            oled_writes: 0,
+            eeprom: false,
+        }
+    }
+
+    pub const fn with_24c02() -> Self {
+        Self {
+            oled_writes: 0,
+            eeprom: true,
+        }
     }
 }
 
@@ -37,19 +51,23 @@ impl Default for VirtualI2cBus {
 }
 
 impl I2cBus for VirtualI2cBus {
-    fn write(&mut self, addr7: u8, _bytes: &[u8]) -> Result<(), HalError> {
+    fn write(&mut self, addr7: u8, bytes: &[u8]) -> Result<(), HalError> {
         match addr7 {
             0x3C if SIM_OLED_ATTACHED.load(Ordering::Relaxed) => {
                 self.oled_writes = self.oled_writes.wrapping_add(1);
                 Ok(())
             }
-            0x76 => Ok(()),
+            0x76 if !self.eeprom => Ok(()),
+            0x50 if self.eeprom && bytes.len() <= 1 => Ok(()),
             _ => Err(HalError::BusNack),
         }
     }
 
     fn read(&mut self, addr7: u8, buffer: &mut [u8]) -> Result<(), HalError> {
-        if addr7 == 0x76 {
+        if addr7 == 0x50 && self.eeprom {
+            buffer.fill(0xff);
+            Ok(())
+        } else if addr7 == 0x76 && !self.eeprom {
             for (i, b) in buffer.iter_mut().enumerate() {
                 *b = 0x60_u8.wrapping_add(i as u8);
             }

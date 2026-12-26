@@ -1,0 +1,26 @@
+[package]
+name = "gienah-board-stm32f103-core"
+version = "0.3.0"
+edition = "2021"
+license = "MIT"
+description = "GienahOS on the ALIENTEK STM32F103ZET6 Core Board V1.3"
+
+[features]
+default = ["shell", "demo", "watchdog"]
+shell = ["gienah-os/shell"]
+fs = ["gienah-os/fs"]
+flash-fs = ["fs", "gienah-os/flash-fs"]
+demo = ["shell", "gienah-os/demo"]
+watchdog = []
+ext-oled = []
+qemu = ["gienah-os/qemu", "gienah-stm32f1-hal/qemu", "gienah-bootloader-stm32?/qemu"]
+bootloader = ["dep:gienah-bootloader-stm32"]
+
+[dependencies]
+gienah-bootloader-stm32 = { path = "../../bootloader/stm32", optional = true, features = ["stm32f103ze"] }
+gienah-hal = { path = "../../hal/gienah-hal" }
+gienah-stm32f1-hal = { path = "../../hal/stm32f1-hal", features = ["high"] }
+gienah-kernel = { path = "../../kernel", features = ["alloc", "cortex-m3"] }
+gienah-os = { path = "../../os", default-features = false, features = ["alloc", "cortex-m3"] }
+cortex-m = { version = "0.7", features = ["critical-section-single-core"] }
+cortex-m-rt = { version = "0.7", features = ["set-vtor"] }

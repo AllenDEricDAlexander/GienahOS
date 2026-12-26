@@ -12,6 +12,7 @@ members = [
     "app/gienah-node",
     "firmware/iot-node",
     "boards/stm32-bluepill",
+    "boards/stm32f103-core",
 ]
 # Host-native crates checked/tested by default when running `cargo check` or `cargo test` on macOS/Linux.
 default-members = [

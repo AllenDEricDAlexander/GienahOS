@@ -1,0 +1,97 @@
+use super::*;
+use cortex_m::singleton;
+use gienah_stm32f1_hal::stm32f1xx_hal::pac::{self, interrupt};
+use gienah_stm32f1_hal::{
+    BufferedUart1, Stm32Adc1, Stm32GpioBank, Stm32OpenDrainPin, Stm32Spi2, Stm32Tim2Pwm,
+};
+
+pub type Pin = gienah_stm32f1_hal::Stm32GpioPin;
+#[cfg(feature = "watchdog")]
+pub type Watchdog = pac::IWDG;
+
+#[interrupt]
+fn USART1() {
+    BufferedUart1::on_interrupt();
+}
+
+fn reset_reason(rcc: &pac::RCC) -> &'static str {
+    let cause = rcc.csr().read();
+    rcc.csr().modify(|_, w| w.rmvf().set_bit());
+    if cause.iwdgrstf().bit_is_set() {
+        "IWDG"
+    } else if cause.wwdgrstf().bit_is_set() {
+        "WWDG"
+    } else if cause.sftrstf().bit_is_set() {
+        "software"
+    } else if cause.porrstf().bit_is_set() {
+        "power-on"
+    } else if cause.pinrstf().bit_is_set() {
+        "NRST"
+    } else {
+        "unknown"
+    }
+}
+
+pub(super) fn init() -> (Board, Controls) {
+    let dp = pac::Peripherals::take().unwrap();
+    let reset = reset_reason(&dp.RCC);
+    // Keep U3 deselected while the clocks and SPI pins change.
+    let cs = Pin::into_push_pull_output(B, 12, true);
+    let clock = Stm32Clock::from_8mhz_crystal(dp.RCC, dp.FLASH);
+    let source = if clock.sysclk_hz == 72_000_000 {
+        "HSE/PLL"
+    } else {
+        "HSI fallback"
+    };
+    let console =
+        singleton!(: BufferedUart1 = BufferedUart1::init(dp.USART1, clock.pclk2_hz, BAUD)).unwrap();
+    let led0 = ActiveLowLed(Pin::into_push_pull_output(B, 5, true));
+    let controls = Controls {
+        led1: ActiveLowLed(Pin::into_push_pull_output(E, 5, true)),
+        key0: Pin::into_pull_down_input(E, 4),
+        key_up: Pin::into_pull_down_input(A, 0),
+        #[cfg(feature = "demo")]
+        fsmc: dp.FSMC,
+    };
+
+    let gpio = singleton!(: Stm32GpioBank = Stm32GpioBank::with_filter(header_pin)).unwrap();
+    let pwm = singleton!(: Stm32Tim2Pwm = Stm32Tim2Pwm::new(clock.tim2_hz())).unwrap();
+    let adc = singleton!(: Stm32Adc1 = Stm32Adc1::new()).unwrap();
+    device::register_gpio_named("gpio0", "stm32-gpio(PA..PG)", gpio).expect("GPIO");
+    device::register_pwm_named("pwm0", "stm32-tim2-pwm(PA1..3)", pwm).expect("PWM");
+    device::register_adc_named("adc0", "stm32-adc1-12bit(3.3V nominal)", adc).expect("ADC");
+
+    type I2c = SoftI2c<Stm32OpenDrainPin, Stm32OpenDrainPin>;
+    let i2c = singleton!(: I2c = SoftI2c::new(
+        Stm32OpenDrainPin::new(B, 7), Stm32OpenDrainPin::new(B, 6),
+        clock.sysclk_hz / 500_000,
+    ))
+    .unwrap();
+    device::register_i2c_named("i2c0", "soft-i2c(SDA=PB7,SCL=PB6)", i2c).expect("I2C");
+    let nor =
+        singleton!(: SpiNor128<Stm32Spi2, Pin> = SpiNor128::new(Stm32Spi2::init(dp.SPI2), cs))
+            .unwrap();
+    let board = Board {
+        clock,
+        source,
+        reset,
+        console,
+        led0,
+        flash: register_flash(nor),
+        #[cfg(feature = "watchdog")]
+        watchdog: dp.IWDG,
+    };
+    (board, controls)
+}
+
+#[cfg(feature = "watchdog")]
+pub fn enable_watchdog(watchdog: Watchdog) {
+    use gienah_hal::Watchdog as _;
+    use gienah_stm32f1_hal::Stm32Iwdg;
+    match Stm32Iwdg::start_8s(watchdog) {
+        Ok(()) => kinfo!("IWDG nominal=8000ms PR=5 RLR=2499 verified"),
+        Err(e) => kwarn!("IWDG configuration unverified: {:?}", e),
+    }
+    // IWDG cannot be stopped by software once started.
+    gienah_os::watchdog::enable(|| Stm32Iwdg.feed());
+}

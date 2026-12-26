@@ -1,0 +1,14 @@
+# The paired ESP8266 owns Wi-Fi, the authenticated local Web UI and MQTT.
+# UART0 is reserved for the panel; no shell or ESP-AT transport.
+[bootloader]
+enabled = true
+
+[kernel]
+max_tasks = 4
+max_timers = 2
+
+[app]
+name = "gienah-node"
+
+[services]
+enabled = ["http-server", "mqtt-client", "ota", "panel-link"]

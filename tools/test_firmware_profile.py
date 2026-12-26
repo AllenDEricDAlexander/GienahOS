@@ -203,8 +203,29 @@ class Profiles(unittest.TestCase):
             data = tomllib.loads(PROFILES[profile].read_text())
             self.assertNotIn("apps", data)
             if "app" in data:
-                expected = GIENAH_PANEL if profile in ("panel", "panel-boot") else GIENAH_NODE
+                expected = GIENAH_PANEL if PROFILES[profile].parent.parent.name == "panel" else GIENAH_NODE
                 self.assertEqual(data["app"], {"name": expected})
+
+    def test_paired_profiles_isolate_console_and_gateway_transports(self):
+        for qemu in (True, False):
+            p = load("panel-paired", qemu=qemu)
+            self.assertEqual(p.boot, "direct" if qemu else "stm32-loader")
+            self.assertTrue(p.panel and p.paired and p.shell and not p.iot)
+            self.assertEqual(p.task_slots_needed, 8)
+            self.assertEqual(p.task_stacks["panel_link"], 3072)
+            self.assertIn("pl011-uart1" if qemu else "usart3", p.drivers)
+            n = load("node-gateway", qemu=qemu)
+            self.assertEqual(n.board, ESP if qemu else SDK)
+            self.assertTrue(n.iot and n.paired and n.web and n.mqtt and n.ota)
+            self.assertFalse(n.shell or "ext-at-net" in n.features)
+            self.assertIn("qemu-openeth" if qemu else "uart0-swap", n.drivers)
+            self.assertEqual(n.task_slots_needed, 2 if qemu else 0)
+        with self.assertRaisesRegex(ValueError, "onboard Wi-Fi"):
+            load("node-gateway", ESP)
+        data = tomllib.loads(PROFILES["node-gateway"].read_text())
+        data["services"]["enabled"].append("shell")
+        with self.assertRaisesRegex(ValueError, "reserves"):
+            resolve(data, SDK, "invalid")
 
     def test_panel_is_a_single_offline_application_with_static_workers(self):
         for qemu in (False, True):

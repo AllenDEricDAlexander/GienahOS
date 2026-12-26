@@ -20,11 +20,11 @@ GIENAH_PANEL = "gienah-panel"
 PANEL_SERVICES = {"shell", "led-effect", "tft-display"}
 IOT_BASE_SERVICES = {"led-effect", "wifi-scan"}
 IOT_SERVICES = IOT_BASE_SERVICES | {"http-server", "mqtt-client", "ota"}
-SERVICES = IOT_SERVICES | {"shell", "tft-display"}
+SERVICES = IOT_SERVICES | {"shell", "tft-display", "panel-link"}
 LEGACY_SERVICES = {"web": "http-server", "mqtt": "mqtt-client"}
 SCHEMA = {
     "board": {"name"},
-    "bootloader": {"enabled", "rollback"},
+    "bootloader": {"enabled", "rollback", "qemu_enabled"},
     "kernel": {"max_tasks", "max_timers", "time_slice_ticks", "tick_hz", "heap_bytes"},
     "os": {"filesystem", "watchdog", "demo"},
     "drivers": {"enabled"},
@@ -80,6 +80,10 @@ class Plan:
     def ota(self):
         return "ota" in self.services
 
+    @property
+    def paired(self):
+        return "panel-link" in self.services
+
     def limits(self):
         return {
             f"GIENAH_{key.upper()}": str(getattr(self, key))
@@ -110,14 +114,14 @@ def resolve_workloads(data):
     else:
         # Released profiles selected IoT through the old web/mqtt/ota names.
         services = named_set(data.get("services", {}), SERVICES | LEGACY_SERVICES.keys())
-        if services & (IOT_SERVICES - {"ota"}):
+        if services & ((IOT_SERVICES - {"ota"}) | {"panel-link"}):
             raise ValueError("IoT services require [app] name = 'gienah-node'")
         app = GIENAH_NODE if services & (LEGACY_SERVICES.keys() | {"ota"}) else None
         services = {LEGACY_SERVICES.get(service, service) for service in services}
     if app == GIENAH_NODE:
         services.update(IOT_BASE_SERVICES)
     elif app == GIENAH_PANEL:
-        if services - PANEL_SERVICES:
+        if services - PANEL_SERVICES - {"panel-link"}:
             raise ValueError("Gienah Panel does not support network or OTA services")
         services.update(PANEL_SERVICES)
     if "ota" in services and not services & {"shell", "mqtt-client"}:
@@ -139,7 +143,12 @@ def resolve(data, board, name, qemu=False):
         raise ValueError(f"Unsupported board {declared!r}")
     if board and declared and board != declared:
         raise ValueError(f"{name} targets {declared}, not {board}")
-    board = board or declared or ESP
+    app, services = resolve_workloads(data)
+    paired = "panel-link" in services
+    # The same gateway profile uses the SDK radio on hardware and the
+    # native LX106 with a TCP/IP stack on the QEMU Ethernet controller.
+    gateway = paired and app == GIENAH_NODE
+    board = board or declared or (SDK if gateway and not qemu else ESP)
     if board not in BOARDS:
         raise ValueError(f"Unsupported board {board!r}")
     native, sdk, arm = board == ESP, board == SDK, board in STM32
@@ -158,7 +167,6 @@ def resolve(data, board, name, qemu=False):
             raise ValueError(f"kernel.{key} must be an integer in {low}..{high}")
         return value
 
-    app, services = resolve_workloads(data)
     drivers = named_set(data.get("drivers", {}), {"ssd1306", "esp-at", "hspi"})
     net = app == GIENAH_NODE
     panel = app == GIENAH_PANEL
@@ -168,7 +176,18 @@ def resolve(data, board, name, qemu=False):
     mqtt = "mqtt-client" in services
     shell = "shell" in services
     ota = "ota" in services
+    if gateway:
+        if board != (ESP if qemu else SDK):
+            raise ValueError("panel-link gateway requires onboard Wi-Fi or LX106 QEMU")
+        if shell or drivers & {"esp-at", "hspi"}:
+            raise ValueError("panel-link gateway reserves the UART and swapped pins")
+        if not (web and mqtt):
+            raise ValueError("panel-link gateway requires http-server and mqtt-client")
+        drivers.update(("qemu-openeth", "ns16550") if qemu else ("uart0-swap", "onboard-wifi"))
     secondary = flag("bootloader", "enabled", True)
+    simulated_loader = flag("bootloader", "qemu_enabled", secondary)
+    if qemu:
+        secondary = simulated_loader
     rollback = flag("bootloader", "rollback", False)
     demo = flag("os", "demo", False)
     watchdog = flag("os", "watchdog", True)
@@ -194,6 +213,8 @@ def resolve(data, board, name, qemu=False):
     if board == STM32_CORE:
         drivers.update(("24c02", "w25q128", "gd25q128"))
         if panel:
+            if paired:
+                drivers.add("pl011-uart1" if qemu else "usart3")
             drivers.update((
                 "z400-keys", "active-buzzer", "mpu6050", "adc3-light", "xpt2046",
                 "ws2812", "z400-led-bar", "rtc", "adc1-pot", "adc1-temperature",
@@ -206,7 +227,7 @@ def resolve(data, board, name, qemu=False):
             services.add("tft-display")
     if not native and drivers & {"esp-at", "hspi"}:
         raise ValueError("This board does not route ESP-AT or HSPI")
-    if native and net:
+    if native and net and not gateway:
         drivers.add("esp-at")
     if native and "esp-at" in drivers and "hspi" in drivers:
         raise ValueError("ESP-AT and HSPI both reserve GPIO12 and GPIO14")
@@ -226,6 +247,7 @@ def resolve(data, board, name, qemu=False):
         for feature, enabled in (
             ("shell", shell),
             ("panel", panel),
+            ("panel-link", paired),
             ("tft-display", "tft-display" in services),
             ("web", web),
             ("mqtt", mqtt),
@@ -265,10 +287,14 @@ def resolve(data, board, name, qemu=False):
             task_stacks.update(worker_rx=1152 if arm else 1408, sensor_tx=768, led_blinky=768)
         if panel:
             task_stacks.update(panel_keys=768, panel_signal=768, panel_sense=2048, panel_io=3072)
+            if paired:
+                task_stacks["panel_link"] = 3072
         if "tft-display" in services:
             # Worst case: a detected TFT at 72 MHz starts the animation task.
             task_stacks["tft_anim"] = 4096 if panel else 2048
-        if net:
+        if gateway:
+            task_stacks["node_gateway"] = 12288
+        elif net:
             task_stacks.update(iot_led_fx=1280, iot_btn_rst=2048)
             if web:
                 task_stacks["iot_http"] = 3808

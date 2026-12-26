@@ -1,0 +1,26 @@
+# Independent USART1 console / bootloader and USART3 gateway transport.
+[board]
+name = "stm32f103-core"
+
+[bootloader]
+enabled = true
+# The emulated LM3S has 256 KiB rather than the Z400's 512 KiB.
+qemu_enabled = false
+
+[kernel]
+max_tasks = 8
+max_timers = 4
+heap_bytes = 16384
+
+[os]
+filesystem = "flash"
+watchdog = true
+
+[drivers]
+enabled = ["ssd1306"]
+
+[app]
+name = "gienah-panel"
+
+[services]
+enabled = ["shell", "led-effect", "tft-display", "panel-link"]

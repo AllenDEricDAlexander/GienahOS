@@ -6,6 +6,27 @@
 #![no_main]
 #![cfg_attr(target_arch = "xtensa", feature(asm_experimental_arch))]
 
+#[cfg(all(
+    feature = "qemu-link",
+    not(all(feature = "qemu", feature = "iot-base"))
+))]
+compile_error!("qemu-link needs the simulated node");
+
+#[cfg(all(
+    feature = "panel-link",
+    any(
+        not(feature = "qemu"),
+        feature = "shell",
+        feature = "qemu-link",
+        feature = "ext-at-net"
+    )
+))]
+compile_error!("Native panel-link is for QEMU only and requires an exclusive UART; hardware uses the onboard Wi-Fi board");
+#[cfg(feature = "panel-link")]
+mod gateway;
+#[cfg(feature = "panel-link")]
+mod openeth;
+
 #[cfg(all(feature = "demo", feature = "iot-base"))]
 compile_error!("Select either Gienah Node or the telemetry demo");
 #[cfg(all(feature = "ext-at-net", feature = "onboard-hspi"))]
@@ -52,13 +73,17 @@ fn main() -> ! {
     );
 
     gienah_os::runtime::probe();
-    #[cfg(feature = "shell")]
+    #[cfg(all(feature = "shell", not(feature = "qemu-link")))]
     gienah_os::runtime::start_shell().expect("start shell");
+    #[cfg(feature = "qemu-link")]
+    gienah_os::qemu_sim::panel_link::start_gateway().expect("start gateway link");
     #[cfg(not(feature = "demo"))]
     let _led = board.led;
     #[cfg(feature = "demo")]
     gienah_os::demo::spawn_portable_suite(board.led).expect("spawn demo");
-    #[cfg(feature = "iot-base")]
+    #[cfg(feature = "panel-link")]
+    gateway::start().expect("start QEMU gateway");
+    #[cfg(all(feature = "iot-base", not(feature = "panel-link")))]
     gienah_os::iot::spawn_iot_suite().expect("start IoT services");
 
     #[cfg(feature = "bootloader")]

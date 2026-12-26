@@ -32,7 +32,7 @@ use gienah_kernel::port::xtensa_lx106::{self, XtensaContextFrame};
 use gienah_kernel::TaskId;
 #[cfg(any(
     all(feature = "ext-at-net", not(feature = "qemu")),
-    all(feature = "qemu", feature = "iot-base")
+    all(feature = "qemu", feature = "iot-base", not(feature = "panel-link"))
 ))]
 use gienah_os::drivers::AtNetStack;
 #[cfg(feature = "ext-oled")]
@@ -41,7 +41,7 @@ use gienah_os::drivers::Ssd1306SharedI2c;
 use gienah_os::drivers::{AtBleDriver, AtWifiDriver};
 #[cfg(all(feature = "qemu", feature = "shell"))]
 use gienah_os::qemu_sim;
-#[cfg(all(feature = "qemu", feature = "iot-base"))]
+#[cfg(all(feature = "qemu", feature = "iot-base", not(feature = "panel-link")))]
 use gienah_os::qemu_sim::iot_sim::VirtualIotAtModem;
 #[cfg(feature = "qemu")]
 use gienah_os::qemu_sim::{VirtualAtUart, VirtualI2cBus};
@@ -89,7 +89,7 @@ static QEMU_WIFI: SyncStatic<AtWifiDriver<VirtualAtUart>> = SyncStatic(UnsafeCel
 static QEMU_BLE: SyncStatic<AtBleDriver<VirtualAtUart>> = SyncStatic(UnsafeCell::new(
     AtBleDriver::new(VirtualAtUart::new_ble(), 64),
 ));
-#[cfg(all(feature = "qemu", feature = "iot-base"))]
+#[cfg(all(feature = "qemu", feature = "iot-base", not(feature = "panel-link")))]
 static QEMU_AT_NET: SyncStatic<AtNetStack<VirtualIotAtModem>> = SyncStatic(UnsafeCell::new(
     AtNetStack::new(VirtualIotAtModem::new(), 128),
 ));
@@ -196,7 +196,7 @@ impl NodeMcuBoard {
                     .expect("register wifi0");
                 device::register_bluetooth_named("ble0", &mut *QEMU_BLE.0.get())
                     .expect("register ble0");
-                #[cfg(feature = "iot-base")]
+                #[cfg(all(feature = "iot-base", not(feature = "panel-link")))]
                 device::register_net_named("net0", &mut *QEMU_AT_NET.0.get())
                     .expect("register net0");
                 #[cfg(feature = "shell")]

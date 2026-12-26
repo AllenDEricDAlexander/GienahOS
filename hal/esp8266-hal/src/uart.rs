@@ -73,6 +73,14 @@ impl Uart0 {
         Self
     }
 
+    /// The QEMU serial backend observes the FIFO trigger as an RX credit.
+    /// The paired binary receiver drains it by polling, so allow bursts of
+    /// up to 14 bytes instead of throttling each read to one character.
+    #[cfg(feature = "qemu")]
+    pub fn enable_batch_rx() {
+        unsafe { reg_write(QEMU_16550_FCR, 0xc1) }
+    }
+
     #[inline]
     pub fn write_byte_static(byte: u8) {
         #[cfg(not(feature = "qemu"))]

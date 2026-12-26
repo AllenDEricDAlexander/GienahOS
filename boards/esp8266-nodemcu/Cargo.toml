@@ -6,6 +6,8 @@ license = "MIT"
 description = "GienahOS Board Support Package (BSP) & Pluggable-IO Firmware for ESP8266 NodeMCU / Wemos D1 Mini"
 
 [features]
+qemu-link = ["gienah-os/qemu-link"]
+panel-link = ["iot-base", "gienah-os/panel-link", "dep:smoltcp"]
 default = ["shell", "ext-oled", "ext-at-net", "iot", "watchdog"]
 shell = ["gienah-os/shell"]
 fs = ["gienah-os/fs"]
@@ -30,6 +32,7 @@ onboard-hspi = []
 qemu = ["gienah-os/qemu", "esp8266-hal/qemu"]
 
 [dependencies]
+smoltcp = { version = "=0.11.0", optional = true, default-features = false, features = ["medium-ethernet", "proto-ipv4", "socket-tcp"] }
 gienah-bootloader-esp8266 = { path = "../../bootloader/esp8266", features = ["qemu"], optional = true }
 gienah-hal = { path = "../../hal/gienah-hal" }
 esp8266-hal = { path = "../../hal/esp8266-hal" }

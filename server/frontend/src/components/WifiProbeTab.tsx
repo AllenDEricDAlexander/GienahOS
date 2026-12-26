@@ -197,7 +197,7 @@ export function WifiProbeTab({
           <span className="title-left">
             <BarChart3 size={18} /> 2.4GHz 频道分布 (CH 1～13)
           </span>
-          <span className="hinttag">{`${snapshot?.totalFound || 0} 个热点`}</span>
+          <span className="hinttag">{`${snapshot?.totalFound ?? '—'} 个热点`}</span>
         </div>
         <div className="bars">
           {channels.map((ch) => {

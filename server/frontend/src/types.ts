@@ -103,7 +103,7 @@ export interface DiagnosticsMessage {
   wifiScanCount?: number;
   pageVisits?: number;
   uptimeMs?: number;
-  rssi?: number;
+  rssi?: number | null;
   ledState?: string;
   resetReason?: string;
 }
@@ -115,7 +115,7 @@ export interface MetricPoint {
   maxFreeBlockSize: number;
   heapTotal: number;
   heapFragmentation: number;
-  rssi: number;
+  rssi: number | null;
   contextSwitches: number;
   watchdogFeeds: number;
 }

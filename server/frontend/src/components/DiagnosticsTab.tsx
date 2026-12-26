@@ -48,18 +48,22 @@ export function DiagnosticsTab({
   const health = snapshot?.health;
   const hist = snapshot?.history || [];
 
-  const freeHeap = d.freeHeap || 0;
-  const totalHeap = d.heapTotal || 0;
+  const freeHeap = d.freeHeap;
+  const totalHeap = d.heapTotal;
   const freePct =
-    totalHeap > 0
+    totalHeap != null && totalHeap > 0 && freeHeap != null
       ? Math.max(0, Math.min(100, Math.round((freeHeap * 100) / totalHeap)))
-      : 65;
+      : null;
 
   const netParts: string[] = [];
   if (d.ip && d.ip !== '0.0.0.0') netParts.push(d.ip);
-  if (d.wifiSsid) netParts.push(d.wifiSsid);
-  if (d.wifiChannel) netParts.push(`CH ${d.wifiChannel}`);
-  if (d.rssi != null) netParts.push(`${d.rssi} dBm`);
+  if (d.runtimeMode === 'rtos/qemu') {
+    netParts.push('QEMU 有线网络');
+  } else {
+    if (d.wifiSsid) netParts.push(d.wifiSsid);
+    if (d.wifiChannel) netParts.push(`CH ${d.wifiChannel}`);
+    if (d.rssi != null) netParts.push(`${d.rssi} dBm`);
+  }
 
   let chartContent = null;
   if (hist.length > 1) {
@@ -124,7 +128,7 @@ export function DiagnosticsTab({
         <div>
           <span
             className={`hinttag ${
-              health?.status === 'WARN' ? 'warn' : 'good'
+              health?.status === 'WARN' ? 'warn' : health ? 'good' : ''
             }`}
           >
             {health
@@ -173,21 +177,21 @@ export function DiagnosticsTab({
             <span className="title-left">
               <Cpu size={18} /> 芯片、时钟与网络链路
             </span>
-            <span className="hinttag">{formatRuntimeLabel(d.runtimeMode)}</span>
+            <span className="hinttag">{d.runtimeMode ? formatRuntimeLabel(d.runtimeMode) : '架构待上报'}</span>
           </div>
           <div className="stat-row">
             <span className="key">芯片 ID / 硬件平台</span>
             <span className="val">
               {d.chipId ? `${d.chipId} · ` : ''}
-              {d.targetModel || 'ESP8266EX'}
+              {d.targetModel || '—'}
             </span>
           </div>
           <div className="stat-row">
             <span className="key">CPU 主频</span>
-            <span className="val">{(d.cpuFreqMHz || 80) + ' MHz'}</span>
+            <span className="val">{d.cpuFreqMHz != null ? d.cpuFreqMHz + ' MHz' : '—'}</span>
           </div>
           <div className="stat-row">
-            <span className="key">局域网 IP / Wi-Fi 链路</span>
+            <span className="key">局域网 IP / 网络链路</span>
             <span className="val tiny">
               {netParts.length > 0 ? netParts.join(' · ') : '—'}
             </span>
@@ -195,7 +199,7 @@ export function DiagnosticsTab({
           <div className="stat-row">
             <span className="key">运行时间 / 本地页面访问</span>
             <span className="val">
-              {fmtUptime(d.uptimeMs)}
+              {d.uptimeMs == null ? '—' : fmtUptime(d.uptimeMs)}
               {d.pageVisits != null ? ` · 本地访问 ${d.pageVisits} 次` : ''}
             </span>
           </div>
@@ -230,18 +234,18 @@ export function DiagnosticsTab({
           >
             <span>主 DRAM 堆空闲比例</span>
             <b>
-              {totalHeap > 0
+              {freePct != null && totalHeap != null && freeHeap != null
                 ? `${freePct}% 空闲（已用 ${fmtKb(totalHeap - freeHeap, 1)}）`
                 : `${fmtKb(freeHeap, 1)} 空闲`}
             </b>
           </div>
           <div className="meter">
-            <span style={{ width: `${freePct}%` }} />
+            {freePct != null && <span style={{ width: `${freePct}%` }} />}
           </div>
           <div className="stat-row">
             <span className="key">主堆可用 / 总容量</span>
             <span className="val">
-              {totalHeap > 0
+              {totalHeap != null && totalHeap > 0
                 ? `${fmtKb(freeHeap, 1)} / ${fmtKb(totalHeap, 1)}`
                 : fmtKb(freeHeap, 1)}
             </span>
@@ -249,8 +253,8 @@ export function DiagnosticsTab({
           <div className="stat-row">
             <span className="key">最大连续块 / 碎片率</span>
             <span className="val">
-              {`${fmtKb(d.maxFreeBlockSize || 0, 1)} / 碎片 ${
-                d.heapFragmentation ?? 0
+              {`${fmtKb(d.maxFreeBlockSize, 1)} / 碎片 ${
+                d.heapFragmentation ?? '—'
               }%`}
             </span>
           </div>
@@ -259,7 +263,7 @@ export function DiagnosticsTab({
             <span className="val">
               {`${
                 d.minFreeHeap != null ? fmtKb(d.minFreeHeap, 1) : '—'
-              } / 失败 ${d.heapAllocFailures ?? 0} 次`}
+              } / 失败 ${d.heapAllocFailures ?? '—'} 次`}
             </span>
           </div>
           <div className="stat-row">
@@ -269,7 +273,7 @@ export function DiagnosticsTab({
                 ? `${fmtKb(d.kernelHeapFree, 1)} / ${fmtKb(
                     d.kernelHeapTotal,
                     1,
-                  )}（活跃对象 ${d.kernelActiveAllocs ?? 0}）`
+                  )}（活跃对象 ${d.kernelActiveAllocs ?? '—'}）`
                 : '未分离（单堆固件）'}
             </span>
           </div>
@@ -282,7 +286,7 @@ export function DiagnosticsTab({
             </span>
             <span className="hinttag">
               {d.mountedDevices != null
-                ? `外设 ${d.onlineDevices ?? 0}/${d.mountedDevices} 在线`
+                ? `外设 ${d.onlineDevices ?? '—'}/${d.mountedDevices} 在线`
                 : '标准外设'}
             </span>
           </div>
@@ -290,7 +294,7 @@ export function DiagnosticsTab({
             <span className="key">任务槽位 / 任务栈总占用</span>
             <span className="val">
               {d.maxTasks != null
-                ? `${d.activeTasks ?? 0} / ${d.maxTasks} 槽${
+                ? `${d.activeTasks ?? '—'} / ${d.maxTasks} 槽${
                     d.taskStackBytes
                       ? ` · 栈 ${fmtKb(d.taskStackBytes, 1)}`
                       : ' · SDK 回调驱动'
@@ -302,9 +306,9 @@ export function DiagnosticsTab({
             <span className="key">上下文切换 / 软件定时器</span>
             <span className="val">
               {d.contextSwitches != null || d.maxTimers != null
-                ? `${(d.contextSwitches ?? 0).toLocaleString()} 次切换 · 定时器 ${
-                    d.activeTimers ?? 0
-                  }/${d.maxTimers ?? 0}`
+                ? `${d.contextSwitches?.toLocaleString() ?? '—'} 次切换 · 定时器 ${
+                    d.activeTimers ?? '—'
+                  }/${d.maxTimers ?? '—'}`
                 : '—'}
             </span>
           </div>
@@ -312,10 +316,10 @@ export function DiagnosticsTab({
             <span className="key">空闲睡眠等待 / 看门狗喂狗</span>
             <span className="val">
               {d.idleWaits != null || d.watchdogFeeds != null
-                ? `睡眠 ${(d.idleWaits ?? 0).toLocaleString()} 次 · ${
+                ? `睡眠 ${d.idleWaits?.toLocaleString() ?? '—'} 次 · ${
                     d.runtimeMode === 'sdk' && !d.watchdogFeeds
                       ? 'SDK 托管 WDT'
-                      : `喂狗 ${(d.watchdogFeeds ?? 0).toLocaleString()} 次`
+                      : `喂狗 ${d.watchdogFeeds?.toLocaleString() ?? '—'} 次`
                   }`
                 : '—'}
             </span>
@@ -323,11 +327,7 @@ export function DiagnosticsTab({
           <div className="stat-row">
             <span className="key">固件大小 / Flash 总量 / OTA 槽</span>
             <span className="val">
-              {`${fmtKb(d.sketchSize || 0, 0)} / ${(
-                (d.flashSize || 0) /
-                1024 /
-                1024
-              ).toFixed(1)} MB / ${fmtKb(d.freeSketchSpace || 0, 0)}`}
+              {`${fmtKb(d.sketchSize, 0)} / ${d.flashSize == null ? '—' : (d.flashSize / 1024 / 1024).toFixed(1) + ' MB'} / ${fmtKb(d.freeSketchSpace, 0)}`}
             </span>
           </div>
           <div className="stat-row">
@@ -344,7 +344,7 @@ export function DiagnosticsTab({
             <span className="key">A/B 配置扇区 / 提交序号</span>
             <span className="val tiny">
               {d.configSector
-                ? `乒乓扇区 ${d.configSector} · Seq #${d.configSeq ?? 0}`
+                ? `乒乓扇区 ${d.configSector} · Seq #${d.configSeq ?? '—'}`
                 : '—'}
             </span>
           </div>

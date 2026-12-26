@@ -128,7 +128,7 @@ export function ControlTab({
         csrfToken,
       );
       setFeedback({
-        text: `重启指令 ${rec.commandId} 已发送，设备正在重启…`,
+        text: `重启指令 ${rec.commandId} 已发送，等待设备确认`,
         ok: true,
       });
       onRefresh();
@@ -149,17 +149,17 @@ export function ControlTab({
           <span className="title-left">
             <Lightbulb size={18} /> LED 灯效引擎
           </span>
-          <span className="hinttag">{status?.ledState || 'OFF'}</span>
+          <span className="hinttag">{status?.ledState || '—'}</span>
         </div>
         <p className="subhead">
-          支持常亮、关闭、慢闪、快闪、呼吸与 SOS 求救信号。设备离线时后端自动返回 409 拒绝下发。
+          支持常亮、关闭、慢闪、快闪、呼吸与 SOS。网关离线时暂停远程操作。
         </p>
         <div className="btn-row">
           {LED_MODES.map((m) => (
             <button
               key={m.key}
               type="button"
-              disabled={busy}
+              disabled={busy || !status?.online}
               className={`button secondary ${status?.ledState === m.key ? 'active' : ''}`}
               onClick={() => sendLed(m.key)}
             >
@@ -171,7 +171,7 @@ export function ControlTab({
           <button
             type="button"
             className="button"
-            disabled={busy}
+            disabled={busy || !status?.online}
             onClick={runSelfTest}
           >
             <ShieldAlert size={15} /> 设备自检
@@ -179,7 +179,7 @@ export function ControlTab({
           <button
             type="button"
             className="button secondary"
-            disabled={busy}
+            disabled={busy || !status?.online}
             onClick={syncDiagnostics}
           >
             <RefreshCw size={15} /> 刷新诊断
@@ -187,7 +187,7 @@ export function ControlTab({
           <button
             type="button"
             className="button danger"
-            disabled={busy}
+            disabled={busy || !status?.online}
             onClick={rebootDevice}
           >
             <Power size={15} /> 远程重启
@@ -232,7 +232,7 @@ export function ControlTab({
         <div className="stat-row">
           <span className="key">当前会话 / 累计访问</span>
           <span className="val">
-            {visits ? `${visits.sessionVisits} / ${visits.totalVisits}` : '0 / 0'}
+            {visits ? `${visits.sessionVisits} / ${visits.totalVisits}` : '—'}
           </span>
         </div>
         <div className="stat-row">
@@ -286,7 +286,7 @@ export function ControlTab({
                     <td>{c.action || '—'}</td>
                     <td>
                       <span
-                        className={`pill ${c.status === 'FAILED' ? 'off' : ''}`}
+                        className={`pill ${c.status === 'FAILED' ? 'off' : c.status !== 'ACKED' && c.status !== 'SUCCESS' ? 'pending' : ''}`}
                       >
                         {c.status}
                       </span>

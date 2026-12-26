@@ -46,6 +46,7 @@ test:
 	cargo test --locked --features gienah-os/iot,gienah-os/fs
 	cargo test --locked -p gienah-stm32f1-hal --features high
 	cargo test --locked -p gienah-service --features tft-display --test tft_display
+	cargo test --locked -p gienah-service --features tft-monitor --lib tft::monitor
 	cargo test --locked -p gienah-panel
 	cargo test --locked --manifest-path bootloader/stm32/Cargo.toml -p gienah-bootloader-stm32 --features stm32f103ze
 	cargo test --locked -p gienah-node

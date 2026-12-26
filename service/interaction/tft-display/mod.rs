@@ -1,6 +1,8 @@
-//! 480×320 GienahOS banner service. The board supplies the display bus,
+//! 480×320 GienahOS boot and status display service. The board supplies the display bus,
 //! labels and stack. Only the panel adapter knows how to operate the pins.
 mod banner;
+#[cfg(feature = "tft-monitor")]
+pub mod monitor;
 use banner::effects;
 use gienah_hal::HalError;
 use gienah_os_core::{
@@ -39,6 +41,8 @@ struct State<P> {
     stack: Option<&'static mut [u8]>,
     worker: bool,
     animation: effects::Animation,
+    #[cfg(feature = "tft-monitor")]
+    monitor: Option<&'static mut monitor::Monitor>,
 }
 
 impl<P: Panel> State<P> {
@@ -47,9 +51,13 @@ impl<P: Panel> State<P> {
         self.lit = on;
     }
 
-    fn batch(&mut self) -> Result<bool, HalError> {
+    fn batch(&mut self, _now: u32) -> Result<bool, HalError> {
         if !self.online || !self.lit {
             return Ok(false);
+        }
+        #[cfg(feature = "tft-monitor")]
+        if let Some(monitor) = self.monitor.as_deref_mut() {
+            return monitor.batch(&mut self.panel, _now, self.config, &mut self.animation);
         }
         let Some((part, time, lit)) = self.animation.next() else {
             return Ok(false);
@@ -91,6 +99,34 @@ impl<P: Panel, const PRIO: u8> Display<P, PRIO> {
         config: Config,
         stack: Option<&'static mut [u8]>,
     ) -> Result<(), HalError> {
+        self.attach_inner(
+            panel,
+            config,
+            stack,
+            #[cfg(feature = "tft-monitor")]
+            None,
+        )
+    }
+
+    /// Use the normal transport and task for a boot console and live view.
+    #[cfg(feature = "tft-monitor")]
+    pub fn attach_monitor(
+        &'static self,
+        panel: P,
+        config: Config,
+        stack: &'static mut [u8],
+        monitor: &'static mut monitor::Monitor,
+    ) -> Result<(), HalError> {
+        self.attach_inner(panel, config, Some(stack), Some(monitor))
+    }
+
+    fn attach_inner(
+        &'static self,
+        panel: P,
+        config: Config,
+        stack: Option<&'static mut [u8]>,
+        #[cfg(feature = "tft-monitor")] monitor: Option<&'static mut monitor::Monitor>,
+    ) -> Result<(), HalError> {
         self.state
             .try_with(|slot| {
                 if slot.is_some() {
@@ -105,6 +141,8 @@ impl<P: Panel, const PRIO: u8> Display<P, PRIO> {
                     stack,
                     worker: false,
                     animation: effects::Animation::default(),
+                    #[cfg(feature = "tft-monitor")]
+                    monitor,
                 });
                 self.redraw(state)
             })
@@ -115,7 +153,18 @@ impl<P: Panel, const PRIO: u8> Display<P, PRIO> {
         state.light(false);
         state.online = false;
         let c = state.config;
+        #[cfg(feature = "tft-monitor")]
+        if let Some(m) = state.monitor.as_deref_mut() {
+            m.select(m.view);
+        }
         state.panel.show(state.mode, |emit| {
+            #[cfg(feature = "tft-monitor")]
+            if state.monitor.is_some() {
+                for _ in 0..320 {
+                    emit(0x0884, 480);
+                }
+                return;
+            }
             banner::paint(c.chip, c.clock, c.version, emit);
         })?;
         state.animation.reset();
@@ -124,7 +173,26 @@ impl<P: Panel, const PRIO: u8> Display<P, PRIO> {
         if let Some(stack) = state.stack.take() {
             state.worker = self.start(stack).is_ok();
             state.animation.enabled = state.worker;
+            // Boot diagnostics must stay visible even if task allocation
+            // fails. A static logo needs no task or additional stack.
+            #[cfg(feature = "tft-monitor")]
+            if !state.worker && state.monitor.take().is_some() {
+                return self.redraw_static(state);
+            }
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "tft-monitor")]
+    fn redraw_static(&self, state: &mut State<P>) -> Result<(), HalError> {
+        state.light(false);
+        state.online = false;
+        let c = state.config;
+        state.panel.show(state.mode, |emit| {
+            banner::paint(c.chip, c.clock, c.version, emit)
+        })?;
+        state.online = true;
+        state.light(true);
         Ok(())
     }
 
@@ -162,6 +230,15 @@ impl<P: Panel, const PRIO: u8> Display<P, PRIO> {
                 "fx on" if !state.worker => return Err(HalError::Unsupported),
                 "fx on" => state.animation.enabled = true,
                 "fx off" => state.animation.enabled = false,
+                #[cfg(feature = "tft-monitor")]
+                "logo" | "monitor" if state.monitor.is_some() => {
+                    let m = state.monitor.as_deref_mut().unwrap();
+                    m.select(if action == "logo" {
+                        monitor::View::Logo
+                    } else {
+                        monitor::View::Live
+                    });
+                }
                 "mirror" | "flip" | "reset" => {
                     state.mode = match action {
                         "mirror" => state.mode ^ 0x80,
@@ -172,16 +249,18 @@ impl<P: Panel, const PRIO: u8> Display<P, PRIO> {
                 }
                 _ => return Err(HalError::InvalidChannel),
             }
-            Ok((
-                state.lit,
-                state.mode,
-                state.animation.enabled,
-                state.animation.frames,
-            ))
+            let info = (state.animation.frames, "logo", "dark");
+            #[cfg(feature = "tft-monitor")]
+            let info = state
+                .monitor
+                .as_deref()
+                .map(|m| (m.frames, m.view.name(), m.theme()))
+                .unwrap_or(info);
+            Ok((state.lit, state.mode, state.animation.enabled, info))
         });
         // Never hold the display bus while writing to a serial console.
         match result {
-            Ok((lit, mode, enabled, frames)) => {
+            Ok((lit, mode, enabled, (frames, view, theme))) => {
                 let lamp = if lit { "on" } else { "off" };
                 let fx = if !enabled {
                     "off"
@@ -192,14 +271,19 @@ impl<P: Panel, const PRIO: u8> Display<P, PRIO> {
                 };
                 let _ = writeln!(
                     out,
-                    "TFT 480x320 RGB565 backlight={} MADCTL={:#04x} fx={} frames={}",
-                    lamp, mode, fx, frames
+                    "TFT 480x320 RGB565 backlight={} MADCTL={:#04x} fx={} frames={} view={} theme={}",
+                    lamp, mode, fx, frames, view, theme
                 );
             }
             Err(HalError::InvalidChannel) => {
+                let extra = if cfg!(feature = "tft-monitor") {
+                    "|monitor|logo"
+                } else {
+                    ""
+                };
                 let _ = writeln!(
                     out,
-                    "Usage: board lcd [on|off|fx on|fx off|mirror|flip|reset]"
+                    "Usage: board lcd [on|off|fx on|fx off|mirror|flip|reset{extra}]"
                 );
             }
             Err(HalError::Busy) => {
@@ -220,9 +304,16 @@ impl<P: Panel, const PRIO: u8> PeriodicTask for Display<P, PRIO> {
     const PRIORITY: u8 = PRIO;
     const PERIOD_TICKS: u32 = TICK_RATE_HZ / 25;
 
-    fn step(&self, _: u32) {
-        for _ in 0..effects::BATCHES {
-            if !matches!(self.locked(State::batch), Ok(true)) {
+    fn step(&self, now: u32) {
+        // A theme change needs 80 bounded tiles. Give other bus users a
+        // chance between them. Normal updates only touch changed fields.
+        let budget = if cfg!(feature = "tft-monitor") {
+            80
+        } else {
+            effects::BATCHES
+        };
+        for _ in 0..budget {
+            if !matches!(self.locked(|s| s.batch(now)), Ok(true)) {
                 break;
             }
         }

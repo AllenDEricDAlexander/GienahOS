@@ -81,7 +81,7 @@ const ROWS: [(u16, u8); 256] = {
 
 // Restore the exact original underlay, including antialiased constellation
 // lines. The particle lanes below 256 are outside the footer's glyph rows.
-fn background(x: usize, y: usize, line: &mut [u16]) {
+pub(crate) fn background(x: usize, y: usize, line: &mut [u16]) {
     if y >= WORD_Y + 49 {
         line.fill(SKY);
         return;

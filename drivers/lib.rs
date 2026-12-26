@@ -12,6 +12,8 @@ pub mod ssd1306;
 pub mod w25q128;
 #[path = "serial/wireless.rs"]
 pub mod wireless;
+#[path = "input/xpt2046.rs"]
+pub mod xpt2046;
 
 pub use at_net::{parse_cwlap_line, parse_ipv4, AtNetStack};
 pub use mpu6050::{MotionSample, Mpu6050};

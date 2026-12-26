@@ -20,6 +20,10 @@ use gienah_hal::{
 #[cfg(target_arch = "arm")]
 pub use stm32f1xx_hal;
 
+pub mod rtc;
+#[cfg(any(test, all(target_arch = "arm", not(feature = "qemu"))))]
+pub mod ws2812;
+
 #[cfg(all(
     feature = "high",
     any(test, all(target_arch = "arm", not(feature = "qemu")))

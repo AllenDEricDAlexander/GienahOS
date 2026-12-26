@@ -20,7 +20,14 @@ use gienah_hal::{
 #[cfg(target_arch = "arm")]
 pub use stm32f1xx_hal;
 
+#[cfg(all(
+    feature = "high",
+    any(test, all(target_arch = "arm", not(feature = "qemu")))
+))]
+mod adc3_light;
 mod clock;
+#[cfg(all(feature = "high", target_arch = "arm", not(feature = "qemu")))]
+pub use adc3_light::Stm32Adc3Light;
 #[cfg(any(test, all(target_arch = "arm", not(feature = "qemu"))))]
 mod iwdg;
 #[cfg(all(target_arch = "arm", not(feature = "qemu")))]

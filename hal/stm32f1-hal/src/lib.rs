@@ -158,6 +158,27 @@ pub struct Stm32GpioPin {
 }
 
 impl Stm32GpioPin {
+    fn paired_mask(&self, high: bool, other: &Self, other_high: bool) -> Result<u32, HalError> {
+        if self.port != other.port || self.pin == other.pin {
+            return Err(HalError::InvalidChannel);
+        }
+        let bit = |pin: u8, level: bool| 1u32 << (pin + if level { 0 } else { 16 });
+        Ok(bit(self.pin, high) | bit(other.pin, other_high))
+    }
+
+    /// Update two outputs on one GPIO bank with a single BSRR write.
+    /// Other pins on the bank are unaffected, even if an ISR uses them.
+    pub fn set_pair(
+        &mut self,
+        high: bool,
+        other: &mut Self,
+        other_high: bool,
+    ) -> Result<(), HalError> {
+        let mask = self.paired_mask(high, other, other_high)?;
+        unsafe { reg_write(self.port.base() + 0x10, mask) };
+        Ok(())
+    }
+
     pub fn into_push_pull_output(port: GpioPort, pin: u8, initial_high: bool) -> Self {
         assert!(pin < 16);
         let mut p = Self { port, pin };
@@ -817,6 +838,29 @@ impl Watchdog for Stm32Iwdg {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paired_outputs_only_change_their_two_pins() {
+        use GpioPort::{A, B};
+        let led = Stm32GpioPin { port: B, pin: 5 };
+        let buzzer = Stm32GpioPin { port: B, pin: 8 };
+        assert_eq!(led.paired_mask(false, &buzzer, true), Ok(1 << 21 | 1 << 8));
+        assert_eq!(led.paired_mask(true, &buzzer, false), Ok(1 << 5 | 1 << 24));
+        assert_eq!(
+            led.paired_mask(false, &buzzer, false),
+            Ok(1 << 21 | 1 << 24)
+        );
+        assert_eq!(led.paired_mask(true, &buzzer, true), Ok(1 << 5 | 1 << 8));
+        assert_eq!(
+            led.paired_mask(true, &led, false),
+            Err(HalError::InvalidChannel)
+        );
+        let remote = Stm32GpioPin { port: A, pin: 8 };
+        assert_eq!(
+            led.paired_mask(false, &remote, true),
+            Err(HalError::InvalidChannel)
+        );
+    }
 
     #[test]
     fn pwm_reloads_changed_period_without_resetting_siblings() {

@@ -2,7 +2,7 @@
 
 GienahOS 是面向单核 MCU 的 Rust `no_std` 实时操作系统。应用、驱动和可选服务在构建时静态链接到同一份固件。原生内核按优先级抢占调度，任务共用地址空间。项目不要求 UEFI、MMU、用户态进程或运行时动态装载器，也不承诺 FreeRTOS 的 API 或 ABI 兼容。
 
-目前支持 ESP8266、STM32F103C8 BluePill 和 [STM32F103ZET6 核心板 V1.3、普中 F103-Z400](boards/stm32f103-core/README.md)。ZET6 版支持 3.5 寸 TFT 动画、板载 SPI Flash 和 1 MiB 外部 SRAM 诊断。Z400 的 `panel` 固件上电后逐行显示启动信息，播放 3 秒流光动画，再进入随环境光切换深浅主题的状态页。四个实体键可以切换灯效、启动和静音 SOS。
+目前支持 ESP8266、STM32F103C8 BluePill 和 [STM32F103ZET6 核心板 V1.3、普中 F103-Z400](boards/stm32f103-core/README.md)。ZET6 版支持 3.5 寸 TFT 动画、板载 SPI Flash 和 1 MiB 外部 SRAM 诊断。Z400 的 `panel` 固件上电后逐行显示启动信息，播放 3 秒流光动画，再进入随环境光切换深浅主题的触屏面板。可查看六轴和双温度、调节 5×5 点阵与八路灯效、设置时钟与闹钟。四个实体键可以切换 DS0 灯效、启动和静音 SOS。
 
 ## 先运行一块板
 
@@ -32,7 +32,7 @@ make qemu PROFILE=lab
 | [os/core/](os/core/src/lib.rs) | [周期任务](os/core/src/periodic.rs)、设备注册、资源占用、I/O、内存观测、定时器、事件组、存储、文件、空闲等待与看门狗 |
 | [drivers/](drivers/lib.rs) | SSD1306、串口 AT Wi-Fi、BLE、ESP-AT 多连接网络驱动 |
 | [service/](service/lib.rs) | 按需启用的 [TFT 显示](service/interaction/tft-display/mod.rs)、灯效、[HTTP 服务器](service/net/http-server/runtime.rs)、[MQTT 客户端](service/net/mqtt-client/runtime.rs)、Wi-Fi 扫描、Shell、OTA |
-| [app/gienah-panel/](app/gienah-panel/src/lib.rs) | Gienah Panel 离线应用。管理按键消抖、模式切换、LED 与蜂鸣器联动、六轴和光敏采样、主题切换 |
+| [app/gienah-panel/](app/gienah-panel/src/lib.rs) | Gienah Panel 离线应用。管理按键与触控、NEC 遥控、点阵、灯组、声光提醒、RTC、六轴和光敏采样 |
 | [app/gienah-node/](app/gienah-node/src/lib.rs) | Gienah Node 端侧应用。管理设备状态、配网、按键和显示、Web 控制台、MQTT 指令与遥测、升级策略 |
 | [firmware/](firmware/) | 选择板卡配置、一个应用及所需服务。[IoT 固件](firmware/iot-node/Cargo.toml)负责选配，[启动代码](firmware/iot-node/src/runtime.rs)编排 RTOS 任务或 SDK 轮询 |
 | [os/](os/src/lib.rs) | 板级兼容入口，保留 `gienah_os::device`、`drivers` 和按功能启用的 `shell`、`iot` 导入 |
@@ -43,7 +43,7 @@ make qemu PROFILE=lab
 
 [周期任务接口](os/core/src/periodic.rs)用静态栈创建独立的可抢占任务，按绝对时刻唤醒。执行超时会跳过错过的周期，避免连续补跑占满 CPU。F103 是单核，多个任务靠优先级抢占实现并发。
 
-在 [panel 配置](firmware/panel/profiles/panel.toml)中，[按键扫描和声光输出](app/gienah-panel/src/tasks.rs)各自每 5 ms 执行一次，优先级高于采样、显示和 Shell。[传感器任务](app/gienah-panel/src/sensing.rs)每 50 ms 读一次光敏与六轴数据。`tft-display` 服务管理[启动终端、动画和实时状态页](service/interaction/tft-display/monitor/mod.rs)，只读取快照、分批更新画面。按键与声光任务不等待屏幕总线。这些任务都使用同一套 OS 周期接口。
+在 [panel 配置](firmware/panel/profiles/panel.toml)中，[按键扫描和声光输出](app/gienah-panel/src/tasks.rs)各自每 5 ms 执行一次，优先级高于采样、显示和 Shell。[传感器任务](app/gienah-panel/src/sensing.rs)每 50 ms 读一次光敏与六轴数据。[外设任务](app/gienah-panel/src/peripherals.rs)每 10 ms 处理触摸、遥控、时钟与灯效，WS2812 由 TIM1 和 DMA 异步发送。`tft-display` 服务管理[启动终端、动画和实时状态页](service/interaction/tft-display/monitor/mod.rs)，只读取快照、分批更新画面。按键与声光任务不等待屏幕总线。这些任务都使用同一套 OS 周期接口。
 
 ### Gienah Node
 
@@ -78,7 +78,7 @@ cargo test -p gienah-node --features shell,web,mqtt,ota
 | --- | --- | --- |
 | [core](firmware/core/profiles/core.toml) | Shell、看门狗、默认引导路径 | 全部板卡 |
 | [diagnostics](firmware/core/profiles/diagnostics.toml) | Shell、演示任务、可选外接 OLED、RAM 文件，直启 | 原生 ESP8266、两种 STM32 |
-| [panel](firmware/panel/profiles/panel.toml) | Gienah Panel、四键灯效、SOS 声光、TFT 实时监测、MPU6050、光敏、Shell、RAM 文件，直启 | `stm32f103-core` 的普中 F103-Z400 四键接线 |
+| [panel](firmware/panel/profiles/panel.toml) | Gienah Panel、触屏监测、四键、声光、点阵、八路灯、RTC、NEC、六轴、光敏、PA1 输入、Shell、RAM 文件，直启 | `stm32f103-core` 的普中 F103-Z400 四键接线 |
 | [files](firmware/core/profiles/files.toml) | Shell、双扇区 Flash 文件、12 KiB 内核堆、3 tick 时间片 | 原生 ESP8266、`stm32f103-core` |
 | [device-only](firmware/iot-node/profiles/device-only.toml) | 设备控制、扫描、灯效与 Shell，无 Web 和 MQTT | 两种 ESP8266 |
 | [shell-ota](firmware/iot-node/profiles/shell-ota.toml) | 设备控制加 Shell、OTA，通过串口命令发起升级，无 Web 和 MQTT | 两种 ESP8266 |
@@ -160,7 +160,9 @@ make firmware BOARD=stm32f103-core PROFILE=panel
 
 四键板上 **KEY0** 正向循环慢闪、快闪、双闪、常亮，**KEY1** 反向切换。**KEY2** 开关 SOS，灯和蜂鸣器同步发出三短、三长、三短。**KEY_UP** 关灯静音，再按恢复上次普通灯效。用 `stats` 同时查看模式、按键次数、声光切换次数和动画帧数。
 
-接上兼容的 3.5 寸 TFT，`panel` 在 72 MHz 下先显示启动检查结果，接着播放 3 秒欧泊流光与星尘动画。状态页显示 DS0、DS1、蜂鸣器、四个按键和次数、三轴加速度、三轴角速度、芯片温度、光照、运行时长、内存、Flash 和看门狗状态。光线暗时自动进入深色模式，亮时切回浅色。
+接上兼容的 3.5 寸 TFT，`panel` 在 72 MHz 下先显示启动检查结果，接着播放 3 秒欧泊流光与星尘动画。状态页显示 DS0、DS1、蜂鸣器、四个按键和次数、三轴加速度、三轴角速度、MPU6050 与 MCU 各自的芯片温度、光照、日期时间、内存、Flash 和看门狗状态。光线暗时自动进入深色模式，亮时切回浅色。
+
+底部切换「监测」「外设控制」「时间」。[按板上丝印接好 9 根信号线](boards/stm32f103-core/README.md#点阵与八路灯接线)后，点阵和八路 LED 会同步显示灯效；不接线也能在屏幕预览。点「校时」可直接设置日期和时间。电位器与独立电容按键共用 PA1，换用电容键前须先按[跳帽说明](boards/stm32f103-core/README.md#电位器触摸键与红外)切换 J8。
 
 上电后将板子静放约 3 秒，陀螺仪会自动校零。加速度和角速度各轴独立做卡尔曼滤波。首次使用可通过 `sensors six` 完成[六面校准](boards/stm32f103-core/README.md#mpu6050-校准)，检查结果后执行 `sensors save` 保存到本板的 24C02。
 
@@ -197,6 +199,8 @@ ESP8266 的配置构建在缓存目录创建独立的 [Xtensa Cargo 工作区](t
 | `gpio mode`、`gpio set`、`pwm set`、`pwm off`、`adc`、`i2c scan` | 按板级引脚和总线保留关系访问外设 |
 | `board keys`、`board led1 on`、`board lcd`、`board eeprom 0`、`board sram` | ZET6 的按键、LED、TFT、EEPROM 和外部 SRAM 检查。SRAM 抽检由 `diagnostics` 和 `panel` 提供 |
 | `panel status`、`panel next`、`panel prev`、`panel sos`、`panel off` | Z400 的模式、灯光和蜂鸣器控制。`panel sos` 会循环发声，使用 `panel off` 关灯静音 |
+| `io`、`io help`、`io page lights`、`io mode chase`、`io bar level` | Z400 状态、触控、灯效、电位器和红外控制 |
+| `rtc`、`rtc set 2026-12-26 18:30:00`、`rtc alarm 07:30`、`rtc alarm off` | 查询或设置本地时间，启用或关闭每日闹钟 |
 | `sensors raw`、`sensors cal`、`sensors zero`、`sensors six`、`sensors cancel`、`sensors save` | Z400 同帧数据对比、校准状态、静止校零、六面采集、取消采集、保存标定值 |
 | `disp text 1 Hello`、`wifi status`、`ble status` | 使用已挂载的显示和无线外设 |
 | `parts`、`fs info`、`fs write /state hello`、`fs cat /state`、`fs ls`、`fs rm /state` | 查看分区与可选小文件卷。还支持 `sync`、`mount`、`unmount` |
@@ -222,7 +226,7 @@ make test-stress      # 另跑持续负载、反复创建和回收、文件重�
 
 原生 QEMU 执行编译出的 CPU 指令、时钟中断、抢占与上下文切换。Xtensa 使用 `lx60-nommu / lx106`，ARM 使用 `lm3s6965evb / cortex-m3`。在 `core` 的串口运行 `rt-test`，可检查忙循环抢占、多锁优先级继承、多任务事件唤醒和退出后的堆回收。测试还会将 `ps` 的实际任务与栈容量逐项对照构建清单。
 
-`make test-profile PROFILE=panel` 在 QEMU 中注入四个按钮的电平，检查消抖、SOS 联动、显示任务、GPIO 占用保护、光照迟滞、六轴采样和传感器重连。仿真不能判断实物按键接线、蜂鸣器音量和屏幕实际颜色。
+`make test-profile PROFILE=panel` 在 QEMU 中注入四个按钮的电平，检查消抖、SOS 联动、显示任务、GPIO 占用保护、光照迟滞、六轴采样和传感器重连，也覆盖触屏校准、时钟跨日、PA1 模式互斥、NEC 按键映射与灯效控制。仿真不能判断实物按键接线、蜂鸣器音量和屏幕实际颜色。
 
 `web-only` 在 QEMU 中还会跨过 5 秒按键阈值，检查 LED 翻转与短按不会清空配网，长按仅清除一次并在松开后请求重启。命令 `button down`、`button up` 只在仿真中注入 FLASH 键电平。
 

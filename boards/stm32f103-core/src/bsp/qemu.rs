@@ -1,4 +1,7 @@
 use super::*;
+#[cfg(feature = "panel-link")]
+#[path = "qemu/capture.rs"]
+mod capture;
 #[cfg(feature = "panel")]
 #[path = "qemu/io.rs"]
 mod io;
@@ -38,11 +41,23 @@ impl InputPin for Pin {
 pub const TFT_BUS: &str = "simulated GRAM";
 
 #[cfg(feature = "tft-display")]
-pub struct Lcd;
+pub struct Lcd {
+    #[cfg(feature = "panel-link")]
+    capture: capture::Capture,
+}
+
+#[cfg(feature = "panel-link")]
+impl Lcd {
+    pub(super) fn capture(&mut self) -> Result<u32, HalError> {
+        self.capture.arm()
+    }
+}
 
 #[cfg(feature = "tft-display")]
 impl tft::Panel for Lcd {
     fn show(&mut self, _: u8, draw: impl FnOnce(&mut dyn FnMut(u16, u16))) -> Result<(), HalError> {
+        #[cfg(feature = "panel-link")]
+        self.capture.abort();
         let mut pixels = 0usize;
         draw(&mut |_, n| pixels += usize::from(n));
         if pixels != 480 * 320 {
@@ -57,13 +72,20 @@ impl tft::Panel for Lcd {
             assert!(w != 0 && x < 480 && w <= 480 - x && y < 320);
             assert!(data.len() % w as usize == 0 && data.len() / w as usize <= (320 - y) as usize);
             core::hint::black_box(data);
+            #[cfg(feature = "panel-link")]
+            self.capture.tile(x, y, w, data);
             pixels += data.len();
         });
         assert!((1..=2304).contains(&pixels));
         Ok(())
     }
 
-    fn backlight(&mut self, _: bool) {}
+    fn backlight(&mut self, _on: bool) {
+        #[cfg(feature = "panel-link")]
+        if !_on {
+            self.capture.abort();
+        }
+    }
 }
 
 #[cfg(feature = "panel")]
@@ -347,6 +369,25 @@ pub(super) fn inject_key(args: &str, out: &mut dyn core::fmt::Write) -> bool {
     true
 }
 
+// QEMU RAM starts zeroed. The harness may inject a nonzero value here via
+// its generic loader, using the symbol address exported from the ELF.
+// NOLOAD storage is outside BSS initialization and absent from factory data.
+#[cfg(feature = "panel-link")]
+#[no_mangle]
+#[link_section = ".uninit.gienah_panel_boot_id"]
+static mut GIENAH_PANEL_BOOT_ID: u32 = 0;
+
+#[cfg(feature = "panel-link")]
+fn link_boot_id() -> u32 {
+    // SAFETY: the QEMU loader initializes the optional value before start.
+    let id = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(GIENAH_PANEL_BOOT_ID)) };
+    if id != 0 {
+        id
+    } else {
+        0x1030_a001
+    }
+}
+
 pub(super) fn init() -> (Board, Controls) {
     let clock = Stm32Clock::LM3S;
     let console = singleton!(: Stm32Uart1 = Stm32Uart1::init(clock.pclk2_hz, BAUD)).unwrap();
@@ -396,6 +437,12 @@ pub(super) fn init() -> (Board, Controls) {
         led0: ActiveLowLed(Pin(true)),
         #[cfg(feature = "panel")]
         pins: panel::Pins {
+            #[cfg(feature = "panel-link")]
+            link_boot: link_boot_id(),
+            #[cfg(feature = "panel-link")]
+            link_boot_saved: true,
+            #[cfg(feature = "panel-link")]
+            link_uart: gienah_stm32f1_hal::PanelUart::init(),
             keys: Keys,
             signals: Signals,
             light: Light,
@@ -407,7 +454,10 @@ pub(super) fn init() -> (Board, Controls) {
             },
         },
         #[cfg(feature = "tft-display")]
-        lcd: Lcd,
+        lcd: Lcd {
+            #[cfg(feature = "panel-link")]
+            capture: capture::Capture::new(),
+        },
         flash: register_flash(nor),
         #[cfg(feature = "watchdog")]
         watchdog: Watchdog,

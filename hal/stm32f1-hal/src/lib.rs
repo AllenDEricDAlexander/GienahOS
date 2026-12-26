@@ -37,10 +37,14 @@ mod clock;
 pub use adc3_light::Stm32Adc3Light;
 #[cfg(any(test, all(target_arch = "arm", not(feature = "qemu"))))]
 mod iwdg;
+#[cfg(any(test, all(feature = "panel-uart", target_arch = "arm")))]
+mod panel_uart;
 #[cfg(all(target_arch = "arm", not(feature = "qemu")))]
 mod rx;
 #[cfg(any(test, all(target_arch = "arm", not(feature = "qemu"))))]
 mod rx_queue;
+#[cfg(all(feature = "panel-uart", target_arch = "arm"))]
+pub use panel_uart::{PanelUart, PanelUartStats};
 #[cfg(all(
     feature = "high",
     any(test, all(target_arch = "arm", not(feature = "qemu")))

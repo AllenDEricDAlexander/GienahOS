@@ -84,12 +84,12 @@ fn with_controls<T>(f: impl FnOnce(&mut Controls) -> Result<T, HalError>) -> Res
 fn header_pin(pin: u8) -> bool {
     let n = pin % 16;
     match pin / 16 {
-        0 => n <= 10,                           // PA11..15 USB, SWD, JTAG
-        1 => n >= 5,                            // PB0..4 LCD, BOOT1, JTAG
-        2 => n < 8 || n == 13,                  // PC8..12 SDIO, PC14/15 LSE
-        3 => matches!(n, 3 | 6 | 7),            // PD2 SDIO CMD
-        4 => (2..=6).contains(&n),              // PE0/1 byte enables, PE7..15 data
-        5 => (6..=8).contains(&n),              // PF9..11 touch
+        0 => n <= 10, // PA11..15 USB, SWD, JTAG
+        1 => n >= 5 && !(cfg!(feature = "panel-link") && matches!(n, 10 | 11)), // USART3 link pins
+        2 => n < 8 || n == 13, // PC8..12 SDIO, PC14/15 LSE
+        3 => matches!(n, 3 | 6 | 7), // PD2 SDIO CMD
+        4 => (2..=6).contains(&n), // PE0/1 byte enables, PE7..15 data
+        5 => (6..=8).contains(&n), // PF9..11 touch
         6 => matches!(n, 6..=9 | 11 | 13..=15), // PG10 SRAM NE3, PG12 LCD NE4
         _ => false,
     }
@@ -129,6 +129,10 @@ pub fn init() -> Board {
         (E.pin(2), Owner::BUTTON),
         #[cfg(feature = "panel")]
         (B.pin(8), Owner::BOARD),
+        #[cfg(feature = "panel-link")]
+        (B.pin(10), Owner::BOARD),
+        #[cfg(feature = "panel-link")]
+        (B.pin(11), Owner::BOARD),
         #[cfg(feature = "panel")]
         (F.pin(8), Owner::ADC),
         (B.pin(6), Owner::I2C),
@@ -154,6 +158,8 @@ pub fn init() -> Board {
         resource::reserve(Resource::Timer(1), Owner::LED).expect("TIM1");
     }
     resource::reserve(Resource::Irq(37), Owner::CONSOLE).expect("USART1 IRQ");
+    #[cfg(feature = "panel-link")]
+    resource::reserve(Resource::Irq(39), Owner::BOARD).expect("USART3 IRQ");
     resource::reserve(Resource::Timer(2), Owner::PWM).expect("TIM2");
     let (board, controls) = platform::init();
     CONTROLS.try_with(|io| *io = Some(controls)).expect("panel");
@@ -289,6 +295,18 @@ fn command(args: &str, out: &mut dyn core::fmt::Write) {
         };
         if let Err(e) = result {
             let _ = writeln!(out, "Log error: {e:?}");
+        }
+        return;
+    }
+    #[cfg(all(feature = "qemu", feature = "panel-link"))]
+    if args == "lcd capture" {
+        match DISPLAY.refresh_monitor(platform::Lcd::capture) {
+            Ok(id) => {
+                let _ = writeln!(out, "TFT capture={id}");
+            }
+            Err(error) => {
+                let _ = writeln!(out, "TFT capture error: {error:?}");
+            }
         }
         return;
     }

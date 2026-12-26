@@ -238,6 +238,29 @@ impl<P: Panel, const PRIO: u8> Display<P, PRIO> {
         self.locked(|state| f(&mut state.panel))
     }
 
+    /// Start a complete redraw of the live monitor while configuring an
+    /// optional board-specific observation under the same display lease.
+    /// The next frame uses a fresh, coherent Snapshot across all tiles.
+    #[cfg(feature = "tft-monitor")]
+    pub fn refresh_monitor<R>(
+        &self,
+        prepare: impl FnOnce(&mut P) -> Result<R, HalError>,
+    ) -> Result<R, HalError> {
+        self.locked(|state| {
+            if !state.online || !state.lit || state.mode != state.config.landscape || !state.worker
+            {
+                return Err(HalError::NotAttached);
+            }
+            let monitor = state.monitor.as_deref_mut().ok_or(HalError::Unsupported)?;
+            if monitor.view != monitor::View::Live {
+                return Err(HalError::Busy);
+            }
+            let result = prepare(&mut state.panel)?;
+            monitor.select(monitor::View::Live);
+            Ok(result)
+        })
+    }
+
     pub fn command(&'static self, action: &str, out: &mut dyn core::fmt::Write) {
         let result = self.locked(|state| {
             if !state.online && action != "reset" {

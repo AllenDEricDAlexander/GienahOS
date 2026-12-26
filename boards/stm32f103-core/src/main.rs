@@ -2,6 +2,12 @@
 #![no_std]
 #![no_main]
 
+#[cfg(all(feature = "qemu-link", not(all(feature = "qemu", feature = "panel"))))]
+compile_error!("qemu-link needs the simulated panel");
+
+#[cfg(all(feature = "qemu-link", feature = "panel-link"))]
+compile_error!("select one panel transport");
+
 #[cfg(all(feature = "demo", feature = "panel"))]
 compile_error!("panel and demo require exclusive ownership of LED0");
 
@@ -73,6 +79,8 @@ fn main() -> ! {
     {
         bsp::panel::start(board.pins).expect("start panel");
         kinfo!("Gienah Panel | KEY0 next, KEY1 prev, KEY2 SOS, KEY_UP off/resume");
+        #[cfg(feature = "panel-link")]
+        kinfo!("Panel link | separate data UART | 115200 8N1 | link status/events");
     }
     #[cfg(all(feature = "demo", not(feature = "panel")))]
     gienah_os::demo::spawn_portable_suite(board.led0).expect("start demo");

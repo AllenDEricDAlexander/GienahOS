@@ -35,6 +35,7 @@ impl Report {
             Page::Lights => "lights",
             Page::Clock => "clock",
             Page::EditClock => "edit",
+            Page::Communication => "communication",
         };
         let mode = match v.mode {
             0 => "off",
@@ -93,9 +94,18 @@ impl Report {
     }
 }
 
-const HELP:&str="Usage: io [status|config status/save/load/defaults|page overview/lights/clock|mode off/on/chase/breathe/pattern|brightness 0..100|pause|run|knob on/off|bar follow/chase/level/0xNN|layout snake/rows|pa1 pot/touch/off|touch cal/cancel/save|ir learn next/prev/play/up/down/mute|ir reset]";
+const HELP: &str = "Usage: io [status|config status/save/load/defaults|page overview/lights/clock|mode off/on/chase/breathe/pattern|brightness 0..100|pause|run|knob on/off|bar follow/chase/level/0xNN|layout snake/rows|pa1 pot/touch/off|touch cal/cancel/save|ir learn next/prev/play/up/down/mute|ir reset]";
 
 impl<B: ClockBackend, I: ExtraInputs, T: TouchScreen, L: LightOutputs> Runtime<B, I, T, L> {
+    fn manual_brightness(&mut self, value: u8) -> Result<u8, HalError> {
+        if value > 100 {
+            return Err(HalError::InvalidChannel);
+        }
+        self.view.brightness = value;
+        self.view.knob_linked = false;
+        Ok(self.view.brightness)
+    }
+
     fn report(&self) -> Report {
         Report {
             view: self.view,
@@ -131,6 +141,8 @@ impl<B: ClockBackend, I: ExtraInputs, T: TouchScreen, L: LightOutputs> Runtime<B
             "page overview" => Action::Page(Page::Overview),
             "page lights" => Action::Page(Page::Lights),
             "page clock" => Action::Page(Page::Clock),
+            #[cfg(feature = "panel-link")]
+            "page communication" => Action::Page(Page::Communication),
             "mode off" => Action::SetMode(0),
             "mode on" => Action::SetMode(1),
             "mode chase" => Action::SetMode(2),
@@ -179,12 +191,9 @@ impl<B: ClockBackend, I: ExtraInputs, T: TouchScreen, L: LightOutputs> Runtime<B
                     }
                     _ => {
                         if let Some(value) = args.strip_prefix("brightness ") {
-                            self.view.brightness = value
-                                .parse::<u8>()
-                                .ok()
-                                .filter(|&p| p <= 100)
-                                .ok_or(HalError::InvalidChannel)?;
-                            self.view.knob_linked = false;
+                            self.manual_brightness(
+                                value.parse().map_err(|_| HalError::InvalidChannel)?,
+                            )?;
                         } else if let Some(mask) =
                             args.strip_prefix("bar 0x").filter(|m| m.len() == 2)
                         {
@@ -210,6 +219,25 @@ impl<B: ClockBackend, I: ExtraInputs, T: TouchScreen, L: LightOutputs> Runtime<B
 }
 
 impl<B: ClockBackend, I: ExtraInputs, T: TouchScreen, L: LightOutputs> PeripheralTask<B, I, T, L> {
+    /// Accept only an explicit brightness setpoint. Do not dispatch remote
+    /// strings to the shell or overwrite preferences that are still loading.
+    pub fn set_brightness(&self, value: u8) -> Result<u8, HalError> {
+        self.runtime
+            .try_with(|slot| {
+                let rt = slot.as_mut().ok_or(HalError::NotAttached)?;
+                if rt.loading_preferences != 0 {
+                    return Err(HalError::Busy);
+                }
+                let actual = rt.manual_brightness(value)?;
+                self.panel.with_state(|s| {
+                    s.controls.brightness = actual;
+                    s.controls.knob_linked = false;
+                });
+                Ok(actual)
+            })
+            .unwrap_or(Err(HalError::Busy))
+    }
+
     fn configure(&self, args: &str) -> Result<(&'static str, Preferences), HalError> {
         let (bus, current) = self
             .runtime
@@ -347,6 +375,8 @@ impl<B: ClockBackend, I: ExtraInputs, T: TouchScreen, L: LightOutputs> Periphera
             }
             Err(HalError::InvalidChannel) => {
                 let _ = writeln!(out, "{HELP}");
+                #[cfg(feature = "panel-link")]
+                let _ = writeln!(out, "Communication page: io page communication");
             }
             Err(e) => {
                 let _ = writeln!(out, "io error={e:?}");

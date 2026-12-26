@@ -9,6 +9,7 @@ pub enum Page {
     Lights,
     Clock,
     EditClock,
+    Communication,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,6 +133,22 @@ pub(super) const NAV: [(Rect, Page, &str); 3] = [
     (rect(166, 284, 148, 31), Page::Lights, "外设控制"),
     (rect(320, 284, 148, 31), Page::Clock, "时间"),
 ];
+// Four equally sized tabs are used when the physical link is enabled.
+const LINK_NAV: [(Rect, Page, &str); 4] = [
+    (rect(12, 284, 109, 31), Page::Overview, "监测"),
+    (rect(128, 284, 109, 31), Page::Lights, "外设控制"),
+    (rect(244, 284, 109, 31), Page::Clock, "时间"),
+    (rect(360, 284, 108, 31), Page::Communication, "通信"),
+];
+
+pub(super) fn navigation(link: bool) -> &'static [(Rect, Page, &'static str)] {
+    if link {
+        &LINK_NAV
+    } else {
+        &NAV
+    }
+}
+
 pub(super) const MODES: [(Rect, &str); 5] = [
     (rect(188, 64, 88, 32), "关闭"),
     (rect(284, 64, 88, 32), "常亮"),
@@ -191,8 +208,13 @@ fn contains(r: Rect, x: i16, y: i16) -> bool {
 /// Single-axis navigation is confined to the interior of a tab's column.
 /// In particular it cannot produce a control action or an editing command.
 pub fn navigation_column(x: u16) -> Option<Page> {
+    navigation_column_with_link(x, false)
+}
+
+pub fn navigation_column_with_link(x: u16, link: bool) -> Option<Page> {
     let x = i16::try_from(x).ok()?;
-    NAV.iter()
+    navigation(link)
+        .iter()
         .find(|(r, _, _)| (r.x + 8..r.x + r.w - 8).contains(&x))
         .map(|(_, page, _)| *page)
 }
@@ -200,17 +222,21 @@ pub fn navigation_column(x: u16) -> Option<Page> {
 /// Translate a debounced point in landscape panel coordinates into an intent.
 /// During calibration the caller routes points to its calibration procedure.
 pub fn hit_test(page: Page, x: u16, y: u16) -> Option<Action> {
+    hit_test_with_link(page, x, y, false)
+}
+
+pub fn hit_test_with_link(page: Page, x: u16, y: u16, link: bool) -> Option<Action> {
     if x >= 480 || y >= 320 {
         return None;
     }
     let (x, y) = (x as i16, y as i16);
-    for (r, page, _) in NAV {
+    for &(r, page, _) in navigation(link) {
         if contains(r, x, y) {
             return Some(Action::Page(page));
         }
     }
     match page {
-        Page::Overview => None,
+        Page::Overview | Page::Communication => None,
         Page::Lights => {
             for (i, (r, _)) in MODES.into_iter().enumerate() {
                 if contains(r, x, y) {

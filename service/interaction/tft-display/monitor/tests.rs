@@ -40,6 +40,7 @@ const FIXTURE: Snapshot = Snapshot {
     task_limit: 8,
     watchdog: Some(true),
     panel: Controls::EMPTY,
+    link: None,
 };
 static SOURCE: Mutex<Snapshot> = Mutex::new(FIXTURE);
 
@@ -782,4 +783,283 @@ fn external_render_tile_matches_internal_and_retries_partial_transfer() {
     assert_eq!(external.view, View::Live);
     external.release_external_tile();
     assert_eq!(pool.stats().unwrap().used_bytes, 0);
+}
+
+#[test]
+fn paired_monitor_geometry_and_partial_updates() {
+    const LINK: LinkView = LinkView {
+        online: true,
+        wifi: Some(true),
+        mqtt: Some(true),
+        rssi: Some(-58),
+        rtt_ms: Some(12),
+        age_s: Some(0),
+        rx_frames: 1382,
+        tx_frames: 1101,
+        rx_bytes: 125_825,
+        tx_bytes: 375_825,
+        crc_errors: 2,
+        format_errors: 0,
+        rx_overflow: 0,
+        duplicates: 1,
+        applied: 12,
+        stale: 1,
+        retries: Some(2),
+        timeouts: Some(1),
+        recent: [
+            Some(LinkEvent {
+                at_s: 123,
+                seq: 1234,
+                kind: "SET",
+                value: 57,
+            }),
+            Some(LinkEvent {
+                at_s: 111,
+                seq: 1233,
+                kind: "DUPLICATE",
+                value: 51,
+            }),
+            Some(LinkEvent {
+                at_s: 95,
+                seq: 0,
+                kind: "CRC",
+                value: 2,
+            }),
+        ],
+    };
+    static PAIR: Mutex<Snapshot> = Mutex::new(Snapshot {
+        link: Some(LINK),
+        dark: true,
+        ..FIXTURE
+    });
+    let mut lcd = Mock {
+        pixels: vec![0; 480 * 320],
+        writes: 0,
+        calls: 0,
+        fail: false,
+    };
+    let mut m = Monitor::new(BOARD, || *PAIR.lock().unwrap());
+    let mut anim = effects::Animation::default();
+    m.select(View::Live);
+    for page in [
+        Page::Overview,
+        Page::Lights,
+        Page::Clock,
+        Page::Communication,
+    ] {
+        for (x, target) in [
+            (65, Page::Overview),
+            (182, Page::Lights),
+            (295, Page::Clock),
+            (412, Page::Communication),
+        ] {
+            assert_eq!(
+                hit_test_with_link(page, x, 300, true),
+                Some(Action::Page(target))
+            );
+            assert_eq!(navigation_column_with_link(x, true), Some(target));
+        }
+        assert_eq!(hit_test_with_link(page, 241, 300, true), None);
+        PAIR.lock().unwrap().panel.page = page;
+        lcd.draw(&mut m, &mut anim, 1000);
+        lcd.check_live(&m);
+    }
+    lcd.save("paired-link-online.raw");
+    {
+        let mut s = PAIR.lock().unwrap();
+        let link = s.link.as_mut().unwrap();
+        link.rx_frames += 1;
+        link.tx_bytes += 56;
+    }
+    lcd.draw(&mut m, &mut anim, 1040);
+    assert!(
+        lcd.writes <= 7200,
+        "two changing metrics should only repaint two cells, got {}",
+        lcd.writes
+    );
+    lcd.check_live(&m);
+
+    let mut offline = LINK;
+    offline.online = false;
+    offline.wifi = None;
+    offline.mqtt = None;
+    offline.rssi = None;
+    offline.rtt_ms = None;
+    offline.retries = None;
+    offline.timeouts = None;
+    offline.age_s = Some(8);
+    offline.recent[0] = Some(LinkEvent {
+        at_s: 198,
+        seq: 0,
+        kind: "OFFLINE",
+        value: 0,
+    });
+    PAIR.lock().unwrap().link = Some(offline);
+    lcd.draw(&mut m, &mut anim, 1080);
+    lcd.check_live(&m);
+    lcd.save("paired-link-offline.raw");
+
+    PAIR.lock().unwrap().dark = false;
+    lcd.draw(&mut m, &mut anim, 1120);
+    lcd.check_live(&m);
+    lcd.save("paired-link-day.raw");
+
+    {
+        let mut s = PAIR.lock().unwrap();
+        s.panel.page = Page::Overview;
+        s.dark = true;
+        s.link = Some(LINK);
+    }
+    lcd.draw(&mut m, &mut anim, 1160);
+    lcd.check_live(&m);
+    lcd.save("paired-overview.raw");
+    {
+        let mut s = PAIR.lock().unwrap();
+        s.light = Some(13);
+        s.panel.touch_limited = true;
+    }
+    lcd.draw(&mut m, &mut anim, 1200);
+    lcd.check_live(&m);
+    PAIR.lock().unwrap().panel.touch_limited = false;
+    lcd.draw(&mut m, &mut anim, 1240);
+    lcd.check_live(&m);
+    PAIR.lock().unwrap().link = Some(offline);
+    lcd.draw(&mut m, &mut anim, 1280);
+    lcd.check_live(&m);
+}
+
+#[test]
+fn paired_qemu_network_identity_and_footer_spacing() {
+    // Exercise every localized event name with maximum-width wire values.
+    // Missing glyphs panic in the host renderer, as do malformed areas.
+    let qemu = BoardInfo {
+        simulated: true,
+        ..BOARD
+    };
+    let config = Config {
+        clock: "12.5 MHz",
+        ..CONFIG
+    };
+    let mut s = Snapshot {
+        panel: Controls {
+            page: Page::Communication,
+            mcu_temp_centi_c: Some(3013),
+            ..Controls::EMPTY
+        },
+        link: Some(LinkView {
+            online: true,
+            wifi: Some(true),
+            mqtt: Some(true),
+            rssi: Some(-100),
+            rtt_ms: Some(3),
+            age_s: Some(0),
+            rx_frames: 18,
+            tx_frames: 18,
+            rx_bytes: 491,
+            tx_bytes: 1413,
+            applied: 1,
+            retries: Some(0),
+            timeouts: Some(0),
+            recent: [
+                Some(LinkEvent {
+                    at_s: 8,
+                    seq: 12,
+                    kind: "SET",
+                    value: 57,
+                }),
+                Some(LinkEvent {
+                    at_s: 4,
+                    seq: 2,
+                    kind: "MQTT_UP",
+                    value: 0,
+                }),
+                Some(LinkEvent {
+                    at_s: 2,
+                    seq: 0,
+                    kind: "ONLINE",
+                    value: 3,
+                }),
+            ],
+            ..LinkView::default()
+        }),
+        dark: false,
+        ..FIXTURE
+    };
+    let render = |b: &BoardInfo, s: &Snapshot| {
+        let mut pixels = vec![0; 480 * 320];
+        for (i, strip) in pixels.chunks_mut(480 * 10).enumerate() {
+            let mut canvas = Canvas {
+                area: rect(0, i as i16 * 10, 480, 10),
+                pixels: strip,
+            };
+            paint::live(&mut canvas, b, config, s, 10, 0);
+        }
+        pixels
+    };
+
+    let simulated = render(&qemu, &s);
+    let physical = render(&BOARD, &s);
+    // A real radio renders its measured RSSI. QEMU identifies the wired
+    // medium without exposing synthetic signal values.
+    assert_ne!(simulated, physical);
+    s.link.as_mut().unwrap().rssi = Some(-58);
+    assert_eq!(render(&qemu, &s), simulated);
+    assert_ne!(render(&BOARD, &s), physical);
+    s.link.as_mut().unwrap().rssi = Some(i8::MIN);
+    let unknown = render(&BOARD, &s);
+    s.link.as_mut().unwrap().rssi = None;
+    assert_eq!(render(&BOARD, &s), unknown);
+    let mut screenshot = Mock {
+        pixels: render(&qemu, &s),
+        writes: 0,
+        calls: 0,
+        fail: false,
+    };
+    screenshot.save("paired-qemu-network.raw");
+
+    for kind in [
+        "ONLINE",
+        "OFFLINE",
+        "SET",
+        "REJECTED",
+        "DUPLICATE",
+        "CRC",
+        "FORMAT",
+        "OVERFLOW",
+        "STALE",
+        "TX_BUSY",
+        "MQTT_UP",
+        "MQTT_DOWN",
+        "WIFI_UP",
+        "WIFI_DOWN",
+        "TIMEOUT",
+    ] {
+        s.link.as_mut().unwrap().recent[0] = Some(LinkEvent {
+            at_s: u32::MAX / 1000,
+            seq: u16::MAX,
+            kind,
+            value: u32::MAX,
+        });
+        screenshot.pixels = render(&qemu, &s);
+        let _ = render(&BOARD, &s);
+    }
+
+    s.panel.page = Page::Overview;
+    screenshot.pixels = render(&qemu, &s);
+    // The widest supported clock label must leave a real blank gutter
+    // between its right edge and the NOR status.
+    for y in 248..278 {
+        let row = &screenshot.pixels[y * 480..(y + 1) * 480];
+        assert!(
+            row[370..380].iter().all(|value| *value == row[0]),
+            "clock/NOR gutter is occupied at row {y}"
+        );
+    }
+    screenshot.save("paired-qemu-overview.raw");
+    let offline_nor = BoardInfo { nor: None, ..qemu };
+    let pixels = render(&offline_nor, &s);
+    for y in 248..278 {
+        let row = &pixels[y * 480..(y + 1) * 480];
+        assert!(row[370..380].iter().all(|value| *value == row[0]));
+    }
 }

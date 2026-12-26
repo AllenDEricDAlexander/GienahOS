@@ -1,6 +1,8 @@
 //! Wire the Puzhong F103-Z400 inputs and outputs to the panel application.
 //! These tasks never borrow the display, the SRAM bus or the shell's LED1.
 use super::{platform, FlashStatus, DISPLAY};
+#[cfg(feature = "panel-link")]
+mod link;
 use cortex_m::singleton;
 use gienah_os::{prelude::*, shell, watchdog};
 use gienah_panel::{
@@ -17,6 +19,12 @@ pub struct Pins {
     pub light: platform::Light,
     pub keys: platform::Keys,
     pub signals: platform::Signals,
+    #[cfg(feature = "panel-link")]
+    pub link_uart: gienah_stm32f1_hal::PanelUart,
+    #[cfg(feature = "panel-link")]
+    pub link_boot: u32,
+    #[cfg(feature = "panel-link")]
+    pub link_boot_saved: bool,
 }
 
 pub(super) static APP: Panel = Panel::new();
@@ -26,9 +34,41 @@ static IO: Devices = PeripheralTask::new(&APP, &SENSORS, |page, calibration| {
     DISPLAY.accepts_touch(page, calibration)
 });
 
-pub(super) fn live() -> Snapshot {
+fn snapshot() -> Snapshot {
     let led1 = super::with_controls(|io| Ok(io.led1.is_on())).unwrap_or(false);
     APP.snapshot(&SENSORS, led1)
+}
+
+pub(super) fn live() -> Snapshot {
+    let snapshot = snapshot();
+    #[cfg(feature = "panel-link")]
+    let snapshot = Snapshot {
+        link: Some(link::view()),
+        ..snapshot
+    };
+    snapshot
+}
+
+#[cfg(any(feature = "qemu-link", feature = "panel-link"))]
+fn sample() -> gienah_service::panel_link::Sample {
+    let s = snapshot();
+    gienah_service::panel_link::Sample {
+        brightness: s.panel.brightness,
+        light: s.light,
+        watchdog_ok: s.watchdog == Some(true),
+        tasks: s.tasks,
+        tick_ms: gienah_kernel::tick_count(),
+        heap_used: s.heap_used,
+        heap_total: s.heap_total,
+        mcu_temp: s.panel.mcu_temp_centi_c,
+        motion_temp: s.motion.map(|m| m.temp_centi_c),
+        accel_mg: s.motion.map(|m| m.accel_mg),
+        gyro_mdps: s.motion.map(|m| m.gyro_mdps),
+        mode: s.panel.mode,
+        lights: s.panel.lights,
+        buzzer: s.buzzer,
+        knob: s.panel.knob_linked,
+    }
 }
 
 /// Address differences measure image bytes through the last initialised
@@ -67,7 +107,10 @@ pub fn start(pins: Pins) -> Result<(), KernelError> {
     // FAT directory operations and EEPROM readback need more stack than the
     // generic ARM Shell. This stack comes from the existing panel heap.
     gienah_os::runtime::diagnostics()?;
+    #[cfg(not(feature = "qemu-link"))]
     shell::spawn_shell_task(2, 5120)?;
+    #[cfg(feature = "qemu-link")]
+    gienah_os::qemu_sim::panel_link::start_panel(sample, |value| IO.set_brightness(value).ok())?;
     let heartbeat = || -> Result<_, KernelError> {
         if cfg!(feature = "watchdog") {
             Ok(Some(watchdog::subscribe(1000)?))
@@ -88,6 +131,14 @@ pub fn start(pins: Pins) -> Result<(), KernelError> {
     task.start(singleton!(: [u8; 2048] = [0; 2048]).unwrap())?;
     IO.attach(pins.peripherals, bus, heartbeat()?);
     IO.start(singleton!(: [u8; 3072] = [0; 3072]).unwrap())?;
+    #[cfg(feature = "panel-link")]
+    {
+        if !pins.link_boot_saved {
+            kwarn!("Panel link boot counter backup write unavailable");
+        }
+        link::start(pins.link_uart, pins.link_boot)?;
+        shell::register_command("link", "status | events", link::command)?;
+    }
     shell::register_command(
         "io",
         "status | page | mode | brightness | knob | bar | pa1 | config | touch | ir | help",
@@ -117,6 +168,8 @@ pub fn start(pins: Pins) -> Result<(), KernelError> {
             SENSORS.command("status", out);
             IO.rtc_command("status", out);
             IO.command("status", out);
+            #[cfg(feature = "panel-link")]
+            link::command("status", out);
         },
     )?;
     Ok(())

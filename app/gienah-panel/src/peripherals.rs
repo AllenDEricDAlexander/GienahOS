@@ -17,7 +17,9 @@ use crate::{
 use gienah_os_core::{
     cell::SyncCell, device::DeviceHandle, hal::HalError, periodic::PeriodicTask, watchdog,
 };
-use gienah_service::tft::monitor::{hit_test, Action, Controls, DateTime, InputMode, Page, Theme};
+use gienah_service::tft::monitor::{
+    hit_test_with_link, Action, Controls, DateTime, InputMode, Page, Theme,
+};
 use lights::Lights;
 use preferences::Preferences;
 use remote::{Key, Remote};
@@ -110,9 +112,13 @@ fn civil_time(t: DateTime) -> crate::rtc::DateTime {
 fn next(page: Page, forward: bool) -> Page {
     match (page, forward) {
         (Page::EditClock, _) => Page::Clock,
-        (Page::Clock, true) | (Page::Lights, false) => Page::Overview,
+        (Page::Clock, true) if cfg!(feature = "panel-link") => Page::Communication,
+        (Page::Overview, false) if cfg!(feature = "panel-link") => Page::Communication,
+        (Page::Clock, true) | (Page::Lights, false) | (Page::Communication, true) => Page::Overview,
         (Page::Overview, true) | (Page::Clock, false) => Page::Lights,
-        (Page::Lights, true) | (Page::Overview, false) => Page::Clock,
+        (Page::Lights, true) | (Page::Overview, false) | (Page::Communication, false) => {
+            Page::Clock
+        }
     }
 }
 
@@ -351,10 +357,9 @@ impl<B: ClockBackend, I: ExtraInputs, T: TouchScreen, L: LightOutputs> Runtime<B
                     self.calibration_source = "rejected";
                 }
             }
-        } else if let Some(action) = self
-            .last_pixel
-            .and_then(|(x, y)| hit_test(self.view.page, x, y))
-        {
+        } else if let Some(action) = self.last_pixel.and_then(|(x, y)| {
+            hit_test_with_link(self.view.page, x, y, cfg!(feature = "panel-link"))
+        }) {
             self.apply(action, now, panel, sensors);
         }
     }
@@ -498,6 +503,17 @@ impl<B: ClockBackend + 'static, I: ExtraInputs, T: TouchScreen, L: LightOutputs>
             }
             rt.sample_aux(now, self.panel);
             rt.process_remote(now, self.panel, self.sensors);
+            #[cfg(feature = "panel-link")]
+            if let Some(forward) = self.panel.take_page_turn() {
+                if rt.calibration.is_none() && !self.panel.signals().1 {
+                    rt.apply(
+                        Action::Page(next(rt.view.page, forward)),
+                        now,
+                        self.panel,
+                        self.sensors,
+                    );
+                }
+            }
             let visible = (self.accepts_touch)(rt.view.page, rt.calibration.map(|c| c.index));
             rt.scan_touch(now, visible, self.panel, self.sensors);
             let signals = self.panel.signals();

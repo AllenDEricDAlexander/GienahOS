@@ -152,6 +152,10 @@ struct State {
     phase_ms: u32,
     alarm_since: Option<u32>,
     controls: gienah_service::tft::monitor::Controls,
+    #[cfg(feature = "panel-link")]
+    page_hold: Option<(u8, u32)>,
+    #[cfg(feature = "panel-link")]
+    page_turn: Option<bool>,
 }
 
 impl State {
@@ -174,6 +178,10 @@ impl State {
             phase_ms: 0,
             alarm_since: None,
             controls: gienah_service::tft::monitor::Controls::EMPTY,
+            #[cfg(feature = "panel-link")]
+            page_hold: None,
+            #[cfg(feature = "panel-link")]
+            page_turn: None,
         }
     }
 
@@ -202,6 +210,9 @@ impl State {
         // Mute wins over every other simultaneous key. Mode selection
         // also wins over entering SOS; releasing from Off never restarts
         // an alarm that was previously silenced.
+        #[cfg(feature = "panel-link")]
+        let events = self.page_gesture(now, events);
+
         if events & KEY_UP != 0 && self.alarm_since.take().is_some() {
             // Dismiss a timed notification without changing the ordinary pattern.
             if self.status.mode == Mode::Sos {
@@ -224,6 +235,40 @@ impl State {
                 Mode::Sos
             });
         }
+    }
+
+    /// In the paired panel, KEY0/1 ordinary presses choose a pattern on
+    /// release; a 600ms hold turns one page. SOS escape and mute keep their
+    /// immediate press behavior. The output state is untouched by navigation.
+    #[cfg(feature = "panel-link")]
+    fn page_gesture(&mut self, now: u32, mut events: u8) -> u8 {
+        const HOLD_MS: u32 = 600;
+        if events & KEY_UP != 0 || (events & KEY2 != 0 && events & (KEY0 | KEY1) == 0) {
+            self.page_hold = None;
+            self.page_turn = None;
+            return events;
+        }
+        let mode = events & (KEY0 | KEY1);
+        if mode != 0 {
+            if self.status.mode == Mode::Sos || self.alarm_since.is_some() {
+                self.page_hold = None;
+                return events;
+            }
+            let key = if mode & KEY0 != 0 { KEY0 } else { KEY1 };
+            self.page_hold = Some((key, now));
+            // Mode buttons retain their priority over a simultaneous SOS.
+            events &= !(KEY0 | KEY1 | KEY2);
+        }
+        if let Some((key, since)) = self.page_hold {
+            if now.wrapping_sub(since) >= HOLD_MS {
+                self.page_turn = Some(key == KEY0);
+                self.page_hold = None;
+            } else if self.status.pressed & key == 0 {
+                events |= key;
+                self.page_hold = None;
+            }
+        }
+        events
     }
 
     fn next_output(&mut self, now: u32) -> (bool, bool) {
@@ -293,6 +338,11 @@ impl Panel {
         self.with_state(|state| state.status.pressed)
     }
 
+    #[cfg(feature = "panel-link")]
+    pub(crate) fn take_page_turn(&self) -> Option<bool> {
+        self.with_state(|s| s.page_turn.take())
+    }
+
     /// Write the current logical LED0 and buzzer levels together. Invoke from
     /// one dedicated output task. The callback runs outside the critical section
     /// and must not block. A new mode takes effect on the next drive tick.
@@ -343,6 +393,7 @@ impl Panel {
         let tasks = kernel::task_resource_stats();
         let wd = watchdog::status();
         Snapshot {
+            link: None,
             panel: self.with_state(|state| state.controls),
             mode: status.mode.name(),
             led0: status.outputs.0,

@@ -1,7 +1,7 @@
 //! Resistive touch policy in panel coordinates. Fit both axes from opposing
 //! edges, retaining axis swap, sign and the small skew of the installed glass.
 use gienah_drivers::xpt2046::Contact;
-use gienah_service::tft::monitor::{calibration_target, navigation_column, Page};
+use gienah_service::tft::monitor::{calibration_target, navigation_column_with_link, Page};
 
 pub type Points = [(u16, u16); 4];
 
@@ -109,7 +109,7 @@ impl Mapping {
                 return None;
             }
             let x = left + (i32::from(raw_y) - i32::from(start)) * (right - left) / width;
-            navigation_column(u16::try_from(x).ok()?)
+            navigation_column_with_link(u16::try_from(x).ok()?, cfg!(feature = "panel-link"))
         };
         let top = project(a.1, b.1)?;
         (top == project(d.1, c.1)?).then_some(top)
@@ -324,11 +324,21 @@ mod tests {
         let mut press = Press::default();
         let map = Mapping::fit(PANEL).unwrap();
         let start = u32::MAX - 120;
-        for (y, page) in [
-            (3200, Page::Overview),
-            (2155, Page::Lights),
-            (910, Page::Clock),
-        ] {
+        let points = if cfg!(feature = "panel-link") {
+            &[
+                (3310, Page::Overview),
+                (2500, Page::Lights),
+                (1680, Page::Clock),
+                (870, Page::Communication),
+            ][..]
+        } else {
+            &[
+                (3200, Page::Overview),
+                (2155, Page::Lights),
+                (910, Page::Clock),
+            ][..]
+        };
+        for &(y, page) in points {
             for t in (0..400).step_by(10) {
                 assert_eq!(
                     press.sample(bad(y), start.wrapping_add(t), &map, false),

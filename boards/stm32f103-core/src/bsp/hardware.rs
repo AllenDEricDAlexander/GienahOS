@@ -90,6 +90,55 @@ fn USART1() {
     BufferedUart1::on_interrupt();
 }
 
+#[cfg(feature = "panel-link")]
+#[interrupt]
+fn USART3() {
+    gienah_stm32f1_hal::PanelUart::on_interrupt();
+}
+
+// Reserve DR1 and DR2 for the panel boot counter. The RTC driver owns the
+// backup peripherals after platform initialization and does not use DRx.
+// RM0008 6.4.1: these data registers survive system reset in the backup domain.
+#[cfg(feature = "panel-link")]
+fn link_boot_id(bkp: &pac::BKP, pwr: &pac::PWR) -> (u32, bool) {
+    // SAFETY: initialization is single-threaded, RCC is already configured,
+    // and only its APB1 backup peripheral gate bits are modified here.
+    let rcc = unsafe { &*pac::RCC::ptr() };
+    rcc.apb1enr()
+        .modify(|_, w| w.bkpen().set_bit().pwren().set_bit());
+    let _ = rcc.apb1enr().read();
+    let previous = (bkp.dr2().read().bits() & 0xffff) << 16 | (bkp.dr1().read().bits() & 0xffff);
+    let was_unlocked = pwr.cr().read().dbp().bit_is_set();
+    if !was_unlocked {
+        pwr.cr().modify(|_, w| w.dbp().set_bit());
+        let _ = pwr.cr().read();
+    }
+
+    // SAFETY: RM0008's read-only 96-bit device identifier on STM32F103ZE.
+    let uid = unsafe {
+        core::ptr::read_volatile(0x1fff_f7e8 as *const u32)
+            ^ core::ptr::read_volatile(0x1fff_f7ec as *const u32).rotate_left(13)
+            ^ core::ptr::read_volatile(0x1fff_f7f0 as *const u32).rotate_left(23)
+    };
+    // Skip zero so all boot IDs remain valid. Writing the high word first
+    // avoids a torn carry rolling back the counter if reset intervenes.
+    let mut next = previous.wrapping_add(1);
+    if uid ^ next == 0 {
+        next = next.wrapping_add(1);
+    }
+    bkp.dr2().write(|w| unsafe { w.bits(next >> 16) });
+    bkp.dr1().write(|w| unsafe { w.bits(next & 0xffff) });
+    let verified = (bkp.dr2().read().bits() & 0xffff) << 16 | (bkp.dr1().read().bits() & 0xffff);
+    // RTCSEL=11 means HSE/128; the existing RTC driver leaves DBP unlocked
+    // in that mode per RM0008. Preserve the same policy.
+    if !was_unlocked && rcc.bdcr().read().bits() & (3 << 8) != 3 << 8 {
+        pwr.cr().modify(|_, w| w.dbp().clear_bit());
+    }
+    // Still allow discovery when the backup write fails; the negotiated
+    // session floor provides the additional stale-frame guard in that case.
+    (uid ^ next, verified == next)
+}
+
 fn reset_reason(rcc: &pac::RCC) -> &'static str {
     let cause = rcc.csr().read();
     rcc.csr().modify(|_, w| w.rmvf().set_bit());
@@ -187,8 +236,16 @@ pub(super) fn init() -> (Board, Controls) {
     device::register_pwm_named("pwm0", "stm32-tim2-pwm(PA1..3)", pwm).expect("PWM");
     device::register_adc_named("adc0", "stm32-adc1-12bit(3.3V nominal)", adc).expect("ADC");
 
+    #[cfg(feature = "panel-link")]
+    let (link_boot, link_boot_saved) = link_boot_id(&dp.BKP, &dp.PWR);
     #[cfg(feature = "panel")]
     let pins = panel::Pins {
+        #[cfg(feature = "panel-link")]
+        link_boot,
+        #[cfg(feature = "panel-link")]
+        link_boot_saved,
+        #[cfg(feature = "panel-link")]
+        link_uart: gienah_stm32f1_hal::PanelUart::init(dp.USART3, clock.pclk1_hz),
         peripherals: gienah_panel::peripherals::Ports {
             clock: Rtc(gienah_stm32f1_hal::rtc::Stm32Rtc::new(
                 dp.RTC, dp.BKP, dp.PWR,

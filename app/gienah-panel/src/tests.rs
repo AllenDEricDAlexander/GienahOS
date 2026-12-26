@@ -103,10 +103,16 @@ fn each_key_has_independent_debounce_and_mute_has_priority() {
     panel.sample(30, KEY0 | KEY1);
     panel.sample(45, KEY0);
     panel.sample(55, KEY0 | KEY1);
-    assert_eq!(status(&panel).mode, Mode::Fast);
+    let expected = if cfg!(feature = "panel-link") {
+        Mode::Slow
+    } else {
+        Mode::Fast
+    };
+    assert_eq!(status(&panel).mode, expected);
     assert_eq!(panel.pressed(), KEY0);
     panel.sample(60, 0);
     panel.sample(85, 0);
+    assert_eq!(status(&panel).mode, Mode::Fast);
     press(&panel, 90, KEY0 | KEY1 | KEY2 | KEY_UP);
     assert_eq!(status(&panel).mode, Mode::Off);
     assert_eq!(drive(&panel, 150), (false, false));
@@ -265,4 +271,44 @@ fn daily_alarm_times_out_across_wrap_and_dismissal_restores_the_prior_mode() {
     p.drive(22061, |a, b| output = (a, b));
     assert_eq!(output, (true, false));
     assert!(!p.signals().1);
+}
+
+#[cfg(feature = "panel-link")]
+#[test]
+fn page_holds_are_once_only_and_cancel_on_emergency() {
+    let panel = Panel::new();
+    let start = u32::MAX - 100;
+    let t = |offset| start.wrapping_add(offset);
+    arm(&panel, t(0));
+    panel.sample(t(30), KEY0);
+    panel.sample(t(55), KEY0);
+    panel.sample(t(654), KEY0);
+    assert_eq!(panel.take_page_turn(), None);
+    panel.sample(t(655), KEY0);
+    assert_eq!(panel.take_page_turn(), Some(true));
+    panel.sample(t(1600), KEY0);
+    assert_eq!(panel.take_page_turn(), None);
+    panel.sample(t(1610), 0);
+    panel.sample(t(1635), 0);
+    assert_eq!(status(&panel).mode, Mode::Slow);
+
+    panel.sample(t(1650), KEY1);
+    panel.sample(t(1675), KEY1);
+    panel.sample(t(2275), KEY1);
+    assert_eq!(panel.take_page_turn(), Some(false));
+    panel.sample(t(2280), 0);
+    panel.sample(t(2305), 0);
+
+    panel.sample(t(2330), KEY0);
+    panel.sample(t(2355), KEY0);
+    panel.sample(t(2370), KEY0 | KEY2);
+    panel.sample(t(2395), KEY0 | KEY2);
+    assert_eq!(status(&panel).mode, Mode::Sos);
+    panel.sample(t(3000), KEY0);
+    assert_eq!(panel.take_page_turn(), None);
+    panel.sample(t(3005), 0);
+    panel.sample(t(3030), 0);
+    assert_eq!(status(&panel).mode, Mode::Sos);
+    press(&panel, t(3040), KEY_UP);
+    assert_eq!(status(&panel).mode, Mode::Off);
 }

@@ -7,9 +7,9 @@ use super::{
     controls::{
         self as layout, ALARM_H_MINUS, ALARM_H_PLUS, ALARM_M_MINUS, ALARM_M_PLUS, ALARM_TOGGLE,
         BRIGHT_MINUS, BRIGHT_PLUS, CALIBRATE, CLOCK_CANCEL, CLOCK_CARD, CLOCK_SAVE, CLOCK_SET,
-        EDIT_FIELDS, KNOB, MODES, NAV, RUN, THEMES,
+        EDIT_FIELDS, KNOB, MODES, RUN, THEMES,
     },
-    BoardInfo, Config, Controls, InputMode, Page, Snapshot, Theme, LINES,
+    BoardInfo, Config, Controls, InputMode, LinkView, Page, Snapshot, Theme, LINES,
 };
 use crate::tft::banner::effects;
 
@@ -219,12 +219,22 @@ pub(super) fn logo(c: &mut Canvas, cfg: Config, splash: bool, progress: u8) {
     }
 }
 
-fn header(c: &mut Canvas, p: Palette, s: &Snapshot, secs: u32) {
+fn header(c: &mut Canvas, p: Palette, s: &Snapshot, secs: u32, simulated: bool) {
     if c.area.x < 165 {
         brand(c, p);
     }
     if s.panel.touch_limited {
         c.center(260, 28, Label, p.warn, "触摸异常 按0.4s切换");
+    } else if let Some(link) = &s.link {
+        for (x, label, state) in [
+            (193, "UART", Some(link.online)),
+            (252, network_name(simulated), link.wifi),
+            (313, "MQTT", link.mqtt),
+        ] {
+            let (text, ink) = link_state(p, state);
+            c.center(x, 17, Mono, p.secondary, label);
+            c.center(x, 35, Label, ink, text);
+        }
     } else if c.overlaps(rect(180, 0, 155, 44)) {
         if s.dark {
             c.dot(200, 22, 8, p.violet);
@@ -299,7 +309,16 @@ fn header(c: &mut Canvas, p: Palette, s: &Snapshot, secs: u32) {
 
 fn controls(c: &mut Canvas, p: Palette, s: &Snapshot, highlight: u8) {
     if c.overlaps(rect(0, 45, 227, 37)) {
-        c.text(16, 70, Label, p.text, "板载外设");
+        if s.link.is_some() {
+            c.text(16, 70, Label, p.secondary, "光照");
+            if let Some(level) = s.light {
+                c.right(139, 70, Number, p.text, line!("{level}%").text());
+            } else {
+                c.right(139, 70, Label, p.warn, "离线");
+            }
+        } else {
+            c.text(16, 70, Label, p.text, "板载外设");
+        }
         let (label, fill, ink) = match s.mode {
             "SOS" => ("SOS", p.alarm, p.surface),
             "SLOW" => ("慢闪", p.tint, p.accent),
@@ -511,18 +530,21 @@ fn status(c: &mut Canvas, p: Palette, b: &BoardInfo, cfg: Config, s: &Snapshot) 
     };
     c.dot(207, 262, 3, col);
     c.text(217, 268, Label, p.text, status);
-    c.text(307, 268, Mono, p.secondary, cfg.clock);
-    c.right(
-        465,
-        268,
-        Mono,
-        if b.nor.is_some() { p.secondary } else { p.warn },
-        if b.nor.is_some() {
-            "NOR 16 MiB"
-        } else {
-            "NOR offline"
-        },
-    );
+    // Fixed right edges and compact units keep the clock and NOR status
+    // independent even on QEMU's longer 12.5 MHz label.
+    let clock = match cfg.clock {
+        "12.5 MHz" => "12.5MHz",
+        "72 MHz" => "72MHz",
+        "8 MHz" => "8MHz",
+        "-- MHz" => "--MHz",
+        other => other,
+    };
+    c.right(365, 268, Mono, p.secondary, clock);
+    if b.nor.is_some() {
+        c.right(465, 268, Mono, p.secondary, "NOR 16MiB");
+    } else {
+        c.right(465, 268, Label, p.warn, "NOR 离线");
+    }
 }
 
 fn button(c: &mut Canvas, p: Palette, r: Rect, label: &str, selected: bool) {
@@ -544,10 +566,10 @@ fn button(c: &mut Canvas, p: Palette, r: Rect, label: &str, selected: bool) {
     );
 }
 
-fn navigation(c: &mut Canvas, p: Palette, page: Page) {
+fn navigation(c: &mut Canvas, p: Palette, page: Page, link: bool) {
     c.fill(rect(0, 278, 480, 42), p.surface);
     c.fill(rect(0, 278, 480, 1), p.line);
-    for (r, target, text) in NAV {
+    for &(r, target, text) in layout::navigation(link) {
         let editing = page == Page::EditClock && target == Page::Clock;
         button(
             c,
@@ -556,6 +578,170 @@ fn navigation(c: &mut Canvas, p: Palette, page: Page) {
             if editing { "校时" } else { text },
             page == target || editing,
         );
+    }
+}
+
+fn link_state(p: Palette, value: Option<bool>) -> (&'static str, u16) {
+    match value {
+        Some(true) => ("在线", p.accent),
+        Some(false) => ("离线", p.warn),
+        None => ("未知", p.secondary),
+    }
+}
+
+fn network_name(simulated: bool) -> &'static str {
+    if simulated {
+        "NET"
+    } else {
+        "Wi-Fi"
+    }
+}
+
+fn communication(c: &mut Canvas, p: Palette, link: &LinkView, simulated: bool) {
+    // Each refresh group has its own boundary, shared with the dirty
+    // rectangles in Monitor::begin.
+    if c.overlaps(rect(0, 44, 480, 72)) {
+        c.fill(rect(0, 44, 480, 72), p.surface);
+        for (index, (name, online)) in [
+            ("UART", Some(link.online)),
+            (network_name(simulated), link.wifi),
+            ("MQTT", link.mqtt),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let x = 16 + index as i16 * 156;
+            if index != 0 {
+                c.fill(rect(x - 7, 52, 1, 56), p.line);
+            }
+            let (text, ink) = link_state(p, online);
+            c.text(x, 66, Label, p.secondary, name);
+            c.right(x + 137, 66, Label, ink, text);
+            match index {
+                0 => {
+                    let age = link
+                        .age_s
+                        .map_or_else(|| line!("等待握手"), |s| line!("心跳 {}s", s.min(999_999)));
+                    let rtt = link.rtt_ms.map_or_else(
+                        || line!("RTT --"),
+                        |rtt| line!("RTT {}ms", rtt.min(999_999)),
+                    );
+                    c.text(x, 88, Label, p.secondary, age.text());
+                    c.text(x, 107, Mono, p.text, rtt.text());
+                }
+                1 => {
+                    if simulated {
+                        c.text(x, 99, Label, p.text, "QEMU 有线");
+                    } else {
+                        // The gateway reports no signal reading for an
+                        // unavailable or unmeasured radio. Never print a
+                        // sentinel as a plausible physical signal strength.
+                        let rssi = link
+                            .rssi
+                            .filter(|rssi| *rssi != i8::MIN)
+                            .map_or_else(|| line!("RSSI --"), |rssi| line!("{rssi} dBm"));
+                        c.text(x, 99, Mono, p.text, rssi.text());
+                    }
+                }
+                _ => {
+                    c.text(x, 99, Mono, p.secondary, "Broker");
+                }
+            }
+        }
+        c.fill(rect(0, 115, 480, 1), p.line);
+    }
+
+    if c.overlaps(rect(0, 116, 480, 100)) {
+        // Use the same metric ordering as LinkView::metrics for partial
+        // updates. Exact counters remain available in `link status`.
+        let labels = [
+            "RX 帧", "TX 帧", "CRC", "RX B", "TX B", "格式", "执行", "重复", "溢出", "重试",
+            "超时", "旧帧",
+        ];
+        for (i, (label, value)) in labels.into_iter().zip(link.metrics()).enumerate() {
+            let x = 16 + 156 * (i % 3) as i16;
+            let y = 137 + (i / 3) as i16 * 25;
+            let text = value.map_or_else(|| line!("--"), number_or_short);
+            let alert = matches!(i, 2 | 5 | 8 | 10 | 11) && value.is_some_and(|n| n != 0);
+            c.text(x, y, Label, p.secondary, label);
+            c.right(
+                x + 137,
+                y,
+                Mono,
+                if alert { p.warn } else { p.text },
+                text.text(),
+            );
+        }
+    }
+
+    if c.overlaps(rect(0, 216, 480, 62)) {
+        c.fill(rect(0, 216, 480, 62), p.surface);
+        c.fill(rect(0, 216, 480, 1), p.line);
+        c.text(16, 236, Label, p.secondary, "最近通信");
+        c.text(16, 255, Label, p.secondary, "开机分:秒");
+        for (i, event) in link.recent.iter().enumerate() {
+            let Some(event) = event else { continue };
+            let y = 233 + i as i16 * 20;
+            let (label, ink) = event_label(p, event.kind, simulated);
+            // Monotonic timestamps are minutes:seconds since this boot.
+            let stamp = line!("{}:{:02}", event.at_s / 60, event.at_s % 60);
+            c.text(103, y, Mono, p.secondary, stamp.text());
+            c.text(185, y, Label, ink, label);
+            if event.seq != 0 {
+                c.right(365, y, Mono, p.text, line!("#{}", event.seq).text());
+            }
+            let value = match event.kind {
+                "SET" | "DUPLICATE" | "REJECTED" => Some(if event.value <= 100 {
+                    line!("{}%", event.value)
+                } else {
+                    line!("--")
+                }),
+                "ONLINE" => Some(line!("S{}", number_or_short(event.value).text())),
+                "OFFLINE" | "MQTT_UP" | "MQTT_DOWN" | "WIFI_UP" | "WIFI_DOWN" => None,
+                "TX_BUSY" => Some(line!("0x{:02X}", event.value)),
+                "CRC" | "FORMAT" | "OVERFLOW" | "STALE" => {
+                    Some(line!("{}次", number_or_short(event.value).text()))
+                }
+                _ => Some(number_or_short(event.value)),
+            };
+            if let Some(value) = value {
+                c.right(465, y, Label, p.text, value.text());
+            }
+        }
+        if link.recent.iter().all(Option::is_none) {
+            c.text(110, 238, Label, p.secondary, "等待连接");
+        }
+    }
+}
+
+fn event_label(p: Palette, kind: &str, simulated: bool) -> (&'static str, u16) {
+    match kind {
+        "ONLINE" => ("UART 连接", p.accent),
+        "OFFLINE" => ("UART 断开", p.warn),
+        "SET" => ("亮度已应用", p.accent),
+        "REJECTED" => ("指令拒绝", p.warn),
+        "DUPLICATE" => ("重复指令", p.secondary),
+        "CRC" => ("CRC 校验", p.warn),
+        "FORMAT" => ("格式错误", p.warn),
+        "OVERFLOW" => ("接收溢出", p.warn),
+        "STALE" => ("旧帧丢弃", p.warn),
+        "TX_BUSY" => ("发送繁忙", p.warn),
+        "TIMEOUT" => ("指令超时", p.warn),
+        "MQTT_UP" => ("MQTT 连接", p.accent),
+        "MQTT_DOWN" => ("MQTT 断开", p.warn),
+        "WIFI_UP" if simulated => ("NET 连接", p.accent),
+        "WIFI_DOWN" if simulated => ("NET 断开", p.warn),
+        "WIFI_UP" => ("Wi-Fi 连接", p.accent),
+        "WIFI_DOWN" => ("Wi-Fi 断开", p.warn),
+        _ => ("通信事件", p.secondary),
+    }
+}
+
+fn number_or_short(n: u32) -> Line {
+    if n >= 1_000_000 {
+        line!("{}k", n / 1000)
+    } else {
+        line!("{n}")
     }
 }
 
@@ -842,7 +1028,7 @@ pub(super) fn live(
         return;
     }
     if c.area.y < 44 {
-        header(c, p, s, secs);
+        header(c, p, s, secs, b.simulated);
     }
     if c.overlaps(rect(0, 44, 480, 234)) {
         match s.panel.page {
@@ -864,12 +1050,13 @@ pub(super) fn live(
                     status(c, p, b, cfg, s);
                 }
             }
+            Page::Communication => communication(c, p, &s.link.unwrap_or_default(), b.simulated),
             Page::Lights => lights(c, p, s),
             Page::Clock => clock(c, p, &s.panel),
             Page::EditClock => edit_clock(c, p, &s.panel),
         }
     }
     if c.overlaps(rect(0, 278, 480, 42)) {
-        navigation(c, p, s.panel.page);
+        navigation(c, p, s.panel.page, s.link.is_some());
     }
 }

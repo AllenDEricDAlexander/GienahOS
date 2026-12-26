@@ -69,8 +69,10 @@ struct Claim {
 // without a dynamic allocator. Exhaustion is reported to the caller.
 // The Z400 panel alone reserves more than 32 resources with the matrix,
 // eight discrete LEDs, touch, and IR enabled. Keep other profiles compact.
+// On the expanded Z400, fixed pin/peripheral claims include USART3, its
+// interrupt and the external sensor bus. Leave slots for concurrent leases.
 const MAX_CLAIMS: usize = if cfg!(feature = "large-resource-table") {
-    48
+    56
 } else {
     32
 };

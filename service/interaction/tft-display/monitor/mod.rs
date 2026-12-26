@@ -6,8 +6,8 @@ mod paint;
 use super::{effects, Config, Panel};
 use canvas::{rect, Canvas, Rect, FULL};
 pub use controls::{
-    calibration_target, hit_test, navigation_column, Action, Controls, DateTime, InputMode, Page,
-    Theme,
+    calibration_target, hit_test, hit_test_with_link, navigation_column,
+    navigation_column_with_link, Action, Controls, DateTime, InputMode, Page, Theme,
 };
 use gienah_hal::HalError;
 use gienah_os_core::memory::external::{Buffer, Pool};
@@ -46,6 +46,58 @@ pub struct Motion {
     pub temp_centi_c: i32,
 }
 
+/// Current endpoint observations. Remote status fields are optional and
+/// must expire independently of the local UART session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LinkView {
+    pub online: bool,
+    pub wifi: Option<bool>,
+    pub mqtt: Option<bool>,
+    pub rssi: Option<i8>,
+    pub rtt_ms: Option<u32>,
+    pub age_s: Option<u32>,
+    pub rx_frames: u32,
+    pub tx_frames: u32,
+    pub rx_bytes: u32,
+    pub tx_bytes: u32,
+    pub crc_errors: u32,
+    pub format_errors: u32,
+    pub rx_overflow: u32,
+    pub duplicates: u32,
+    pub applied: u32,
+    pub stale: u32,
+    pub retries: Option<u32>,
+    pub timeouts: Option<u32>,
+    pub recent: [Option<LinkEvent>; 3],
+}
+
+impl LinkView {
+    fn metrics(&self) -> [Option<u32>; 12] {
+        [
+            Some(self.rx_frames),
+            Some(self.tx_frames),
+            Some(self.crc_errors),
+            Some(self.rx_bytes),
+            Some(self.tx_bytes),
+            Some(self.format_errors),
+            Some(self.applied),
+            Some(self.duplicates),
+            Some(self.rx_overflow),
+            self.retries,
+            self.timeouts,
+            Some(self.stale),
+        ]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinkEvent {
+    pub at_s: u32,
+    pub seq: u16,
+    pub kind: &'static str,
+    pub value: u32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Snapshot {
     pub mode: &'static str,
@@ -64,6 +116,7 @@ pub struct Snapshot {
     pub task_limit: u8,
     pub watchdog: Option<bool>,
     pub panel: Controls,
+    pub link: Option<LinkView>,
 }
 impl Snapshot {
     const EMPTY: Self = Self {
@@ -83,6 +136,7 @@ impl Snapshot {
         task_limit: 0,
         watchdog: None,
         panel: Controls::EMPTY,
+        link: None,
     };
 }
 
@@ -297,6 +351,7 @@ impl Monitor {
                 if next.dark != old.dark
                     || next.panel.page != old.panel.page
                     || next.panel.calibration != old.panel.calibration
+                    || next.link.is_some() != old.link.is_some()
                 {
                     self.refresh = true;
                 }
@@ -321,9 +376,53 @@ impl Monitor {
                     if (next.light, next.automatic, next.panel.touch_limited)
                         != (old.light, old.automatic, old.panel.touch_limited)
                     {
-                        a.add(rect(182, 6, 159, 33));
+                        a.add(if next.link.is_some() {
+                            rect(168, 0, 176, 44)
+                        } else {
+                            rect(182, 6, 159, 33)
+                        });
+                        if next.link.is_some() && next.panel.page == Page::Overview {
+                            a.add(rect(0, 44, 147, 38));
+                        }
+                    }
+                    let network = |link: Option<LinkView>| link.map(|l| (l.online, l.wifi, l.mqtt));
+                    if network(next.link) != network(old.link) {
+                        a.add(rect(168, 0, 176, 44));
                     }
                     match next.panel.page {
+                        Page::Communication => {
+                            let (before, after) =
+                                (old.link.unwrap_or_default(), next.link.unwrap_or_default());
+                            if (before.online, before.age_s, before.rtt_ms)
+                                != (after.online, after.age_s, after.rtt_ms)
+                            {
+                                a.add(rect(0, 44, 164, 72));
+                            }
+                            if (before.wifi, before.rssi) != (after.wifi, after.rssi) {
+                                a.add(rect(164, 44, 156, 72));
+                            }
+                            if before.mqtt != after.mqtt {
+                                a.add(rect(320, 44, 160, 72));
+                            }
+                            for (i, (a0, a1)) in before
+                                .metrics()
+                                .into_iter()
+                                .zip(after.metrics())
+                                .enumerate()
+                            {
+                                if a0 != a1 {
+                                    a.add(rect(
+                                        12 + 156 * (i % 3) as i16,
+                                        116 + 25 * (i / 3) as i16,
+                                        144,
+                                        25,
+                                    ));
+                                }
+                            }
+                            if before.recent != after.recent {
+                                a.add(rect(0, 216, 480, 62));
+                            }
+                        }
                         Page::Overview => {
                             if old.mode != next.mode {
                                 a.add(rect(118, 49, 101, 32));

@@ -13,13 +13,16 @@ use core::fmt;
 use core::ptr;
 
 use gienah_hal::{
-    AdcController, ClockInfo, GpioController, HalError, InputPin, OpenDrainPin, OutputPin, PinMode,
-    PwmController, SerialRead, SerialWrite, StatefulOutputPin, Watchdog,
+    ClockInfo, GpioController, HalError, InputPin, OpenDrainPin, OutputPin, PinMode, PwmController,
+    SerialRead, SerialWrite, StatefulOutputPin, Watchdog,
 };
 
 #[cfg(target_arch = "arm")]
 pub use stm32f1xx_hal;
 
+mod adc;
+pub use adc::Stm32Adc1;
+pub mod inputs;
 pub mod rtc;
 #[cfg(any(test, all(target_arch = "arm", not(feature = "qemu"))))]
 pub mod ws2812;
@@ -58,7 +61,6 @@ pub use spi::Stm32Spi2;
 const RCC_APB2ENR: usize = 0x4002_1018;
 const RCC_APB1ENR: usize = 0x4002_101C;
 const GPIOA_BASE: usize = 0x4001_0800;
-const ADC1_BASE: usize = 0x4001_2400;
 #[cfg(not(feature = "qemu"))]
 const USART1_BASE: usize = 0x4001_3800;
 const TIM2_BASE: usize = 0x4000_0000;
@@ -134,8 +136,14 @@ impl GpioPort {
     }
 
     unsafe fn enable(self) -> bool {
-        reg_write(RCC_APB2ENR, reg_read(RCC_APB2ENR) | self.apb2_en_bit());
-        reg_read(RCC_APB2ENR) & self.apb2_en_bit() != 0
+        let enable = || {
+            reg_write(RCC_APB2ENR, reg_read(RCC_APB2ENR) | self.apb2_en_bit());
+            reg_read(RCC_APB2ENR) & self.apb2_en_bit() != 0
+        };
+        #[cfg(all(target_arch = "arm", not(feature = "qemu")))]
+        return cortex_m::interrupt::free(|_| enable());
+        #[cfg(not(all(target_arch = "arm", not(feature = "qemu"))))]
+        enable()
     }
 
     /// Check that the peripheral clock actually latched before touching
@@ -151,15 +159,24 @@ impl GpioPort {
 }
 
 unsafe fn config_crl_crh(port: GpioPort, pin: u8, cnf_mode_4bit: u32) {
-    port.enable();
-    let cr_addr = if pin < 8 {
-        port.base()
-    } else {
-        port.base() + 0x04
+    // The pin lease protects one pin, while the hardware configuration
+    // register contains eight. Prevent a preempting input task from losing
+    // another pin's mode change on the same GPIO bank.
+    let configure = || {
+        port.enable();
+        let cr_addr = if pin < 8 {
+            port.base()
+        } else {
+            port.base() + 0x04
+        };
+        let shift = ((pin % 8) as u32) * 4;
+        let cur = reg_read(cr_addr) & !(0xF << shift);
+        reg_write(cr_addr, cur | ((cnf_mode_4bit & 0xF) << shift));
     };
-    let shift = ((pin % 8) as u32) * 4;
-    let cur = reg_read(cr_addr) & !(0xF << shift);
-    reg_write(cr_addr, cur | ((cnf_mode_4bit & 0xF) << shift));
+    #[cfg(all(target_arch = "arm", not(feature = "qemu")))]
+    cortex_m::interrupt::free(|_| configure());
+    #[cfg(not(all(target_arch = "arm", not(feature = "qemu"))))]
+    configure();
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -569,129 +586,6 @@ impl PwmController for Stm32Tim2Pwm {
             return Err(HalError::InvalidChannel);
         }
         Ok(self.active[channel as usize])
-    }
-}
-
-// ============================================================================
-// Hardware 12-bit `ADC1` (`0x4001_2400`, Channels `0..9` = `PA0..PA7, PB0..PB1`)
-// ============================================================================
-
-const ADC1_SR: usize = ADC1_BASE;
-const ADC1_CR2: usize = ADC1_BASE + 0x08;
-const ADC1_SMPR2: usize = ADC1_BASE + 0x10;
-const ADC1_SQR3: usize = ADC1_BASE + 0x34;
-const ADC1_DR: usize = ADC1_BASE + 0x4C;
-
-#[derive(Default)]
-pub struct Stm32Adc1 {
-    initialized: bool,
-}
-
-impl Stm32Adc1 {
-    pub const fn new() -> Self {
-        Self { initialized: false }
-    }
-
-    fn millivolts(raw: u16) -> u16 {
-        ((u32::from(raw) * 3_300) / 4095) as u16
-    }
-
-    unsafe fn ensure_init(&mut self) -> Result<(), HalError> {
-        if self.initialized {
-            return Ok(());
-        }
-        // Enable ADC1 clock on APB2 (bit 9) and wake ADC from power-down (ADON bit 0)
-        reg_write(RCC_APB2ENR, reg_read(RCC_APB2ENR) | (1 << 9));
-        let _ = reg_read(RCC_APB2ENR);
-        reg_write(ADC1_CR2, 1);
-        for _ in 0..200 {
-            core::hint::spin_loop();
-        }
-        // Reset the calibration register, then start calibration. The ADC
-        // clears RSTCAL and CAL on completion. Bound both waits.
-        for bit in [1 << 3, 1 << 2] {
-            reg_write(ADC1_CR2, 1 | bit);
-            if !(0..10_000).any(|_| reg_read(ADC1_CR2) & bit == 0) {
-                reg_write(ADC1_CR2, 0);
-                return Err(HalError::Timeout);
-            }
-        }
-        reg_write(ADC1_SMPR2, 0x3FFF_FFFF); // 239.5 cycles sample time on ch 0..9
-        self.initialized = true;
-        Ok(())
-    }
-}
-
-impl AdcController for Stm32Adc1 {
-    #[inline]
-    fn resolution_bits(&self) -> u8 {
-        12
-    }
-
-    fn gpio_pin(&self, channel: u8) -> Option<u8> {
-        match channel {
-            0..=7 => Some(channel),
-            8..=9 => Some(channel + 8),
-            _ => None,
-        }
-    }
-
-    fn read_raw(&mut self, channel: u8) -> Result<u16, HalError> {
-        if channel > 9 {
-            return Err(HalError::InvalidChannel);
-        }
-        if cfg!(feature = "qemu") {
-            return Ok(2048);
-        }
-        unsafe {
-            self.ensure_init()?;
-            if channel < 8 {
-                config_crl_crh(GpioPort::A, channel, 0b0000); // Analog input mode
-            } else {
-                config_crl_crh(GpioPort::B, channel - 8, 0b0000);
-            }
-            reg_write(ADC1_SQR3, channel as u32);
-            // Second write to ADON triggers single conversion on STM32F1
-            reg_write(ADC1_CR2, 1);
-            let mut guard = 10_000u32;
-            while (reg_read(ADC1_SR) & (1 << 1)) == 0 {
-                if guard == 0 {
-                    return Err(HalError::Timeout);
-                }
-                guard -= 1;
-            }
-            Ok((reg_read(ADC1_DR) & 0x0FFF) as u16)
-        }
-    }
-
-    fn read_millivolts(&mut self, channel: u8) -> Result<u16, HalError> {
-        self.read_sample(channel).map(|(_, millivolts)| millivolts)
-    }
-
-    fn read_sample(&mut self, channel: u8) -> Result<(u16, u16), HalError> {
-        let raw = self.read_raw(channel)?;
-        Ok((raw, Self::millivolts(raw)))
-    }
-}
-
-#[cfg(test)]
-mod adc_tests {
-    use super::*;
-
-    #[test]
-    fn adc_millivolts_preserve_nominal_3v3_scale() {
-        assert_eq!(Stm32Adc1::millivolts(0), 0);
-        assert_eq!(Stm32Adc1::millivolts(2048), 1650);
-        assert_eq!(Stm32Adc1::millivolts(4095), 3300);
-    }
-
-    #[cfg(feature = "qemu")]
-    #[test]
-    fn adc_sample_contains_matching_raw_and_millivolts() {
-        let mut adc = Stm32Adc1::new();
-        assert_eq!(adc.read_sample(1), Ok((2048, 1650)));
-        assert_eq!(adc.read_sample(10), Err(HalError::InvalidChannel));
-        assert_eq!(adc.read_millivolts(1), Ok(1650));
     }
 }
 

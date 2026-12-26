@@ -15,7 +15,7 @@ import subprocess
 import sys
 import time
 
-from firmware_profile import ARM, ESP, load
+from firmware_profile import ARM, ESP, STM32_CORE, load
 
 from firmware import build, qemu_command, verify
 
@@ -37,6 +37,7 @@ MATRIX = {
         ),
     ),
     "arm": (ARM, ("core", "diagnostics", "dual-slot")),
+    "stm32-core": (STM32_CORE, ("core", "diagnostics", "files")),
 }
 
 
@@ -54,9 +55,12 @@ class Session:
         self.count = 0
         self.output = []
 
+    def command_line(self):
+        return qemu_command(self.plan, self.image)
+
     def __enter__(self):
         self.proc = subprocess.Popen(
-            qemu_command(self.plan, self.image),
+            self.command_line(),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -153,7 +157,8 @@ def exercise_devices(s, esp, oled):
     reserved = 4 if esp else 23
     free = 13 if esp else 4
     pwm = 15 if esp else 2
-    s.cmd("i2c scan", "0x3C", "0x76")
+    zet6 = s.plan.board == STM32_CORE
+    s.cmd("i2c scan", "0x3C", "0x50" if zet6 else "0x76")
     s.cmd(f"gpio set {reserved} 1", "resource busy")
     s.cmd(f"gpio mode {free} out", "OutputPushPull")
     s.cmd(f"gpio set {free} 1", f"GPIO {free} <= 1")
@@ -161,11 +166,29 @@ def exercise_devices(s, esp, oled):
     s.cmd(f"pwm set {pwm} 1000 650", "65.0% duty")
     s.cmd(f"pwm get {pwm}", "65.0% (650/1000)")
     s.cmd(f"gpio set {pwm} 1", "resource busy")
+    if zet6:
+        s.cmd(f"adc {pwm}", "resource busy")
+        s.cmd("pwm set 3 2000 125", "resource busy")
+        s.cmd("pwm set 3 1000 125", "12.5% duty")
+        s.cmd("pwm set 2 1 500", "resource busy")
+        s.cmd("pwm get 2", "1000 Hz", "65.0% (650/1000)")
+        s.cmd("pwm get 3", "1000 Hz", "12.5% (125/1000)")
+        s.cmd("pwm off 3", "disabled")
+        s.cmd("pwm set 2 1 500", "1 Hz, 50.0% duty")
+        s.cmd("pwm set 2 1000 500", "1000 Hz, 50.0% duty")
+        s.cmd("pwm get 2", "1000 Hz", "50.0% (500/1000)")
     s.cmd(f"pwm off {pwm}", "disabled")
     s.cmd(f"gpio set {pwm} 1", f"GPIO {pwm} <= 1")
-    s.cmd("adc 0", "mV")
-    s.cmd("wifi connect LabNet pass123", "192.168.4.2", "*******", absent=("pass123",))
-    s.cmd("ble adv GienahNode", "BLE advertising started as 'GienahNode'")
+    if zet6:
+        s.cmd("adc 1", "12-bit", "1650 mV")
+        s.cmd(f"adc {pwm}", "mV")
+        s.cmd(f"pwm set {pwm} 1000000 500", "unsupported")
+        s.cmd(f"pwm get {pwm}", "OFF")
+        s.cmd(f"gpio set {pwm} 0", f"GPIO {pwm} <= 0")
+    else:
+        s.cmd("adc 0", "mV")
+        s.cmd("wifi connect LabNet pass123", "192.168.4.2", "*******", absent=("pass123",))
+        s.cmd("ble adv GienahNode", "BLE advertising started as 'GienahNode'")
     if oled:
         s.cmd("disp text 1 HelloQEMU", 'Display row 1 <= "HelloQEMU"')
         s.cmd("plug oled off", "disp0=OFFLINE")
@@ -174,6 +197,47 @@ def exercise_devices(s, esp, oled):
         s.cmd("dev detach disp0", "Detached disp0")
         s.cmd("dev detach disp0", "not mounted or offline", absent=("Detached disp0",))
         s.cmd("dev", "uart0", absent=("disp0",))
+
+
+def exercise_core_board(s, banner, devices, demo):
+    check("STM32F103ZET6" in banner and "QEMU lm3s6965evb" in banner, banner)
+    model, jedec = (
+        ("GD25Q128", "C84018") if demo or s.plan.filesystem == "flash" else ("W25Q128", "EF4018")
+    )
+    check("24C02 ACK at 0x50" in banner and f"{model} JEDEC={jedec}" in banner, banner)
+    check(model in devices, devices)
+    check("flash0" in devices and "wifi0" not in devices and "ble0" not in devices, devices)
+    parts = s.cmd("parts", "NOR 16777216B sector=4096B", "config=off ota=off")
+    check(("files=0xffe000,0xfff000" in parts) == (s.plan.filesystem == "flash"), parts)
+    s.cmd(
+        "board",
+        "LED0(PB5)=" + ("blink" if demo else "on"),
+        "LED1(PE5)=off",
+        "KEY0(PE4)=up",
+        "WK_UP(PA0)=up",
+    )
+    s.cmd("board led1 on", "LED1(PE5)=on")
+    s.cmd("board key0 down", "KEY0(PE4)=down", "WK_UP(PA0)=up")
+    s.cmd("board wk_up down", "KEY0(PE4)=down", "WK_UP(PA0)=down")
+    s.cmd("board key0 up", "KEY0(PE4)=up", "WK_UP(PA0)=down")
+    s.cmd("board wk_up up", "WK_UP(PA0)=up")
+    s.cmd("board led1 off", "LED1(PE5)=off")
+    s.cmd("board eeprom 255", "24C02[255]=0xFF")
+    s.cmd("board eeprom 256", "Usage:")
+    if demo:
+        s.cmd("board sram", "Unsupported", absent=("PASS",))
+    # PA0 is also ADC1_IN0/TIM2_CH1. Neither path can reconfigure the key.
+    for command in ("pwm set 0 1000 500", "pwm off 0", "adc 0", "adc 8", "adc 9"):
+        s.cmd(command, "resource busy")
+    for pin in (0, 9, 10, 21, 22, 23, 28, 29, 30, 31, 68, 69):
+        s.cmd(f"gpio mode {pin} out", "resource busy")
+    # PA11/12 USB, PA13/14 debug, BOOT1, SDIO, LSE, SRAM, LCD and out-of-range.
+    for pin in (11, 12, 13, 14, 18, 40, 46, 47, 48, 50, 71, 80, 106, 108, 112):
+        s.cmd(f"gpio set {pin} 1", "invalid or reserved")
+    for pin in (66, 86, 102):  # PE2, PF6, PG6 on the headers
+        s.cmd(f"gpio mode {pin} out", "OutputPushPull")
+        s.cmd(f"gpio tog {pin}", "toggled => 1")
+        s.cmd(f"gpio get {pin}", f"GPIO {pin} == 1")
 
 
 def exercise_network(s, web, mqtt, ota):
@@ -316,11 +380,13 @@ def test_plan(plan, image):
         check(("net0" in devices) == network, devices)
         if esp:
             s.cmd("parts", "sector=4096", "ota=0x100000+983040")
+        elif plan.board == STM32_CORE:
+            exercise_core_board(s, banner, devices, demo)
         else:
             s.cmd("parts", "NOR unavailable")
         if demo:
             exercise_devices(s, esp, "ssd1306" in plan.drivers)
-            s.until("stats", r"heartbeats=[1-9]\d*s, packets=[1-9]")
+            s.until("stats", r"heartbeats=[1-9]\d*s, packets=[1-9]\d*, led_toggles=[1-9]")
         else:
             s.cmd("stats", "Unknown command")
         if plan.profile == "core":
@@ -364,14 +430,16 @@ def test_plan(plan, image):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("targets", nargs="*", help="xtensa, arm or both")
+    parser.add_argument(
+        "targets", nargs="*", help="xtensa, arm (BluePill), stm32-core or all by default"
+    )
     parser.add_argument(
         "--reuse", action="store_true", help="Verify and run previous profile builds"
     )
     args = parser.parse_args()
     targets = args.targets or list(MATRIX)
     if any(target not in MATRIX for target in targets):
-        parser.error("Expected xtensa and/or arm")
+        parser.error("Expected targets: " + ", ".join(MATRIX))
     total = count = 0
     for target in targets:
         board, profiles = MATRIX[target]

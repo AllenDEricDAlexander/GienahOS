@@ -8,12 +8,57 @@ from pathlib import Path
 from unittest.mock import patch
 
 import xtensa_release
-from firmware_profile import GIENAH_NODE, ARM, ESP, PROFILES, SDK, load, resolve
+from firmware_profile import (
+    ARM,
+    ESP,
+    GIENAH_NODE,
+    PROFILES,
+    SDK,
+    STM32_CORE,
+    load,
+    resolve,
+)
 
 import firmware
 
 
 class Profiles(unittest.TestCase):
+    def test_zet6_is_independent_of_bluepill_and_esp(self):
+        for qemu in (False, True):
+            for name in ("core", "diagnostics", "files"):
+                plan = load(name, STM32_CORE, qemu)
+                self.assertEqual(plan.runtime, "rtos")
+                self.assertEqual(plan.boot, "direct" if name == "diagnostics" else "stm32-loader")
+                self.assertEqual(plan.task_stacks["os_shell"], 2304)
+                self.assertEqual("qemu" in plan.features, qemu)
+                self.assertEqual("flash-fs" in plan.features, name == "files")
+                self.assertEqual("bootloader" in plan.features, name != "diagnostics")
+                self.assertTrue({"24c02", "w25q128", "gd25q128"} <= set(plan.drivers))
+                self.assertIsNone(plan.app)
+                self.assertEqual(
+                    firmware.startup_file(plan),
+                    "firmware.elf" if qemu and name == "diagnostics" else "factory.bin",
+                )
+                if qemu:
+                    self.assertEqual(firmware.qemu_command(plan, "image")[0], "qemu-system-arm")
+                else:
+                    with self.assertRaises(ValueError):
+                        firmware.qemu_command(plan, "image")
+            for name in ("device-only", "full", "dual-slot", "xtensa-trial"):
+                with self.assertRaises(ValueError):
+                    load(name, STM32_CORE, qemu)
+        self.assertEqual(load("files").board, ESP)
+        for board in (ARM, SDK):
+            with self.assertRaises(ValueError):
+                load("files", board)
+        with self.assertRaises(ValueError):
+            resolve(
+                {"services": {"enabled": ["shell"]}, "bootloader": {"rollback": True}},
+                STM32_CORE,
+                "invalid",
+                qemu=True,
+            )
+
     def test_valid_matrix(self):
         for name in PROFILES:
             plan = load(name, qemu=True)

@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import json
 import os
+import struct
 import subprocess
 import sys
 
-from firmware_profile import ARM, ESP, SDK, load
+from firmware_profile import ARM, ESP, SDK, STM32, STM32_CORE, load
+from stm32_boot_image import LAYOUTS
 
 from firmware import OUTPUT, ROOT, build, verify
 
@@ -17,12 +19,49 @@ MATRIX = {
     ESP: [*ESP_PROFILES, "files", "diagnostics"],
     SDK: ESP_PROFILES,
     ARM: ["core", "diagnostics"],
+    STM32_CORE: ["core", "diagnostics", "files"],
 }
 
 
 def require(condition, message):
     if not condition:
         raise AssertionError(message)
+
+
+def check_stm32(plan, meta, body):
+    layout = LAYOUTS[STM32[plan.board]]
+    stack_budget = 4096 if plan.board == STM32_CORE else 2048
+    require(len(body) <= layout["size"], f"Image exceeds {plan.board} Flash")
+    require(
+        meta["static_ram_bytes"] + stack_budget <= layout["ram_end"] - 0x20000000,
+        "Insufficient space for MSP",
+    )
+    app = 0
+    if plan.boot == "stm32-loader":
+        app = layout["loader_size"]
+        journal = layout["metadata"] - layout["base"]
+        require(len(body) == layout["size"], "Incomplete factory Flash")
+        require(body[journal : journal + 4] == b"GNBJ", "Missing Flash journal")
+        require(body[journal - 32 : journal - 28] == b"GNBI", "Missing slot trailer")
+    for offset in {0, app}:
+        msp, reset = struct.unpack_from("<II", body, offset)
+        require(msp == layout["ram_end"], "Incorrect STM32 initial MSP")
+        require(
+            reset & 1 and offset < (reset & ~1) - layout["base"] < len(body),
+            "Incorrect Thumb reset vector",
+        )
+    if plan.board == STM32_CORE:
+        require(b"STM32F103ZET6" in body and b"LM3S" not in body, "Wrong board or simulated BSP")
+        # Verify IRQ 37 is linked into the *application* interrupt table and
+        # does not resolve to the weak default IRQ handler (WWDG).
+        (rx_isr,) = struct.unpack_from("<I", body, app + (16 + 37) * 4)
+        (default_isr,) = struct.unpack_from("<I", body, app + 16 * 4)
+        require(
+            rx_isr != default_isr
+            and rx_isr & 1
+            and app < (rx_isr & ~1) - layout["base"] < len(body),
+            "Missing USART1 ISR",
+        )
 
 
 def boot_check(flavor, installed, candidate, valid):
@@ -80,9 +119,8 @@ def main():
                     (marker in body) == enabled,
                     f"Component marker mismatch in {board} {profile}: {component}",
                 )
-            if board == ARM:
-                require(len(body) <= 65536, "Image exceeds STM32F103C8 flash")
-                require(meta["static_ram_bytes"] <= 20480 - 2048, "Insufficient space for MSP")
+            if board in STM32:
+                check_stm32(plan, meta, body)
             elif plan.boot == "eboot":
                 require(body[0] == body[0x1000] == 0xE9, "Missing eboot/application headers")
                 require(len(body) <= 960 * 1024, "Image exceeds OTA slot")

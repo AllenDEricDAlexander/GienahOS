@@ -5,7 +5,7 @@ import argparse
 import json
 import re
 
-from firmware_profile import ARM, ESP, load
+from firmware_profile import ARM, ESP, STM32_CORE, load
 from test_qemu import Session, check
 
 from firmware import OUTPUT, build, startup_file, verify
@@ -13,6 +13,8 @@ from firmware import OUTPUT, build, startup_file, verify
 CASES = {
     "esp-core": (ESP, "core"),
     "arm-core": (ARM, "core"),
+    "stm32-core": (STM32_CORE, "core"),
+    "stm32-files": (STM32_CORE, "files"),
     "files": (ESP, "files"),
     "lab": (ESP, "lab"),
 }
@@ -113,7 +115,7 @@ def run_case(board, profile, reuse):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("cases", nargs="*", help="esp-core, arm-core, files, lab (default all)")
+    parser.add_argument("cases", nargs="*", help=", ".join(CASES) + " (default all)")
     parser.add_argument("--reuse", action="store_true", help="Verify and use existing QEMU builds")
     args = parser.parse_args()
     for name in args.cases or CASES:

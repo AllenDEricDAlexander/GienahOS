@@ -4,7 +4,17 @@ import subprocess
 import tomllib
 import unittest
 
-from firmware_profile import ARM, ESP, GIENAH_NODE, ROOT, SDK, SERVICES, load
+from firmware_profile import (
+    BOARDS,
+    ESP,
+    GIENAH_NODE,
+    ROOT,
+    SDK,
+    SERVICES,
+    STM32,
+    STM32_CORE,
+    load,
+)
 
 # Project crates are discovered by their location so a second app cannot
 # enter a production graph unnoticed, even as a transitive dependency.
@@ -41,12 +51,14 @@ def graph(manifest, features=()):
 
 class Composition(unittest.TestCase):
     def test_optional_components_follow_the_plan(self):
-        for board in (ESP, SDK, ARM):
+        for board in BOARDS:
             profiles = ["core"] if board == SDK else ["core", "diagnostics"]
-            if board != ARM:
+            if board not in STM32:
                 profiles += ["device-only", "shell-ota", "web-only", "mqtt-only", "headless", "full"]
             if board == ESP:
                 profiles.append("lab")
+            if board == STM32_CORE:
+                profiles.append("files")
             for profile in profiles:
                 with self.subTest(board=board, profile=profile):
                     self.check_plan(load(profile, board))
@@ -57,6 +69,10 @@ class Composition(unittest.TestCase):
         self.assertEqual(packages.keys() & APP_PACKAGES, expected)
         self.assertEqual("gienah-iot-node" in packages, plan.iot)
         self.assertEqual(packages["gienah-service"] & SERVICES, set(plan.services))
+        if plan.board == STM32_CORE:
+            self.assertIn("high", packages["gienah-stm32f1-hal"])
+            if plan.boot == "stm32-loader":
+                self.assertIn("stm32f103ze", packages["gienah-bootloader-stm32"])
         if plan.iot:
             self.assertNotIn("demo", packages["gienah-os"])
             flags = packages[GIENAH_NODE]

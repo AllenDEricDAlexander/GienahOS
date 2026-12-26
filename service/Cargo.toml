@@ -10,6 +10,7 @@ path = "lib.rs"
 
 [features]
 default = []
+panel-link = []
 alloc = ["gienah-kernel?/alloc"]
 fs = ["gienah-os-core?/fs"]
 shell = ["dep:gienah-hal", "dep:gienah-kernel", "dep:gienah-os-core"]

@@ -26,6 +26,12 @@ pub mod mqtt_client;
 #[cfg(feature = "ota")]
 #[path = "system/ota/mod.rs"]
 pub mod ota;
+#[cfg(feature = "panel-link")]
+#[path = "net/panel-link/session.rs"]
+pub mod panel_link;
+#[cfg(feature = "panel-link")]
+#[path = "net/panel-link/mod.rs"]
+pub mod panel_wire;
 #[cfg(feature = "shell")]
 #[path = "system/shell/mod.rs"]
 pub mod shell;

@@ -11,6 +11,9 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use gienah_hal::{HalError, I2cBus, SerialRead, SerialWrite};
 
+#[cfg(feature = "qemu-link")]
+pub mod panel_link;
+
 #[cfg(feature = "shell")]
 use crate::{device, shell};
 

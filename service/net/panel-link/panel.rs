@@ -1,0 +1,275 @@
+//! Panel endpoint, including bounded event history and network-state display.
+use super::transport::{word, GatewayStatus, PanelCounters, PanelIo, Port};
+use super::{Event, Frame, Role, Sample, Session, Status, GATEWAY_STATUS, LINK_STATS, RESULT};
+use crate::panel_wire::MAX_PAYLOAD;
+
+const STATUS_STALE_MS: u32 = 3_000;
+const EVENT_NAMES: &[&str] = &[
+    "ONLINE",
+    "OFFLINE",
+    "SET",
+    "REJECTED",
+    "DUPLICATE",
+    "CRC",
+    "FORMAT",
+    "OVERFLOW",
+    "STALE",
+    "TX_BUSY",
+    "MQTT_UP",
+    "MQTT_DOWN",
+    "WIFI_UP",
+    "WIFI_DOWN",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PanelEvent {
+    pub id: u32,
+    pub session: u32,
+    pub gateway_boot: u32,
+    pub at_ms: u32,
+    pub seq: u16,
+    pub kind: &'static str,
+    pub value: u32,
+}
+
+impl PanelEvent {
+    pub(super) const SIZE: usize = 19;
+    fn encode(self, b: &mut [u8]) {
+        b[0] = EVENT_NAMES
+            .iter()
+            .position(|s| *s == self.kind)
+            .expect("known event") as u8;
+        b[1..3].copy_from_slice(&self.seq.to_le_bytes());
+        b[3..7].copy_from_slice(&self.id.to_le_bytes());
+        b[7..11].copy_from_slice(&self.at_ms.to_le_bytes());
+        b[11..15].copy_from_slice(&self.value.to_le_bytes());
+        b[15..19].copy_from_slice(&self.session.to_le_bytes());
+    }
+
+    pub(super) fn decode(b: &[u8], gateway_boot: u32) -> Option<Self> {
+        if b.len() != Self::SIZE {
+            return None;
+        }
+        Some(Self {
+            kind: EVENT_NAMES.get(b[0] as usize)?,
+            seq: u16::from_le_bytes([b[1], b[2]]),
+            id: word(&b[3..]),
+            at_ms: word(&b[7..]),
+            value: word(&b[11..]),
+            session: word(&b[15..]),
+            gateway_boot,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PanelStatus {
+    pub online: bool,
+    pub gateway: Option<GatewayStatus>,
+    pub last_rx_ms: Option<u32>,
+    pub rx_frames: u32,
+    pub tx_frames: u32,
+    pub rx_bytes: u32,
+    pub tx_bytes: u32,
+    pub crc_errors: u32,
+    pub format_errors: u32,
+    pub rx_overflow: u32,
+    pub duplicates: u32,
+    pub applied: u32,
+    pub stale: u32,
+    pub session: u32,
+    pub recent: [Option<PanelEvent>; 4],
+}
+
+pub struct PanelEndpoint {
+    port: Port,
+    session: Session,
+    gateway: Option<(u32, GatewayStatus)>,
+    last_status_seq: Option<u16>,
+    recent: [Option<PanelEvent>; 4],
+    event_id: u32,
+    active_epoch: u32,
+    last_heartbeat: Option<u32>,
+}
+
+impl PanelEndpoint {
+    pub fn new(boot: u32, sample: fn() -> Sample, set: fn(u8) -> Option<u8>) -> Self {
+        Self {
+            port: Port::new(),
+            session: Session::paired(Role::Panel { sample, set }, boot),
+            gateway: None,
+            last_status_seq: None,
+            recent: [None; 4],
+            event_id: 0,
+            active_epoch: 0,
+            last_heartbeat: None,
+        }
+    }
+
+    fn record(&mut self, now: u32, kind: &'static str, seq: u16, value: u32) {
+        self.event_id = self.event_id.wrapping_add(1).max(1);
+        self.recent.rotate_right(1);
+        self.recent[0] = Some(PanelEvent {
+            id: self.event_id,
+            session: self.session.epoch(),
+            gateway_boot: self.session.peer(),
+            at_ms: now,
+            kind,
+            seq,
+            value,
+        });
+    }
+
+    fn counters(&self) -> PanelCounters {
+        let t = self.port.traffic;
+        let c = &self.session.counters;
+        PanelCounters {
+            rx_frames: t.rx_frames,
+            tx_frames: t.tx_frames,
+            crc_errors: t.crc_errors,
+            format_errors: t.format_errors.wrapping_add(c.invalid),
+            rx_overflow: t.uart.rx_overflow,
+            duplicates: c.duplicates,
+            applied: c.applied,
+            stale: c.stale,
+        }
+    }
+
+    pub fn status(&self, now: u32) -> PanelStatus {
+        let c = self.counters();
+        let online = self.session.online(now);
+        PanelStatus {
+            online,
+            gateway: self
+                .gateway
+                .filter(|(at, _)| online && now.wrapping_sub(*at) < STATUS_STALE_MS)
+                .map(|(_, s)| s),
+            last_rx_ms: self.last_heartbeat,
+            rx_frames: c.rx_frames,
+            tx_frames: c.tx_frames,
+            rx_bytes: self.port.traffic.rx_bytes,
+            tx_bytes: self.port.traffic.tx_bytes,
+            crc_errors: c.crc_errors,
+            format_errors: c.format_errors,
+            rx_overflow: c.rx_overflow,
+            duplicates: c.duplicates,
+            applied: c.applied,
+            stale: c.stale,
+            session: self.session.epoch(),
+            recent: self.recent,
+        }
+    }
+
+    fn on_link_change(&mut self, now: u32) {
+        let epoch = if self.session.online(now) {
+            self.session.epoch()
+        } else {
+            0
+        };
+        if self.active_epoch != epoch {
+            self.gateway = None;
+            self.last_status_seq = None;
+            self.active_epoch = epoch;
+            self.record(now, if epoch == 0 { "OFFLINE" } else { "ONLINE" }, 0, epoch);
+        }
+    }
+
+    fn diagnostics(&mut self, now: u32, frame: &Frame) -> Event {
+        let Some(body) = self.session.extra(now, frame) else {
+            return Event::None;
+        };
+        let Some(gateway) = GatewayStatus::decode(body) else {
+            self.session.counters.invalid += 1;
+            return Event::None;
+        };
+        if self
+            .last_status_seq
+            .is_some_and(|last| frame.seq.wrapping_sub(last) as i16 <= 0)
+        {
+            return self.session.stale();
+        }
+        self.last_status_seq = Some(frame.seq);
+        if let Some((_, old)) = self.gateway {
+            if old.wifi != gateway.wifi {
+                self.record(
+                    now,
+                    if gateway.wifi { "WIFI_UP" } else { "WIFI_DOWN" },
+                    frame.seq,
+                    0,
+                );
+            }
+            if old.mqtt != gateway.mqtt {
+                self.record(
+                    now,
+                    if gateway.mqtt { "MQTT_UP" } else { "MQTT_DOWN" },
+                    frame.seq,
+                    0,
+                );
+            }
+        }
+        self.gateway = Some((now, gateway));
+        // Keep the originating epoch when backfilling across a UART outage.
+        // A new gateway boot must never inherit the old gateway's commands.
+        let mut data = [0; MAX_PAYLOAD - 4];
+        self.counters().encode(&mut data);
+        let mut n = PanelCounters::SIZE;
+        const PER_REPORT: usize = (MAX_PAYLOAD - 4 - PanelCounters::SIZE) / PanelEvent::SIZE;
+        for event in self.recent[..PER_REPORT]
+            .iter()
+            .rev()
+            .flatten()
+            .filter(|e| e.gateway_boot == frame.boot_id && e.session != 0)
+        {
+            event.encode(&mut data[n..n + PanelEvent::SIZE]);
+            n += PanelEvent::SIZE;
+        }
+        self.session.send(LINK_STATS, frame.seq, &data[..n])
+    }
+
+    pub fn poll(&mut self, now: u32, io: &mut impl PanelIo) {
+        self.session.poll(now);
+        self.on_link_change(now);
+        let before = self.counters();
+        let mut input = [0; 160];
+        let len = self.port.read(io, &mut input);
+        for &byte in &input[..len] {
+            let Some(f) = self.port.push(byte) else {
+                continue;
+            };
+            let duplicates = self.session.counters.duplicates;
+            let reply = if f.kind == GATEWAY_STATUS {
+                self.diagnostics(now, &f)
+            } else {
+                self.session.receive(now, &f)
+            };
+            self.on_link_change(now);
+            if let Event::Tx(tx) = reply {
+                if tx.kind == RESULT {
+                    let kind = if self.session.counters.duplicates != duplicates {
+                        "DUPLICATE"
+                    } else if tx.payload()[0] == Status::Applied as u8 {
+                        "SET"
+                    } else {
+                        "REJECTED"
+                    };
+                    self.record(now, kind, tx.seq, u32::from(tx.payload()[1]));
+                }
+                if !self.port.write(io, &tx) {
+                    self.record(now, "TX_BUSY", tx.seq, u32::from(tx.kind));
+                }
+            }
+        }
+        self.last_heartbeat = self.session.last_rx.or(self.last_heartbeat);
+        let after = self.counters();
+        for (kind, prev, current) in [
+            ("CRC", before.crc_errors, after.crc_errors),
+            ("FORMAT", before.format_errors, after.format_errors),
+            ("OVERFLOW", before.rx_overflow, after.rx_overflow),
+            ("STALE", before.stale, after.stale),
+        ] {
+            if current != prev {
+                self.record(now, kind, 0, current);
+            }
+        }
+    }
+}

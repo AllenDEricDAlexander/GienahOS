@@ -1,0 +1,239 @@
+//! Nonblocking gateway peer. Applications own command IDs and publication.
+//! This endpoint owns the UART sequence, session and diagnostic negotiation.
+use super::transport::Port;
+use super::{
+    Counters, Event, Frame, GatewayStatus, PanelCounters, PanelEvent, PanelIo, Role, Sample,
+    Session, Status, Traffic, GATEWAY_STATUS, LINK_STATS, SET_BRIGHTNESS,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GatewayEvent {
+    Sent {
+        seq: u16,
+        retry: bool,
+    },
+    Completed {
+        seq: u16,
+        status: Status,
+        value: Option<u8>,
+    },
+    Panel(PanelEvent),
+    Missed(u32),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GatewaySnapshot {
+    pub gateway_boot: u32,
+    pub panel_boot: u32,
+    pub session: u32,
+    pub sample: Option<Sample>,
+    pub sample_age_ms: Option<u32>,
+    pub counters: Counters,
+    pub traffic: Traffic,
+    pub rtt_max_ms: Option<u32>,
+    pub panel: Option<PanelCounters>,
+}
+
+pub struct GatewayEndpoint {
+    port: Port,
+    session: Session,
+    panel: Option<(u32, PanelCounters)>,
+    panel_cursor: (u32, u32),
+    next_status_seq: u16,
+    status_at: Option<u32>,
+    status_flags: (bool, bool),
+    awaiting_stats: bool,
+    rtt_max_ms: Option<u32>,
+}
+
+impl GatewayEndpoint {
+    pub fn new(boot: u32) -> Self {
+        Self {
+            port: Port::new(),
+            session: Session::paired(Role::Gateway, boot),
+            panel: None,
+            panel_cursor: (0, 0),
+            next_status_seq: 0,
+            status_at: None,
+            status_flags: (false, false),
+            awaiting_stats: false,
+            rtt_max_ms: None,
+        }
+    }
+
+    pub fn snapshot(&self, now: u32) -> GatewaySnapshot {
+        let sample = self.session.latest(now);
+        GatewaySnapshot {
+            gateway_boot: self.session.boot,
+            panel_boot: self.session.peer(),
+            session: self.session.epoch(),
+            sample,
+            sample_age_ms: self
+                .session
+                .last_rx
+                .filter(|_| sample.is_some())
+                .map(|t| now.wrapping_sub(t)),
+            counters: self.session.counters,
+            traffic: self.port.traffic,
+            rtt_max_ms: self.rtt_max_ms,
+            panel: self
+                .panel
+                .filter(|(at, _)| sample.is_some() && now.wrapping_sub(*at) < 3000)
+                .map(|(_, s)| s),
+        }
+    }
+
+    fn process(
+        &mut self,
+        io: &mut impl PanelIo,
+        event: Event,
+        retry: bool,
+        emit: &mut impl FnMut(GatewayEvent),
+    ) {
+        match event {
+            Event::Tx(frame) => {
+                if self.port.write(io, &frame) && frame.kind == SET_BRIGHTNESS {
+                    emit(GatewayEvent::Sent {
+                        seq: frame.seq,
+                        retry,
+                    });
+                }
+            }
+            Event::Completed { seq, status, value } => {
+                emit(GatewayEvent::Completed { seq, status, value })
+            }
+            Event::None => {}
+        }
+    }
+
+    /// Call from the UART owner after checking the application command's
+    /// target boot IDs, epoch and expiry against the current snapshot.
+    pub fn set_brightness(
+        &mut self,
+        now: u32,
+        io: &mut impl PanelIo,
+        seq: u16,
+        value: u8,
+        remaining_ms: u32,
+        mut emit: impl FnMut(GatewayEvent),
+    ) {
+        let event = self.session.set_with_budget(now, seq, value, remaining_ms);
+        self.process(io, event, false, &mut emit);
+    }
+
+    fn on_report(&mut self, now: u32, f: &Frame, emit: &mut impl FnMut(GatewayEvent)) {
+        let Some(data) = self.session.extra(now, f) else {
+            return;
+        };
+        if !self.awaiting_stats || f.seq != self.next_status_seq {
+            self.session.stale();
+            return;
+        }
+        let Some(counts) = PanelCounters::decode(data) else {
+            self.session.counters.invalid += 1;
+            return;
+        };
+        let events = &data[PanelCounters::SIZE..];
+        let parsed = events
+            .chunks_exact(PanelEvent::SIZE)
+            .map(|e| PanelEvent::decode(e, f.peer_boot));
+        if events.len() % PanelEvent::SIZE != 0
+            || parsed.clone().any(|item| {
+                !item.is_some_and(|e| {
+                    e.id != 0 && e.session != 0 && e.session <= self.session.epoch()
+                })
+            })
+        {
+            self.session.counters.invalid += 1;
+            return;
+        }
+        self.panel = Some((now, counts));
+        self.awaiting_stats = false;
+        for event in parsed.flatten() {
+            // IDs increase within a boot, but may restart at one if backup
+            // power was lost. The negotiated epoch orders such incarnations.
+            let (session, id) = self.panel_cursor;
+            let gap = event.id.wrapping_sub(id);
+            if event.session < session || (event.session == session && gap as i32 <= 0) {
+                continue;
+            }
+            if id != 0 && gap as i32 > 1 {
+                emit(GatewayEvent::Missed(gap - 1));
+            }
+            self.panel_cursor = (event.session, event.id);
+            emit(GatewayEvent::Panel(event));
+        }
+    }
+
+    fn publish_status(&mut self, now: u32, io: &mut impl PanelIo, mut status: GatewayStatus) {
+        if !self.session.diagnostics(now) {
+            return;
+        }
+        status.mqtt &= status.wifi;
+        let flags = (status.wifi, status.mqtt);
+        if self.status_flags == flags && self.status_at.is_some_and(|t| now.wrapping_sub(t) < 1000)
+        {
+            return;
+        }
+        status.rtt_ms = self.session.counters.ping_rtt_ms;
+        status.retries = self.session.counters.retries;
+        status.timeouts = self.session.counters.timeouts;
+        self.next_status_seq = self.next_status_seq.wrapping_add(1).max(1);
+        let Event::Tx(f) =
+            self.session
+                .send(GATEWAY_STATUS, self.next_status_seq, &status.encode())
+        else {
+            return;
+        };
+        self.awaiting_stats = self.port.write(io, &f);
+        self.status_at = Some(now);
+        self.status_flags = flags;
+    }
+
+    pub fn poll(
+        &mut self,
+        now: u32,
+        io: &mut impl PanelIo,
+        network: GatewayStatus,
+        mut emit: impl FnMut(GatewayEvent),
+    ) {
+        // Reject stale traffic at the deadline, then drain buffered replies
+        // before replacing the outstanding PING or retrying the same SET.
+        let action = self.session.expire(now);
+        self.process(io, action, true, &mut emit);
+        let mut input = [0; 256];
+        let n = self.port.read(io, &mut input);
+        for &b in &input[..n] {
+            let Some(f) = self.port.push(b) else {
+                continue;
+            };
+            if f.kind == LINK_STATS {
+                self.on_report(now, &f, &mut emit);
+                continue;
+            }
+            let prior = (self.session.peer(), self.session.epoch());
+            let event = self.session.receive(now, &f);
+            if prior != (self.session.peer(), self.session.epoch()) {
+                self.panel = None;
+                // A different board owns a different event counter.
+                if prior.0 != self.session.peer() {
+                    self.panel_cursor = (0, 0);
+                }
+                self.status_at = None;
+                self.awaiting_stats = false;
+                self.rtt_max_ms = None;
+            }
+            self.process(io, event, false, &mut emit);
+        }
+        if let Some(rtt) = self.session.counters.ping_rtt_ms {
+            self.rtt_max_ms = Some(self.rtt_max_ms.unwrap_or(0).max(rtt));
+        }
+        let action = self.session.transmit(now);
+        self.process(io, action, true, &mut emit);
+        self.publish_status(now, io, network);
+    }
+}
+
+#[cfg(test)]
+#[path = "endpoint_tests.rs"]
+mod tests;

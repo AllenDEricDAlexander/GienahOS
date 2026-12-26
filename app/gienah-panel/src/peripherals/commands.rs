@@ -93,7 +93,7 @@ impl Report {
     }
 }
 
-const HELP:&str="Usage: io [status|page overview/lights/clock|mode off/on/chase/breathe/pattern|brightness 0..100|pause|run|knob on/off|bar follow/chase/level/0xNN|layout snake/rows|pa1 pot/touch/off|touch cal/cancel/save|ir learn next/prev/play/up/down/mute|ir reset]";
+const HELP:&str="Usage: io [status|config status/save/load/defaults|page overview/lights/clock|mode off/on/chase/breathe/pattern|brightness 0..100|pause|run|knob on/off|bar follow/chase/level/0xNN|layout snake/rows|pa1 pot/touch/off|touch cal/cancel/save|ir learn next/prev/play/up/down/mute|ir reset]";
 
 impl<B: ClockBackend, I: ExtraInputs, T: TouchScreen, L: LightOutputs> Runtime<B, I, T, L> {
     fn report(&self) -> Report {
@@ -210,6 +210,75 @@ impl<B: ClockBackend, I: ExtraInputs, T: TouchScreen, L: LightOutputs> Runtime<B
 }
 
 impl<B: ClockBackend, I: ExtraInputs, T: TouchScreen, L: LightOutputs> PeripheralTask<B, I, T, L> {
+    fn configure(&self, args: &str) -> Result<(&'static str, Preferences), HalError> {
+        let (bus, current) = self
+            .runtime
+            .try_with(|slot| {
+                let rt = slot.as_ref().ok_or(HalError::NotAttached)?;
+                if rt.loading_preferences != 0 {
+                    return Err(HalError::Busy);
+                }
+                Ok((rt.bus, rt.preferences(self.sensors)))
+            })
+            .ok_or(HalError::Busy)??;
+
+        // EEPROM operations may wait for the bus or its programming cycle.
+        // Keep the peripheral runtime unreserved so touch and lights continue.
+        let (store, preferences) = match args {
+            "" | "status" => {
+                let store = match storage::load_preferences(bus)? {
+                    Some(saved) if saved == current => "saved",
+                    Some(_) => "modified",
+                    None => "empty",
+                };
+                return Ok((store, current));
+            }
+            "save" => {
+                storage::save_preferences(bus, current)?;
+                return Ok(("saved", current));
+            }
+            "load" => match storage::load_preferences(bus)? {
+                Some(saved) => ("loaded", saved),
+                None => return Ok(("empty", current)),
+            },
+            "defaults" => ("defaults-ram", Preferences::DEFAULT),
+            _ => return Err(HalError::InvalidChannel),
+        };
+        self.runtime
+            .try_with(|slot| {
+                let rt = slot.as_mut().ok_or(HalError::NotAttached)?;
+                rt.apply_preferences(preferences, self.panel, self.sensors)
+            })
+            .ok_or(HalError::Busy)??;
+        Ok((store, preferences))
+    }
+
+    fn config_command(&self, args: &str, out: &mut dyn Write) {
+        match self.configure(args) {
+            Ok((store, prefs)) => {
+                let _ = writeln!(out, "config store={store} theme={} mode={} brightness={} running={} layout={} bar={:?}",
+                    match prefs.theme { Theme::Auto => "auto", Theme::Light => "light", Theme::Dark => "dark" },
+                    prefs.mode, prefs.brightness, prefs.running,
+                    if prefs.serpentine { "snake" } else { "rows" }, prefs.bar);
+                if let Some(alarm) = prefs.alarm {
+                    let _ = writeln!(
+                        out,
+                        "alarm={:02}:{:02}:{:02} enabled={}",
+                        alarm.hour, alarm.minute, alarm.second, alarm.enabled
+                    );
+                } else {
+                    let _ = writeln!(out, "alarm=unset enabled=false");
+                }
+            }
+            Err(HalError::InvalidChannel) => {
+                let _ = writeln!(out, "Usage: io config [status|save|load|defaults]");
+            }
+            Err(error) => {
+                let _ = writeln!(out, "config error={error:?}");
+            }
+        }
+    }
+
     pub fn rtc_command(&self, args: &str, out: &mut dyn Write) {
         let reply = self
             .runtime
@@ -235,6 +304,10 @@ impl<B: ClockBackend, I: ExtraInputs, T: TouchScreen, L: LightOutputs> Periphera
 
     pub fn command(&self, args: &str, out: &mut dyn Write) {
         let args = args.trim();
+        if args == "config" || args.starts_with("config ") {
+            self.config_command(args[6..].trim(), out);
+            return;
+        }
         if args == "touch save" {
             let save = self
                 .runtime

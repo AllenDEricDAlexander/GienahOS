@@ -37,7 +37,7 @@ MATRIX = {
         ),
     ),
     "arm": (ARM, ("core", "diagnostics", "dual-slot")),
-    "stm32-core": (STM32_CORE, ("core", "diagnostics", "files", "panel")),
+    "stm32-core": (STM32_CORE, ("core", "diagnostics", "files", "panel", "panel-boot")),
 }
 
 
@@ -137,8 +137,13 @@ def exercise_files(s, persistent):
     medium = "Flash" if persistent else "Ram"
     s.cmd("fs info", medium, "dirty=false")
     s.cmd("fs write /state Gienah", f"Wrote 6 B ({medium})")
+    if persistent:
+        s.cmd("fs info", "sequence=Some(1)")
+        s.cmd("fs write /state Gienah", "Wrote 6 B")
+        s.cmd("fs info", "sequence=Some(1)")
     s.cmd("fs cat /state", "\nGienah\n")
-    s.cmd("fs write /state updated", "Wrote 7 B")
+    s.cmd("fs write /state up", "Wrote 2 B")
+    s.cmd("fs append /state dated", "Wrote 5 B")
     s.cmd("fs ls", "/state 7 B")
     s.cmd("fs write /../config invalid", "BadPath")
     s.cmd("fs unmount", "Unmounted")
@@ -291,7 +296,24 @@ def exercise_panel(s):
     settled_motion((0, -1000, 0))
     s.cmd("sensors save", "store=saved")
     exercise_panel_io(s)
-    s.cmd("board eeprom 0", "24C02[0]=0xFF")
+    s.cmd("io config", "store=empty")
+    s.cmd("sensors dark", "theme=dark")
+    s.cmd("io brightness 63", "brightness=63")
+    s.cmd("io config save", "store=saved", "theme=dark", "brightness=63")
+    s.cmd("io config defaults", "store=defaults-ram", "theme=auto")
+    s.cmd("io config load", "store=loaded", "theme=dark", "brightness=63")
+    s.cmd("board eeprom 0", "24C02[0]=0x50")
+    s.cmd("board eeprom 64", "24C02[64]=0x54")
+    s.cmd("board eeprom 128", "24C02[128]=0x4D")
+    if s.plan.filesystem == "flash":
+        s.cmd("parts", "log=0xffc000+8192")
+        s.cmd("board log", "Log entries=0")
+        s.cmd("board log add panel ready", "Logged #1")
+        s.cmd("board log add test", "Logged #2")
+        s.cmd("board log tail 1", "#2 test", absent=("panel ready",))
+        s.cmd("board log", "#1 panel ready", "#2 test", "entries=2")
+        s.cmd("board log snapshot", "Logged #3")
+        s.cmd("board log tail 1", "#3 tick=", "imu_centi_c=", "heap=", "tasks=")
     if s.plan.watchdog:
         s.cmd("sys", "Watchdog enabled=true clients=5", "expired=false")
 

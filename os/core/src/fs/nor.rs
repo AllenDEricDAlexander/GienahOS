@@ -1,11 +1,17 @@
-//! On-media format v1. A separate intent record identifies an interrupted
+//! On-media formats v1 and v2. A separate intent record identifies an interrupted
 //! first commit. Verify the staged payload and write the header magic
 //! last as the commit marker. Older committed v1 records remain readable.
 use super::*;
 use gienah_bootloader::image::Crc32;
 
 const HEADER: u32 = 16;
-const MAGIC: [u8; 4] = *b"GNF1";
+const LEGACY_BYTES: usize = 4 * (4 + NAME_BYTES + 96);
+const LEGACY_MAGIC: [u8; 4] = *b"GNF1";
+const MAGIC: [u8; 4] = if cfg!(feature = "large-files") {
+    *b"GNF2"
+} else {
+    LEGACY_MAGIC
+};
 const INTENT: [u8; 8] = *b"GIENAHFS";
 const INTENT_OFFSET: u32 = HEADER + VOLUME_BYTES as u32;
 const RECORD_BYTES: u32 = INTENT_OFFSET + INTENT.len() as u32;
@@ -15,6 +21,7 @@ pub(super) struct Commit {
     slot: usize,
     sequence: u32,
     crc: u32,
+    legacy: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -22,7 +29,9 @@ enum Record {
     Blank,
     Incomplete,
     /// A recognized filesystem record whose contents are corrupt.
-    Invalid,
+    Invalid {
+        legacy: bool,
+    },
     /// Unrecognized non-erased data must never be automatically overwritten.
     Foreign,
     Valid(Commit),
@@ -54,9 +63,18 @@ fn partial_marker(actual: &[u8], expected: &[u8]) -> bool {
     actual.len() == expected.len() && actual.iter().zip(expected).all(|(a, e)| a & e == *e)
 }
 
-fn unused_tail_blank(media: &mut dyn FlashStorage, base: u32, sector: u32) -> Result<bool, Error> {
+fn unused_tail_blank(
+    media: &mut dyn FlashStorage,
+    base: u32,
+    sector: u32,
+    legacy: bool,
+) -> Result<bool, Error> {
     let mut buf = [0; 64];
-    let mut offset = RECORD_BYTES;
+    let mut offset = if legacy {
+        HEADER + LEGACY_BYTES as u32 + INTENT.len() as u32
+    } else {
+        RECORD_BYTES
+    };
     while offset < sector {
         let n = (sector - offset).min(buf.len() as u32) as usize;
         read(media, base + offset, &mut buf[..n])?;
@@ -76,33 +94,36 @@ fn inspect(
 ) -> Result<Record, Error> {
     let mut h = [0; 16];
     read(media, base, &mut h)?;
+    let legacy = cfg!(feature = "large-files") && h[..4] == LEGACY_MAGIC;
+    let magic = if legacy { LEGACY_MAGIC } else { MAGIC };
+    let size = if legacy { LEGACY_BYTES } else { VOLUME_BYTES };
     let mut intent = [0; INTENT.len()];
-    read(media, base + INTENT_OFFSET, &mut intent)?;
+    read(media, base + HEADER + size as u32, &mut intent)?;
     let mut blank = erased(&h);
     let mut crc = Crc32::new();
     // Compare the candidate CRC as if the final magic were programmed.
-    crc.update(&MAGIC);
+    crc.update(&magic);
     crc.update(&h[4..12]);
     let mut buf = [0; 64];
-    for pos in (0..VOLUME_BYTES).step_by(buf.len()) {
-        let n = buf.len().min(VOLUME_BYTES - pos);
+    for pos in (0..size).step_by(buf.len()) {
+        let n = buf.len().min(size - pos);
         read(media, base + HEADER + pos as u32, &mut buf[..n])?;
         crc.update(&buf[..n]);
         blank &= erased(&buf[..n]);
     }
     let crc = crc.finish();
-    let checksum_valid =
-        h[8..12] == (VOLUME_BYTES as u32).to_le_bytes() && h[12..] == crc.to_le_bytes();
-    if h[..4] == MAGIC {
+    let checksum_valid = h[8..12] == (size as u32).to_le_bytes() && h[12..] == crc.to_le_bytes();
+    if h[..4] == magic {
         // Existing committed v1 images did not have the intent marker.
         return Ok(if checksum_valid && (intent == INTENT || erased(&intent)) {
             Record::Valid(Commit {
                 slot,
                 sequence: u32::from_le_bytes(h[4..8].try_into().unwrap()),
                 crc,
+                legacy,
             })
         } else if intent == INTENT || erased(&intent) {
-            Record::Invalid
+            Record::Invalid { legacy }
         } else {
             Record::Foreign
         });
@@ -118,13 +139,13 @@ fn inspect(
         if erased(&h[..4]) || (partial_marker(&h[..4], &MAGIC) && checksum_valid) {
             Record::Incomplete
         } else {
-            Record::Invalid
+            Record::Invalid { legacy }
         }
     } else {
         Record::Foreign
     };
     if matches!(record, Record::Blank | Record::Incomplete)
-        && !unused_tail_blank(media, base, sector)?
+        && !unused_tail_blank(media, base, sector, legacy)?
     {
         return Ok(Record::Foreign);
     }
@@ -185,6 +206,11 @@ fn verify_staged(
 }
 
 impl Volume {
+    /// Last verified snapshot. None for a blank volume or volatile storage.
+    pub fn sequence(&self) -> Option<u32> {
+        self.current.map(|c| c.sequence)
+    }
+
     pub fn mount_flash(&mut self, media: &mut dyn FlashStorage) -> Result<(), Error> {
         if self.medium.is_some() {
             return Err(Error::Busy);
@@ -193,10 +219,25 @@ impl Volume {
         let current = latest(records(media, bases, sector)?)?;
         if let Some(commit) = current {
             let base = bases[commit.slot];
-            read(media, base + HEADER, &mut self.bytes)?;
-            // Verify the copy that will actually be served, before exposing it.
-            if self.header(commit.sequence)[12..] != commit.crc.to_le_bytes() {
+            // A v1 mount is read-only on the wire. Expand entries in place
+            // from the end and migrate on the next explicit modification.
+            let size = if commit.legacy {
+                LEGACY_BYTES
+            } else {
+                VOLUME_BYTES
+            };
+            read(media, base + HEADER, &mut self.bytes[..size])?;
+            if self.header(commit.sequence, commit.legacy)[12..] != commit.crc.to_le_bytes() {
                 return Err(Error::Corrupt);
+            }
+            if commit.legacy {
+                let stride = LEGACY_BYTES / 4;
+                for i in (0..4).rev() {
+                    let dest = i * ENTRY_BYTES;
+                    self.bytes.copy_within(i * stride..(i + 1) * stride, dest);
+                    self.bytes[dest + stride..dest + ENTRY_BYTES].fill(0);
+                }
+                self.bytes[4 * ENTRY_BYTES..].fill(0);
             }
             for i in 0..FILES {
                 let e = self.entry(i);
@@ -205,7 +246,7 @@ impl Volume {
                     continue;
                 }
                 if name_len > NAME_BYTES
-                    || e[1] as usize > FILE_BYTES
+                    || e[1] as usize > if commit.legacy { 96 } else { FILE_BYTES }
                     || !valid_name(&e[4..4 + name_len])
                 {
                     return Err(Error::Corrupt);
@@ -225,14 +266,15 @@ impl Volume {
         Ok(())
     }
 
-    fn header(&self, sequence: u32) -> [u8; 16] {
+    fn header(&self, sequence: u32, legacy: bool) -> [u8; 16] {
+        let size = if legacy { LEGACY_BYTES } else { VOLUME_BYTES };
         let mut h = [0; 16];
-        h[0..4].copy_from_slice(&MAGIC);
+        h[0..4].copy_from_slice(if legacy { &LEGACY_MAGIC } else { &MAGIC });
         h[4..8].copy_from_slice(&sequence.to_le_bytes());
-        h[8..12].copy_from_slice(&(VOLUME_BYTES as u32).to_le_bytes());
+        h[8..12].copy_from_slice(&(size as u32).to_le_bytes());
         let mut crc = Crc32::new();
         crc.update(&h[..12]);
-        crc.update(&self.bytes);
+        crc.update(&self.bytes[..size]);
         h[12..].copy_from_slice(&crc.finish().to_le_bytes());
         h
     }
@@ -249,7 +291,7 @@ impl Volume {
         let state = records(media, bases, sector)?;
         let actual = latest(state)?;
         let sequence = self.current.map_or(1, |c| c.sequence.wrapping_add(1));
-        let header = self.header(sequence);
+        let header = self.header(sequence, false);
         // On a first-commit retry prefer the other blank sector, retaining
         // the original intent record until a complete commit is durable.
         let slot = if let Some(c) = self.current {
@@ -267,6 +309,7 @@ impl Volume {
             slot,
             sequence,
             crc: u32::from_le_bytes(header[12..].try_into().unwrap()),
+            legacy: false,
         };
         if actual != self.current && actual != Some(next) {
             return Err(Error::Media);
@@ -276,11 +319,14 @@ impl Volume {
             // A recognized older commit does not authorize erasing other
             // contents outside its record. Blank and incomplete sectors
             // have already been checked by inspect().
-            if matches!(state[slot], Record::Foreign)
-                || (matches!(state[slot], Record::Valid(_) | Record::Invalid)
-                    && !unused_tail_blank(media, target, sector)?)
-            {
-                return Err(Error::Corrupt);
+            match state[slot] {
+                Record::Foreign => return Err(Error::Corrupt),
+                Record::Valid(Commit { legacy, .. }) | Record::Invalid { legacy }
+                    if !unused_tail_blank(media, target, sector, legacy)? =>
+                {
+                    return Err(Error::Corrupt)
+                }
+                _ => {}
             }
             media.erase_sector(target).map_err(|_| Error::Media)?;
             media

@@ -11,7 +11,7 @@ max_timers = 4
 heap_bytes = 16384
 
 [os]
-filesystem = "ram"
+filesystem = "flash"
 watchdog = true
 
 [drivers]

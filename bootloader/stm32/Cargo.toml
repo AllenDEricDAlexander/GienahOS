@@ -12,7 +12,8 @@ members = ["firmware"]
 [features]
 default = []
 qemu = []
-stm32f103ze = []
+qemu-single = ["qemu"]
+stm32f103ze = ["gienah-bootloader/crc32-table"]
 
 [dependencies]
 gienah-bootloader = { path = "../common" }

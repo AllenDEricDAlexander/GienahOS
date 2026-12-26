@@ -8,7 +8,14 @@ import zlib
 
 from firmware_profile import ARM, STM32_CORE, STM32_PACKAGES
 from run_stm32 import direct_chip
-from stm32_boot_image import LAYOUTS, TRAILER_BYTES, build_image, intel_hex
+from stm32_boot_image import (
+    LAYOUTS,
+    TRAILER_BYTES,
+    build_image,
+    build_serial_update,
+    intel_hex,
+    read_serial_update,
+)
 
 
 class Stm32ImageTests(unittest.TestCase):
@@ -184,6 +191,34 @@ class Stm32ImageTests(unittest.TestCase):
         self.assertEqual(len(body), 0x40000)
         self.assertEqual(body[0x3F800:0x3F804], b"GNBJ")
         self.assertEqual(body[0x3F808:0x3F80C], bytes([0, 1, 0, 1]))
+
+    def test_qemu_panel_single_layout_uses_full_available_flash(self):
+        layout = LAYOUTS["qemu-ze-single"]
+        loader, _ = self.elf("qemu-loader", layout["base"], stack=layout["ram_end"])
+        slot_a, payload = self.elf(
+            "qemu-a", layout["slot_a"][0], stack=layout["ram_end"],
+            size=layout["slot_a"][1] - TRAILER_BYTES,
+        )
+        body = build_image("qemu-ze-single", loader, slot_a)
+        self.assertEqual(len(body), 0x40000)
+        self.assertEqual(body[0x4000:0x3F800-TRAILER_BYTES], payload)
+        self.assertEqual(body[0x3F800-TRAILER_BYTES:0x3F800-TRAILER_BYTES+4], b"GNBI")
+        self.assertEqual(body[0x3F800:0x3F804], b"GNBJ")
+
+    def test_serial_update_matches_factory_and_rejects_tampering(self):
+        body = self.pack()
+        package = build_serial_update(self.application)
+        header, payload = read_serial_update(package)
+        self.assertEqual(payload, self.app_bytes)
+        self.assertEqual(header, body[0x7F000-TRAILER_BYTES:0x7F000])
+        for offset in (12, TRAILER_BYTES + 9):
+            broken = bytearray(package)
+            broken[offset] ^= 1
+            with self.assertRaises(ValueError):
+                read_serial_update(broken)
+        for wrong in (package[:-1], package + b"x", body):
+            with self.assertRaises(ValueError):
+                read_serial_update(wrong)
 
 
 if __name__ == "__main__":

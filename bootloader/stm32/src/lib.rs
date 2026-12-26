@@ -6,6 +6,11 @@
 
 #[cfg(target_arch = "arm")]
 mod platform;
+#[cfg(any(
+    test,
+    all(target_arch = "arm", not(feature = "qemu"), feature = "stm32f103ze")
+))]
+mod recovery;
 
 pub use gienah_bootloader::{BootDecision, BootError, BootState, Slot};
 
@@ -15,10 +20,14 @@ pub const JOURNAL_PAGE_BYTES: usize = 1024;
 #[cfg(all(not(feature = "qemu"), feature = "stm32f103ze"))]
 pub const JOURNAL_PAGE_BYTES: usize = 2048;
 
-#[cfg(feature = "qemu")]
+#[cfg(all(feature = "qemu", not(feature = "qemu-single")))]
 pub const SLOT_A: (u32, usize) = (0x0000_4000, 0x0001_C000);
-#[cfg(feature = "qemu")]
+#[cfg(all(feature = "qemu", not(feature = "qemu-single")))]
 pub const SLOT_B: Option<(u32, usize)> = Some((0x0002_0000, 0x0001_C000));
+#[cfg(feature = "qemu-single")]
+pub const SLOT_A: (u32, usize) = (0x0000_4000, 0x0003_B800);
+#[cfg(feature = "qemu-single")]
+pub const SLOT_B: Option<(u32, usize)> = None;
 #[cfg(all(not(feature = "qemu"), not(feature = "stm32f103ze")))]
 pub const SLOT_A: (u32, usize) = (0x0800_3000, 0x0000_C800);
 #[cfg(all(not(feature = "qemu"), feature = "stm32f103ze"))]
@@ -40,6 +49,8 @@ pub const JOURNAL_BASE: u32 = RAM_END;
 #[cfg(not(feature = "qemu"))]
 pub const JOURNAL_BASE: u32 = SLOT_A.0 + SLOT_A.1 as u32;
 
+#[cfg(all(target_arch = "arm", not(feature = "qemu"), feature = "stm32f103ze"))]
+pub use platform::serial_recovery;
 #[cfg(target_arch = "arm")]
 pub use platform::{
     boot_state, choose_boot, confirm_boot, jump, request_trial, reset, service_watchdog, uart,
@@ -54,10 +65,19 @@ mod tests {
         assert_eq!(JOURNAL_BASE as usize % JOURNAL_PAGE_BYTES, 0);
         assert_eq!(SLOT_A.0 as usize % JOURNAL_PAGE_BYTES, 0);
         assert_eq!(SLOT_A.1 % JOURNAL_PAGE_BYTES, 0);
-        #[cfg(feature = "qemu")]
+        #[cfg(all(feature = "qemu", not(feature = "qemu-single")))]
         {
             assert_eq!(SLOT_A, (0x4000, 0x1c000));
             assert_eq!(SLOT_B, Some((0x20000, 0x1c000)));
+            assert_eq!(JOURNAL_BASE, 0x2000_f800);
+            assert_eq!(JOURNAL_PAGE_BYTES, 0x400);
+            assert_eq!(RAM_END, 0x2000_f800);
+        }
+        #[cfg(feature = "qemu-single")]
+        {
+            assert_eq!(SLOT_A, (0x4000, 0x3b800));
+            assert_eq!(SLOT_A.0 + SLOT_A.1 as u32, 0x3f800);
+            assert_eq!(SLOT_B, None);
             assert_eq!(JOURNAL_BASE, 0x2000_f800);
             assert_eq!(JOURNAL_PAGE_BYTES, 0x400);
             assert_eq!(RAM_END, 0x2000_f800);

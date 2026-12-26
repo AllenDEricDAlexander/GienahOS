@@ -109,6 +109,9 @@ fn partitions(_: &str, out: &mut dyn Write) {
                     m.config[0].start, m.config[1].start, m.ota.start, m.ota.len
                 );
             }
+            if let Some(log) = m.log {
+                let _ = writeln!(out, "log={:#x}+{}", log.start, log.len);
+            }
             if let Some([a, b]) = m.files {
                 let _ = writeln!(out, "files={:#x},{:#x}", a.start, b.start);
             }

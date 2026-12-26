@@ -2,6 +2,7 @@
 //! records. No heap, no implicit erase, no disk access while holding an IRQ
 //! mask. A RAM volume is volatile. The optional NOR backend commits a complete
 //! snapshot to the alternate erase sector, with the commit marker written last.
+pub mod journal;
 mod nor;
 
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -10,10 +11,16 @@ use gienah_kernel::port;
 
 use crate::{cell::SyncCell, storage};
 
-pub const FILES: usize = 4;
+// The ZE board has room for a full 4 KiB snapshot, while smaller
+// targets keep the original 512-byte format and memory footprint.
+pub const FILES: usize = if cfg!(feature = "large-files") { 16 } else { 4 };
 pub const OPEN_FILES: usize = 4;
 pub const NAME_BYTES: usize = 16;
-pub const FILE_BYTES: usize = 96;
+pub const FILE_BYTES: usize = if cfg!(feature = "large-files") {
+    232
+} else {
+    96
+};
 const ENTRY_BYTES: usize = 4 + NAME_BYTES + FILE_BYTES;
 const VOLUME_BYTES: usize = ENTRY_BYTES * FILES;
 const DATA: usize = 4 + NAME_BYTES;
@@ -280,6 +287,29 @@ impl Volume {
         self.resolve(h)?;
         self.handles[h.slot as usize].active = false;
         Ok(())
+    }
+
+    /// Replace or append a complete buffer. Check capacity before creating or
+    /// truncating a file. Repeating an identical replacement costs no erase.
+    /// Call sync() to persist the changes, including after a failed sync.
+    pub fn put(&mut self, path: &str, bytes: &[u8], append: bool) -> Result<(), Error> {
+        self.check_mounted()?;
+        let index = self.lookup(Self::filename(path)?);
+        let len = index.map_or(0, |i| usize::from(self.entry(i)[1]));
+        let pos = if append { len } else { 0 };
+        if bytes.len() > FILE_BYTES - pos {
+            return Err(Error::NoSpace);
+        }
+        let h = self.open(path, Mode::Write)?;
+        let e = self.entry_mut(self.handles[h.slot as usize].index as usize);
+        let end = pos + bytes.len();
+        if end != len || &e[DATA + pos..DATA + end] != bytes {
+            e[DATA + pos..DATA + end].copy_from_slice(bytes);
+            e[DATA + end..].fill(0);
+            e[1] = end as u8;
+            self.dirty = true;
+        }
+        self.close(h)
     }
 
     pub fn remove(&mut self, path: &str) -> Result<(), Error> {

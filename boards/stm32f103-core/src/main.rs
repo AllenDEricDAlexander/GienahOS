@@ -48,15 +48,16 @@ fn main() -> ! {
         bsp::FlashStatus::Offline(e, None) => kwarn!("SPI NOR offline: {:?}", e),
     }
     let eeprom = gienah_os::device::with_i2c(|bus| {
-        let first = bus.probe_address_result(bsp::EEPROM);
-        // A reset can interrupt a previous 24C02 byte write. A NACK at
-        // power-up may clear after the internal write cycle.
+        // Reset may interrupt the shared MPU read or an EEPROM write.
+        // Retry complete address+STOP transactions, never program on probe.
         #[cfg(feature = "panel")]
-        if matches!(first, Ok(false)) {
+        for _ in 0..4 {
+            if bus.probe_address_result(bsp::EEPROM)? {
+                return Ok(true);
+            }
             cortex_m::asm::delay(hz / 100);
-            return bus.probe_address_result(bsp::EEPROM);
         }
-        first
+        bus.probe_address_result(bsp::EEPROM)
     });
     #[cfg(feature = "panel")]
     let info = bsp::panel::board_info(&board.flash, matches!(eeprom, Ok(true)), board.reset);

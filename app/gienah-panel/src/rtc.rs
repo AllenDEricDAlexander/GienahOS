@@ -383,7 +383,7 @@ impl<B: ClockBackend> Clock<B> {
         .is_ok()
     }
 
-    fn set_alarm_at(&mut self, alarm: Alarm) -> Result<(), HalError> {
+    pub(crate) fn set_alarm_at(&mut self, alarm: Alarm) -> Result<(), HalError> {
         let second = alarm.seconds().ok_or(HalError::InvalidChannel)?;
         if self.alarm.and_then(Alarm::seconds) != Some(second) {
             self.last_alarm_day = None;

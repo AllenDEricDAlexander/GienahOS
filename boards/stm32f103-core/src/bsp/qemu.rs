@@ -104,7 +104,7 @@ struct PanelI2cBus {
     mpu: [u8; 0x80],
     mpu_link: u32,
     mpu_pointer: usize,
-    eeprom_calibration: [u8; 128],
+    eeprom_records: [u8; 192],
     eeprom_pointer: u8,
 }
 
@@ -112,7 +112,6 @@ struct PanelI2cBus {
 impl PanelI2cBus {
     const MPU_ADDRESS: u8 = 0x68;
     const EEPROM_ADDRESS: u8 = 0x50;
-    const CALIBRATION_START: u8 = 0x40;
 
     const fn reset_mpu() -> [u8; 0x80] {
         let mut registers = [0; 0x80];
@@ -128,7 +127,7 @@ impl PanelI2cBus {
             mpu: Self::reset_mpu(),
             mpu_link: 1,
             mpu_pointer: 0,
-            eeprom_calibration: [0xff; 128],
+            eeprom_records: [0xff; 192],
             eeprom_pointer: 0,
         }
     }
@@ -165,10 +164,7 @@ impl PanelI2cBus {
     }
 
     fn eeprom_index(offset: u8) -> Option<usize> {
-        offset
-            .checked_sub(Self::CALIBRATION_START)
-            .map(usize::from)
-            .filter(|&index| index < 128)
+        (offset < 192).then_some(usize::from(offset))
     }
 
     fn write_eeprom(&mut self, bytes: &[u8]) -> Result<(), HalError> {
@@ -180,7 +176,7 @@ impl PanelI2cBus {
             }
             [offset, value] => {
                 let index = Self::eeprom_index(*offset).ok_or(HalError::BusNack)?;
-                self.eeprom_calibration[index] = *value;
+                self.eeprom_records[index] = *value;
                 self.eeprom_pointer = offset.wrapping_add(1);
                 Ok(())
             }
@@ -191,7 +187,7 @@ impl PanelI2cBus {
     fn read_eeprom(&mut self, data: &mut [u8]) {
         for value in data {
             *value = Self::eeprom_index(self.eeprom_pointer)
-                .map_or(0xff, |index| self.eeprom_calibration[index]);
+                .map_or(0xff, |index| self.eeprom_records[index]);
             self.eeprom_pointer = self.eeprom_pointer.wrapping_add(1);
         }
     }
@@ -370,7 +366,12 @@ pub(super) fn init() -> (Board, Controls) {
         "qemu-i2c(24C02,OLED)"
     };
     device::register_i2c_named("i2c0", i2c_description, i2c).expect("I2C");
-    let mem = singleton!(: [u8; 8192] = [0; 8192]).unwrap();
+    const NOR_BYTES: usize = if cfg!(all(feature = "panel", feature = "flash-fs")) {
+        16384
+    } else {
+        8192
+    };
+    let mem = singleton!(: [u8; NOR_BYTES] = [0; NOR_BYTES]).unwrap();
     // Exercise the fitted GD25Q128 in diagnostics/files and the schematic's
     // W25Q128 in core. Only the simulated SPI peer chooses the part.
     let spi = if cfg!(any(

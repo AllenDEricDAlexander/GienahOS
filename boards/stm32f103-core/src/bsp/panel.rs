@@ -64,10 +64,10 @@ pub fn board_info(flash: &FlashStatus, eeprom: bool, reset: &'static str) -> Boa
 }
 
 pub fn start(pins: Pins) -> Result<(), KernelError> {
-    // EEPROM readback and calibration reporting need more stack than the
+    // FAT directory operations and EEPROM readback need more stack than the
     // generic ARM Shell. This stack comes from the existing panel heap.
     gienah_os::runtime::diagnostics()?;
-    shell::spawn_shell_task(2, 3072)?;
+    shell::spawn_shell_task(2, 5120)?;
     let heartbeat = || -> Result<_, KernelError> {
         if cfg!(feature = "watchdog") {
             Ok(Some(watchdog::subscribe(1000)?))
@@ -90,7 +90,7 @@ pub fn start(pins: Pins) -> Result<(), KernelError> {
     IO.start(singleton!(: [u8; 3072] = [0; 3072]).unwrap())?;
     shell::register_command(
         "io",
-        "status | page | mode | brightness | knob | bar | pa1 | touch | ir | help",
+        "status | page | mode | brightness | knob | bar | pa1 | config | touch | ir | help",
         |args, out| IO.command(args, out),
     )?;
     shell::register_command(

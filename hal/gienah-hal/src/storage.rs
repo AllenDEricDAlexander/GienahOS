@@ -28,6 +28,11 @@ pub trait FlashStorage {
         None
     }
 
+    /// Optional (offset, length) of a dedicated circular diagnostic journal.
+    fn log_region(&self) -> Option<(u32, u32)> {
+        None
+    }
+
     /// Read `buf.len()` bytes starting at `offset`.
     fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), HalError>;
 

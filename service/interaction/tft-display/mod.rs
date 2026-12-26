@@ -176,8 +176,11 @@ impl<P: Panel, const PRIO: u8> Display<P, PRIO> {
             // Boot diagnostics must stay visible even if task allocation
             // fails. A static logo needs no task or additional stack.
             #[cfg(feature = "tft-monitor")]
-            if !state.worker && state.monitor.take().is_some() {
-                return self.redraw_static(state);
+            if !state.worker {
+                if let Some(monitor) = state.monitor.take() {
+                    monitor.release_external_tile();
+                    return self.redraw_static(state);
+                }
             }
         }
         Ok(())
@@ -266,18 +269,18 @@ impl<P: Panel, const PRIO: u8> Display<P, PRIO> {
                 }
                 _ => return Err(HalError::InvalidChannel),
             }
-            let info = (state.animation.frames, "logo", "dark");
+            let info = (state.animation.frames, "logo", "dark", "internal");
             #[cfg(feature = "tft-monitor")]
             let info = state
                 .monitor
                 .as_deref()
-                .map(|m| (m.frames, m.view.name(), m.theme()))
+                .map(|m| (m.frames, m.view.name(), m.theme(), m.buffer_kind()))
                 .unwrap_or(info);
             Ok((state.lit, state.mode, state.animation.enabled, info))
         });
         // Never hold the display bus while writing to a serial console.
         match result {
-            Ok((lit, mode, enabled, (frames, view, theme))) => {
+            Ok((lit, mode, enabled, (frames, view, theme, buffer))) => {
                 let lamp = if lit { "on" } else { "off" };
                 let fx = if !enabled {
                     "off"
@@ -288,8 +291,8 @@ impl<P: Panel, const PRIO: u8> Display<P, PRIO> {
                 };
                 let _ = writeln!(
                     out,
-                    "TFT 480x320 RGB565 backlight={} MADCTL={:#04x} fx={} frames={} view={} theme={}",
-                    lamp, mode, fx, frames, view, theme
+                    "TFT 480x320 RGB565 backlight={} MADCTL={:#04x} fx={} frames={} view={} theme={} buffer={}",
+                    lamp, mode, fx, frames, view, theme, buffer
                 );
             }
             Err(HalError::InvalidChannel) => {

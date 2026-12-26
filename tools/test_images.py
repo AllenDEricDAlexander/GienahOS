@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 from firmware_profile import ARM, ESP, SDK, STM32, STM32_CORE, load
-from stm32_boot_image import LAYOUTS
+from stm32_boot_image import LAYOUTS, read_serial_update
 
 from firmware import OUTPUT, ROOT, build, verify
 
@@ -19,7 +19,7 @@ MATRIX = {
     ESP: [*ESP_PROFILES, "files", "diagnostics"],
     SDK: ESP_PROFILES,
     ARM: ["core", "diagnostics"],
-    STM32_CORE: ["core", "diagnostics", "files", "panel"],
+    STM32_CORE: ["core", "diagnostics", "files", "panel", "panel-boot"],
 }
 
 
@@ -125,6 +125,13 @@ def main():
                 )
             if board in STM32:
                 check_stm32(plan, meta, body)
+                if board == STM32_CORE and plan.boot == "stm32-loader":
+                    header, payload = read_serial_update((image.parent / "update.bin").read_bytes())
+                    layout = LAYOUTS["stm32f103ze"]
+                    offset = layout["loader_size"]
+                    trailer = layout["metadata"] - layout["base"]
+                    require(body[offset:offset + len(payload)] == payload, "ZE update payload mismatch")
+                    require(body[trailer - len(header):trailer] == header, "ZE update trailer mismatch")
             elif plan.boot == "eboot":
                 require(body[0] == body[0x1000] == 0xE9, "Missing eboot/application headers")
                 require(len(body) <= 960 * 1024, "Image exceeds OTA slot")

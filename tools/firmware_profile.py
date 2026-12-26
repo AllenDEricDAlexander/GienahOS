@@ -200,6 +200,8 @@ def resolve(data, board, name, qemu=False):
                 "pa1-touch", "nec-ir",
             ))
         if not qemu:
+            if panel:
+                drivers.update(("sdio", "fat", "fsmc-sram"))
             drivers.add("tft-dcs")
             services.add("tft-display")
     if not native and drivers & {"esp-at", "hspi"}:
@@ -249,6 +251,8 @@ def resolve(data, board, name, qemu=False):
         features.add("bootloader")
     if qemu:
         features.add("qemu")
+        if panel and secondary:
+            features.add("qemu-single")
 
     # Match the board stack declarations. Dynamic stacks already live in
     # the kernel heap. Idle, trial check and the panel workers use static stacks.
@@ -256,7 +260,7 @@ def resolve(data, board, name, qemu=False):
     if not sdk:
         task_stacks["IDLE"] = 1024
         if shell:
-            task_stacks["os_shell"] = 3072 if panel else 2304 if arm else 3328
+            task_stacks["os_shell"] = 5120 if panel else 2304 if arm else 3328
         if demo:
             task_stacks.update(worker_rx=1152 if arm else 1408, sensor_tx=768, led_blinky=768)
         if panel:

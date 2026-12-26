@@ -10,12 +10,18 @@ pub use controls::{
     Theme,
 };
 use gienah_hal::HalError;
+use gienah_os_core::memory::external::{Buffer, Pool};
 
 pub const SPLASH_MS: u32 = 3000;
 const LINE_MS: u32 = 140;
 const LINES: u8 = 10;
 const CONSOLE_MS: u32 = LINE_MS * LINES as u32 + 620;
-const TILE_PIXELS: usize = 1920; // four full-width scan lines
+// Four full-width scan lines per LCD transfer.
+const TILE_PIXELS: usize = 1920;
+// External RAM allows twice the render area per paint operation. Keep
+// the LCD transfer chunks bounded and use the same internal tile for staging
+// or for rendering when the optional RAM bank is absent.
+const EXTERNAL_TILE_PIXELS: usize = TILE_PIXELS * 2;
 const MAX_AREAS: usize = 24;
 
 /// Board facts. Flash and RAM counts are byte lengths, not simulated usage.
@@ -124,12 +130,12 @@ impl Areas {
         self.list[self.len] = r;
         self.len += 1;
     }
-    fn next(&self) -> Option<Rect> {
+    fn next(&self, tile_pixels: usize) -> Option<Rect> {
         if self.pos == self.len {
             return None;
         }
         let mut r = self.list[self.pos];
-        r.h = r.h.min((TILE_PIXELS / r.w as usize) as i16);
+        r.h = r.h.min((tile_pixels / r.w as usize) as i16);
         Some(r)
     }
     fn done(&mut self, height: i16) {
@@ -142,7 +148,9 @@ impl Areas {
     }
 }
 
-/// Caller-owned static storage. One scratch tile, no framebuffer or heap.
+/// Caller-owned static storage with an optional managed external render tile.
+/// The internal tile stages transfers across exclusive SRAM/LCD bus leases
+/// and provides a complete renderer fallback if external memory is absent.
 pub struct Monitor {
     source: fn() -> Snapshot,
     board: BoardInfo,
@@ -164,6 +172,7 @@ pub struct Monitor {
     animate: bool,
     areas: Areas,
     tile: [u16; TILE_PIXELS],
+    external_tile: Option<Buffer<'static>>,
 }
 
 impl Monitor {
@@ -189,8 +198,31 @@ impl Monitor {
             animate: false,
             areas: Areas::new(),
             tile: [0; TILE_PIXELS],
+            external_tile: None,
         }
     }
+    /// Allocate the optional larger tile from the OS application-memory
+    /// pool before starting the display task.
+    pub fn enable_external_tile(&mut self, pool: &'static Pool) -> Result<(), HalError> {
+        if self.external_tile.is_some() {
+            return Err(HalError::Busy);
+        }
+        self.external_tile = Some(pool.allocate(EXTERNAL_TILE_PIXELS)?);
+        Ok(())
+    }
+
+    pub(super) fn release_external_tile(&mut self) {
+        self.external_tile = None;
+    }
+
+    pub(super) fn buffer_kind(&self) -> &'static str {
+        if self.external_tile.is_some() {
+            "external"
+        } else {
+            "internal"
+        }
+    }
+
     pub(super) fn select(&mut self, view: View) {
         self.view = view;
         self.layout_ready = false;
@@ -454,26 +486,48 @@ impl Monitor {
         if !self.busy {
             return Ok(false);
         }
-        if let Some(r) = self.areas.next() {
-            let mut c = Canvas {
-                area: r,
-                pixels: &mut self.tile[..(r.w * r.h) as usize],
-            };
-            match self.view {
-                View::Boot => paint::boot(&mut c, &self.board, cfg, &self.current, self.lines),
-                View::Splash | View::Logo => {
-                    paint::logo(&mut c, cfg, self.view == View::Splash, self.progress)
+        let capacity = if self.external_tile.is_some() {
+            EXTERNAL_TILE_PIXELS
+        } else {
+            TILE_PIXELS
+        };
+        if let Some(r) = self.areas.next(capacity) {
+            let render = |pixels: &mut [u16]| {
+                let mut c = Canvas { area: r, pixels };
+                match self.view {
+                    View::Boot => paint::boot(&mut c, &self.board, cfg, &self.current, self.lines),
+                    View::Splash | View::Logo => {
+                        paint::logo(&mut c, cfg, self.view == View::Splash, self.progress)
+                    }
+                    View::Live => paint::live(
+                        &mut c,
+                        &self.board,
+                        cfg,
+                        &self.current,
+                        self.seconds,
+                        self.highlighted,
+                    ),
                 }
-                View::Live => paint::live(
-                    &mut c,
-                    &self.board,
-                    cfg,
-                    &self.current,
-                    self.seconds,
-                    self.highlighted,
-                ),
+            };
+            if let Some(external) = self.external_tile.as_mut() {
+                let len = (r.w * r.h) as usize;
+                external.with_range(0, len, render)?;
+                let rows_per_transfer = TILE_PIXELS / r.w as usize;
+                for first in (0..r.h as usize).step_by(rows_per_transfer) {
+                    let rows = rows_per_transfer.min(r.h as usize - first);
+                    let pixels = &mut self.tile[..rows * r.w as usize];
+                    external.read(first * r.w as usize, pixels)?;
+                    // The external-memory lease ended before starting
+                    // the LCD write. No simultaneous NE3/NE4 selection.
+                    panel.update(|send| {
+                        send(r.x as u16, r.y as u16 + first as u16, r.w as u16, pixels)
+                    })?;
+                }
+            } else {
+                let pixels = &mut self.tile[..(r.w * r.h) as usize];
+                render(pixels);
+                panel.update(|send| send(r.x as u16, r.y as u16, r.w as u16, pixels))?;
             }
-            panel.update(|send| send(r.x as u16, r.y as u16, r.w as u16, c.pixels))?;
             self.areas.done(r.h);
         } else if self.animate {
             if let Some((part, t, lit)) = anim.next() {

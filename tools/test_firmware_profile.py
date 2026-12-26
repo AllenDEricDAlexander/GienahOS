@@ -203,7 +203,7 @@ class Profiles(unittest.TestCase):
             data = tomllib.loads(PROFILES[profile].read_text())
             self.assertNotIn("apps", data)
             if "app" in data:
-                expected = GIENAH_PANEL if profile == "panel" else GIENAH_NODE
+                expected = GIENAH_PANEL if profile in ("panel", "panel-boot") else GIENAH_NODE
                 self.assertEqual(data["app"], {"name": expected})
 
     def test_panel_is_a_single_offline_application_with_static_workers(self):
@@ -213,6 +213,10 @@ class Profiles(unittest.TestCase):
             self.assertEqual(p.app, GIENAH_PANEL)
             self.assertEqual(p.boot, "direct")
             self.assertTrue(p.panel and not p.iot)
+            self.assertEqual(p.filesystem, "flash")
+            self.assertIn("flash-fs", p.features)
+            for driver in ("sdio", "fat", "fsmc-sram"):
+                self.assertEqual(driver in p.drivers, not qemu)
             self.assertEqual(set(p.services), {"shell", "led-effect", "tft-display"})
             self.assertNotIn("demo", p.features)
             self.assertEqual(p.task_slots_needed, 7)
@@ -224,7 +228,7 @@ class Profiles(unittest.TestCase):
                 p.task_stacks,
                 {
                     "IDLE": 1024,
-                    "os_shell": 3072,
+                    "os_shell": 5120,
                     "panel_keys": 768,
                     "panel_signal": 768,
                     "panel_sense": 2048,
@@ -232,7 +236,7 @@ class Profiles(unittest.TestCase):
                     "tft_anim": 4096,
                 },
             )
-            self.assertEqual(p.heap_min_bytes, 3584)
+            self.assertEqual(p.heap_min_bytes, 5936)
         base = {"app": {"name": GIENAH_PANEL}}
         for board in (ARM, ESP, SDK):
             with self.assertRaises(ValueError):
@@ -246,6 +250,21 @@ class Profiles(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 resolve({**base, **extra}, STM32_CORE, "invalid-panel")
+
+    def test_optional_panel_boot_preserves_product_and_storage(self):
+        for qemu in (False, True):
+            direct = load("panel", STM32_CORE, qemu)
+            loader = load("panel-boot", STM32_CORE, qemu)
+            self.assertEqual(loader.app, direct.app)
+            self.assertEqual(loader.filesystem, direct.filesystem)
+            self.assertEqual(loader.services, direct.services)
+            self.assertEqual(loader.task_stacks, direct.task_stacks)
+            self.assertEqual(loader.boot, "stm32-loader")
+            self.assertFalse(loader.rollback)
+            self.assertIn("bootloader", loader.features)
+            self.assertEqual("qemu-single" in loader.features, qemu)
+            self.assertEqual("update.bin" in firmware.expected_artifacts(loader), not qemu)
+            self.assertEqual("update.bin" in firmware.expected_artifacts(direct), False)
 
     def test_demo_is_an_exclusive_workload(self):
         for selection in (

@@ -2,7 +2,7 @@
 
 GienahOS 是面向单核 MCU 的 Rust `no_std` 实时操作系统。应用、驱动和可选服务在构建时静态链接到同一份固件。原生内核按优先级抢占调度，任务共用地址空间。项目不要求 UEFI、MMU、用户态进程或运行时动态装载器，也不承诺 FreeRTOS 的 API 或 ABI 兼容。
 
-目前支持 ESP8266、STM32F103C8 BluePill 和 [STM32F103ZET6 核心板 V1.3、普中 F103-Z400](boards/stm32f103-core/README.md)。ZET6 版支持 3.5 寸 TFT 动画、板载 SPI Flash 和 1 MiB 外部 SRAM 诊断。Z400 的 `panel` 固件上电后逐行显示启动信息，播放 3 秒流光动画，再进入随环境光切换深浅主题的触屏面板。可查看六轴和双温度、调节 5×5 点阵与八路灯效、设置时钟与闹钟。四个实体键可以切换 DS0 灯效、启动和静音 SOS。
+目前支持 ESP8266、STM32F103C8 BluePill 和 [STM32F103ZET6 核心板 V1.3、普中 F103-Z400](boards/stm32f103-core/README.md)。ZET6 版支持 3.5 寸 TFT 动画、SPI Flash 持久化文件和 1 MiB 外部 SRAM。Z400 的 `panel` 固件上电后逐行显示启动信息，播放 3 秒流光动画，再进入随环境光切换深浅主题的触屏面板。可查看六轴和双温度、调节 5×5 点阵与八路灯效、设置时钟与闹钟。四个实体键可以切换 DS0 灯效、启动和静音 SOS。
 
 ## 先运行一块板
 
@@ -72,13 +72,14 @@ cargo test -p gienah-node --features shell,web,mqtt,ota
 | `esp8266-nodemcu` | 原生 Xtensa LX106 抢占内核 | 网络配置自动加入外接 ESP-AT，GPIO14 TX、GPIO12 RX、38400 波特。4 MiB Flash，默认 ROM → eboot → 应用 |
 | `esp8266-onboard-wifi` | Espressif NONOS SDK 回调驱动 Rust 服务 | 使用板载 2.4 GHz、C 桥接与 lwIP2。SDK 管理调度与看门狗，使用 eboot。此目标仅做硬件构建和主机桥接测试 |
 | `stm32-bluepill` | 原生 Cortex-M3 抢占内核 | STM32F103C8，64 KiB Flash、20 KiB SRAM。可启用独立二级引导。当前 BSP 没有网络后端和外部 NOR |
-| [`stm32f103-core`](boards/stm32f103-core/README.md) | STM32F103ZET6，Cortex-M3，72 MHz | 512 KiB 片内 Flash、64 KiB 片内 SRAM。USART1 中断接收、ADC、TIM2 PWM、24C02、W25Q128/GD25Q128、FSMC 外部 SRAM 和 TFT。无网络后端 |
+| [`stm32f103-core`](boards/stm32f103-core/README.md) | STM32F103ZET6，Cortex-M3，72 MHz | 512 KiB 片内 Flash、64 KiB 片内 SRAM。USART1 中断接收、ADC、TIM2 PWM、24C02、W25Q128/GD25Q128、FSMC 外部 SRAM、TFT 和面板 SDIO。无网络后端 |
 
 | 内置配置 | 选入内容 | 支持范围 |
 | --- | --- | --- |
 | [core](firmware/core/profiles/core.toml) | Shell、看门狗、默认引导路径 | 全部板卡 |
 | [diagnostics](firmware/core/profiles/diagnostics.toml) | Shell、演示任务、可选外接 OLED、RAM 文件，直启 | 原生 ESP8266、两种 STM32 |
-| [panel](firmware/panel/profiles/panel.toml) | Gienah Panel、触屏监测、四键、声光、点阵、八路灯、RTC、NEC、六轴、光敏、PA1 输入、Shell、RAM 文件，直启 | `stm32f103-core` 的普中 F103-Z400 四键接线 |
+| [panel](firmware/panel/profiles/panel.toml) | Gienah Panel、触屏监测、四键、声光、点阵、八路灯、RTC、NEC、六轴、光敏、PA1 输入、Shell、Flash 文件和日志、EEPROM 偏好、TF 卡，直启 | `stm32f103-core` 的普中 F103-Z400 四键接线 |
+| [panel-boot](firmware/panel/profiles/panel-boot.toml) | 同一面板应用，增加单槽引导、串口升级和中断恢复 | 普中 F103-Z400 |
 | [files](firmware/core/profiles/files.toml) | Shell、双扇区 Flash 文件、12 KiB 内核堆、3 tick 时间片 | 原生 ESP8266、`stm32f103-core` |
 | [device-only](firmware/iot-node/profiles/device-only.toml) | 设备控制、扫描、灯效与 Shell，无 Web 和 MQTT | 两种 ESP8266 |
 | [shell-ota](firmware/iot-node/profiles/shell-ota.toml) | 设备控制加 Shell、OTA，通过串口命令发起升级，无 Web 和 MQTT | 两种 ESP8266 |
@@ -160,6 +161,8 @@ make firmware BOARD=stm32f103-core PROFILE=panel
 
 四键板上 **KEY0** 正向循环慢闪、快闪、双闪、常亮，**KEY1** 反向切换。**KEY2** 开关 SOS，灯和蜂鸣器同步发出三短、三长、三短。**KEY_UP** 关灯静音，再按恢复上次普通灯效。用 `stats` 同时查看模式、按键次数、声光切换次数和动画帧数。
 
+[面板存储](boards/stm32f103-core/README.md#面板存储)将小文件和循环日志放在 SPI NOR 上，主题、点阵和闹钟用 `io config save` 保存到 24C02。实板可用 `tf info` 检查 FAT16/32 卡。需要串口更新时选 [panel-boot](boards/stm32f103-core/README.md#panel-引导和串口升级)。
+
 接上兼容的 3.5 寸 TFT，`panel` 在 72 MHz 下先显示启动检查结果，接着播放 3 秒欧泊流光与星尘动画。状态页显示 DS0、DS1、蜂鸣器、四个按键和次数、三轴加速度、三轴角速度、MPU6050 与 MCU 各自的芯片温度、光照、日期时间、内存、Flash 和看门狗状态。光线暗时自动进入深色模式，亮时切回浅色。
 
 底部切换「监测」「外设控制」「时间」。[按板上丝印接好 9 根信号线](boards/stm32f103-core/README.md#点阵与八路灯接线)后，点阵和八路 LED 会同步显示灯效；不接线也能在屏幕预览。点「校时」可直接设置日期和时间。电位器与独立电容按键共用 PA1，换用电容键前须先按[跳帽说明](boards/stm32f103-core/README.md#电位器触摸键与红外)切换 J8。
@@ -197,7 +200,7 @@ ESP8266 的配置构建在缓存目录创建独立的 [Xtensa Cargo 工作区](t
 | `ps`、`free`、`sys`、`uptime` | 基础与继承优先级、栈水位、最大空闲块、分配失败、任务回收、定时器、空闲等待、看门狗状态 |
 | `dev`、`dev scan`、`dev detach disp0` | 设备实例、在线状态、探测和卸载。过期句柄不能访问新设备 |
 | `gpio mode`、`gpio set`、`pwm set`、`pwm off`、`adc`、`i2c scan` | 按板级引脚和总线保留关系访问外设 |
-| `board keys`、`board led1 on`、`board lcd`、`board eeprom 0`、`board sram` | ZET6 的按键、LED、TFT、EEPROM 和外部 SRAM 检查。SRAM 抽检由 `diagnostics` 和 `panel` 提供 |
+| `board keys`、`board led1 on`、`board lcd`、`board eeprom 0`、`board sram` | ZET6 的按键、LED、TFT、EEPROM 和外部 SRAM 检查。`panel` 用 `board sram check` 检查独立分配的缓冲区 |
 | `panel status`、`panel next`、`panel prev`、`panel sos`、`panel off` | Z400 的模式、灯光和蜂鸣器控制。`panel sos` 会循环发声，使用 `panel off` 关灯静音 |
 | `io`、`io help`、`io page lights`、`io mode chase`、`io bar level` | Z400 状态、触控、灯效、电位器和红外控制 |
 | `rtc`、`rtc set 2026-12-26 18:30:00`、`rtc alarm 07:30`、`rtc alarm off` | 查询或设置本地时间，启用或关闭每日闹钟 |
@@ -210,7 +213,7 @@ ESP8266 的配置构建在缓存目录创建独立的 [Xtensa Cargo 工作区](t
 
 [设备表](os/core/src/device/mod.rs) 在 MCU 上提供 12 个槽。每个设备有独立锁，[资源表](os/core/src/resource.rs) 管理引脚、IRQ、定时器、设备与 I²C 地址的共享或独占使用。[I/O 请求](os/core/src/io.rs) 的超时用于等待设备锁，驱动自行负责传输超时，取消是协作式的。重置本机网络设置无法保证擦除外接模块自己的非易失存储。
 
-[文件卷](os/core/src/fs/mod.rs) 适用于小块设备状态。单层目录最多 4 个文件，每个 96 字节，文件名最多 16 个 ASCII 字节，同时最多 4 个打开句柄。RAM 卷卸载后丢弃数据。Flash 卷在两个独立扇区间交替提交，遇到未知格式会拒绝覆盖。正点原子核心板的 `files` 配置专用 W25Q128/GD25Q128 末尾的 `0xffe000` 和 `0xfff000`。原生 ESP8266 使用 `0x1f0000` 和 `0x1f1000`，配置使用另外两个扇区 `0x3f9000` 和 `0x3fa000`，末尾 `0x3fb000..0x3fffff` 留给射频校准及 SDK。小文件卷不提供 POSIX 文件系统、通用目录树或大文件存储。
+[文件卷](os/core/src/fs/mod.rs) 适用于小块设备状态。ZET6 的 Flash 文件卷支持 16 个文件，每个最多 232 字节。其余配置保留 4 个文件、每个 96 字节。均为单层目录，文件名最多 16 个 ASCII 字节，同时最多 4 个打开句柄。RAM 卷卸载后丢弃数据。Flash 卷在两个独立扇区间交替提交，遇到未知格式会拒绝覆盖。ZET6 的 `files`、`panel` 和 `panel-boot` 使用 W25Q128/GD25Q128 末尾的 `0xffe000` 和 `0xfff000`。原生 ESP8266 使用 `0x1f0000` 和 `0x1f1000`，配置使用另外两个扇区 `0x3f9000` 和 `0x3fa000`，末尾 `0x3fb000..0x3fffff` 留给射频校准及 SDK。小文件卷不提供 POSIX 文件系统、通用目录树或大文件存储。
 
 ## 回归与验收
 
@@ -232,6 +235,6 @@ make test-stress      # 另跑持续负载、反复创建和回收、文件重�
 
 `make test-stress` 在原生 ESP8266、BluePill 和 ZET6 上各执行 100 次仿真 `rt-test`，在原生 ESP8266 和 ZET6 上各做 100 轮 Flash 卷写入与重挂载，并运行至少 90 秒虚拟时间的 IoT 联合负载。压力测试与日常回归分开，日志和汇总位于 `target/firmware/stress/`。可在已有镜像上运行 `python3 tools/test_qemu_stress.py --reuse lab`。
 
-**ZET6 实板验收**涵盖 72 MHz 启动、USART1、PA1–PA7 采样、PA2 PWM、1 MiB 外部 SRAM 读写与恢复、独立看门狗复位和 480×320 TFT 显存回读。[实测条件与结果](boards/stm32f103-core/README.md#实板验证)区分了常规固件、临时测试程序和仿真覆盖的项目。
+**ZET6 实板验收**涵盖 72 MHz 启动、USART1、PA1–PA7 采样、PA2 PWM、1 MiB 外部 SRAM 读写与恢复、面板 Flash 文件、EEPROM 偏好、串口升级中断恢复、独立看门狗复位和 480×320 TFT 显存回读。[实测条件与结果](boards/stm32f103-core/README.md#实板验证)区分了常规固件、临时测试程序和仿真覆盖的项目。
 
 虚拟外设、AT 对端、无线信号、Broker、下载源和 Flash 窗口是测试替身。双槽引导日志保留在仿真复位可保持的内存中。ARM 使用仿真看门狗复位，LX106 失败场景由 QMP 外部复位触发。外接 ESP-AT 使用轮询式软件串口，没有硬件接收 FIFO。突发接收超过缓冲区会返回错误。ESP8266 的射频、串口时序、掉电写入、看门狗及 OTA 复制重启仍需针对实物验证。每个 QEMU 配置保留 `qemu.log`，引导日志位于 `target/bootloader-test/`、`target/esp-bootloader-test/`。[OTA 测试](service/tests/ota_stream.rs) 还会将构建出的两种完整更新包经模拟 TCP 分片写入模拟 NOR，逐字节核对内容，检查截断、停滞、摘要不符和回读错误。硬件构建汇总在 `target/firmware/verified-hardware.json`。

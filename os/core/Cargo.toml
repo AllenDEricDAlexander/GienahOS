@@ -11,6 +11,7 @@ large-resource-table = []
 sdk-hosted = ["gienah-kernel/sdk-hosted"]
 alloc = ["gienah-kernel/alloc"]
 fs = ["dep:gienah-bootloader"]
+large-files = ["fs"]
 flash-fs = ["fs"]
 test-hooks = ["gienah-kernel/std-mock"]
 

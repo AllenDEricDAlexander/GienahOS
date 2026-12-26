@@ -22,6 +22,7 @@ pub const TFT_BUS: &str = "FSMC NE4";
 
 #[cfg(feature = "tft-display")]
 pub struct Lcd {
+    #[cfg(not(feature = "panel"))]
     fsmc: pac::FSMC,
     backlight: Pin,
     hclk: u32,
@@ -34,15 +35,29 @@ impl tft::Panel for Lcd {
         mode: u8,
         draw: impl FnOnce(&mut dyn FnMut(u16, u16)),
     ) -> Result<(), HalError> {
-        // SAFETY: the display owns both FSMC banks. Only the service can
-        // lease this adapter, and all bus pins are excluded by header_pin.
-        unsafe { gienah_stm32f1_hal::tft::show_ne4(&mut self.fsmc, self.hclk, mode, draw) }
+        // SAFETY: the FSMC lease excludes other bus clients. All bus pins
+        // are excluded by header_pin.
+        #[cfg(feature = "panel")]
+        return super::extmem::with_fsmc(|fsmc| unsafe {
+            gienah_stm32f1_hal::tft::show_ne4(fsmc, self.hclk, mode, draw)
+        });
+        #[cfg(not(feature = "panel"))]
+        unsafe {
+            gienah_stm32f1_hal::tft::show_ne4(&mut self.fsmc, self.hclk, mode, draw)
+        }
     }
 
     fn update(&mut self, draw: impl FnOnce(&mut tft::Blit<'_>)) -> Result<(), HalError> {
-        // SAFETY: the service only updates a successfully initialized panel
-        // and serializes access with the NE3 probe below.
-        unsafe { gienah_stm32f1_hal::tft::update_ne4(&mut self.fsmc, draw) }
+        // SAFETY: the service updates only an initialized panel and the
+        // shared FSMC lease prevents concurrent SRAM transactions.
+        #[cfg(feature = "panel")]
+        return super::extmem::with_fsmc(|fsmc| unsafe {
+            gienah_stm32f1_hal::tft::update_ne4(fsmc, draw)
+        });
+        #[cfg(not(feature = "panel"))]
+        unsafe {
+            gienah_stm32f1_hal::tft::update_ne4(&mut self.fsmc, draw)
+        }
     }
 
     fn backlight(&mut self, on: bool) {
@@ -53,7 +68,7 @@ impl tft::Panel for Lcd {
 #[cfg(all(feature = "demo", not(feature = "tft-display")))]
 static SRAM: SyncCell<Option<pac::FSMC>> = SyncCell::new(None);
 
-#[cfg(any(feature = "demo", feature = "panel"))]
+#[cfg(all(feature = "demo", not(feature = "panel")))]
 pub(super) fn sample_sram() -> Result<(), HalError> {
     fn check(fsmc: &mut pac::FSMC) -> Result<(), HalError> {
         F.require_clock()?;
@@ -162,6 +177,8 @@ pub(super) fn init() -> (Board, Controls) {
     };
     #[cfg(all(feature = "demo", not(feature = "tft-display")))]
     SRAM.try_with(|slot| *slot = Some(dp.FSMC)).expect("SRAM");
+    #[cfg(feature = "panel")]
+    super::extmem::init(dp.FSMC);
 
     let gpio = singleton!(: Stm32GpioBank = Stm32GpioBank::with_filter(header_pin)).unwrap();
     let pwm = singleton!(: Stm32Tim2Pwm = Stm32Tim2Pwm::new(clock.tim2_hz())).unwrap();
@@ -202,6 +219,8 @@ pub(super) fn init() -> (Board, Controls) {
     let nor =
         singleton!(: SpiNor128<Stm32Spi2, Pin> = SpiNor128::new(Stm32Spi2::init(dp.SPI2), cs))
             .unwrap();
+    #[cfg(feature = "panel")]
+    super::tf::attach(dp.SDIO, dp.DMA2, clock).expect("TF shell");
     let board = Board {
         clock,
         source,
@@ -213,6 +232,7 @@ pub(super) fn init() -> (Board, Controls) {
         pins,
         #[cfg(feature = "tft-display")]
         lcd: Lcd {
+            #[cfg(not(feature = "panel"))]
             fsmc: dp.FSMC,
             backlight: Pin::into_push_pull_output(B, 0, false),
             hclk: clock.sysclk_hz,

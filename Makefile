@@ -44,6 +44,10 @@ test-profile:
 
 test:
 	cargo test --locked --features gienah-os/iot,gienah-os/fs
+	cargo test --locked -p gienah-bootloader --features crc32-table
+	cargo test --locked -p gienah-os-core --features large-files
+	cargo test --locked -p gienah-os --features large-files --test files
+	cargo test --locked -p gienah-fat
 	cargo test --locked -p gienah-stm32f1-hal --features high
 	cargo test --locked -p gienah-service --features tft-display --test tft_display
 	cargo test --locked -p gienah-service --features tft-monitor --lib tft::monitor

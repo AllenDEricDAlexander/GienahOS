@@ -82,8 +82,9 @@ def exercise(exe, profile, reuse):
             s.cmd("fs info", "FS unmounted", absent=("FS Ram",))
             s.cmd("fs write /state lost", "NotMounted", absent=("Wrote",))
         if plan.filesystem == "ram":
-            s.paste("board sram", "Unsupported")
             s.cmd("fs info", "FS Ram")
+        if "demo" in plan.features or plan.panel:
+            s.paste("board sram", "Unsupported")
             if plan.panel:
                 s.cmd("stats", "mode=SLOW", "beep=off", "TFT offline")
                 s.cmd("sensors", "light=offline", "mpu=offline", "accel_mg=none")
@@ -99,7 +100,7 @@ def exercise(exe, profile, reuse):
         end = s.clock()
         check(all(a > b for a, b in zip(end, start)), "Ticks or context switches stopped")
 
-    if profile == "core":
+    if profile in ("core", "panel-boot"):
         # Fault injection uses only a disposable copy. Exercise the physical
         # loader's CRC checks at 0x08004000 and journal at 0x0807f000.
         with tempfile.TemporaryDirectory() as temp:
@@ -110,6 +111,11 @@ def exercise(exe, profile, reuse):
             with NativeSession(exe, plan, broken, image.with_name("native-qemu-crc.log")) as s:
                 text = s.read(until=b"BOOT RECOVERY NO_VALID_IMAGE")
                 check("BOOT CONFIRMED" not in text and "GienahOS v" not in text, text)
+                s.proc.stdin.write(b"GNUP")
+                s.read(until=b"BOOT UPDATE READY GNS1")
+                s.proc.stdin.write(bytes(32))
+                rejected = s.read(until=b"BOOT UPDATE HEADER")
+                check(b"\x15" in rejected.encode(), rejected)
     check(digest(image) == original, "Hardware artifact changed during test")
     print(f"[STM32 QEMU] PASS {profile} hardware factory.bin SHA-256 {original}", flush=True)
 
@@ -121,5 +127,5 @@ if __name__ == "__main__":
     )
     parser.add_argument("--reuse", action="store_true", help="Test existing hardware artifacts")
     args = parser.parse_args()
-    for name in ("diagnostics", "core", "files", "panel"):
+    for name in ("diagnostics", "core", "files", "panel", "panel-boot"):
         exercise(args.qemu, name, args.reuse)

@@ -102,8 +102,14 @@ def check_board(port):
             issues.append(f"缺少任务 {name}")
     if "failed=0" not in query("free"):
         issues.append("堆分配异常")
-    if "FS Ram dirty=false" not in query("fs info"):
-        issues.append("RAM 文件卷状态异常")
+    medium = "Flash" if panel else "Ram"
+    if f"FS {medium} dirty=false" not in query("fs info"):
+        issues.append(f"{medium} 文件卷状态异常")
+    if panel:
+        if "FSMC NE3 SRAM total=1048576" not in query("board sram"):
+            issues.append("外部 SRAM 内存池未就绪")
+        if "config store=" not in query("io config status"):
+            issues.append("面板偏好读取失败")
     owner = "panel" if panel else "blink"
     expected = f"LED0(PB5)={owner} LED1(PE5)=off KEY0(PE4)=up WK_UP(PA0)=up"
     if panel:
@@ -111,15 +117,17 @@ def check_board(port):
     if expected not in query("board keys"):
         issues.append("检查 LED1 和按键的初始电平")
     parts = query("parts")
+    files = "true" if panel else "false"
     if (
         not any(
             part in boot
             for part in (
-                "W25Q128 JEDEC=EF4018 files=false",
-                "GD25Q128 JEDEC=C84018 files=false",
+                f"W25Q128 JEDEC=EF4018 files={files}",
+                f"GD25Q128 JEDEC=C84018 files={files}",
             )
         )
         or "NOR 16777216B sector=4096B" not in parts
+        or (panel and ("files=0xffe000,0xfff000" not in parts or "log=0xfee000+65536" not in parts))
     ):
         issues.append("检查 SPI2 上的 W25Q128 或 GD25Q128")
     eeprom = query("board eeprom 0")
@@ -135,14 +143,17 @@ def check_board(port):
     if panel and tft:
         # Wait for the boot console and splash to give way to the live page.
         for _ in range(24):
-            if re.search(r"view=monitor theme=(?:dark|light)\b", query("board lcd")):
+            lcd = query("board lcd")
+            if re.search(r"view=monitor theme=(?:dark|light)\b", lcd):
+                if "buffer=external" not in lcd:
+                    issues.append("TFT 未使用外部绘图缓冲")
                 break
             time.sleep(0.25)
         else:
             issues.append("启动画面未进入状态页")
     if issues:
         raise ValueError("、".join(issues))
-    print(f"\n[PASS] {', '.join(after)} 计数递增，启动、时钟、任务、RAM 卷、存储和按键状态正常。")
+    print(f"\n[PASS] {', '.join(after)} 计数递增，启动、时钟、任务、{medium} 卷、存储和按键状态正常。")
     if panel and not tft:
         print("TFT 离线，已跳过动画帧检查。")
 

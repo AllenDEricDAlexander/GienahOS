@@ -15,13 +15,15 @@ class Console:
         self.panel, self.tft = panel, tft
         self.stalled, self.alarm = stalled, alarm
         self.frozen_motion = False
+        self.buffer = "external"
+        self.panel_medium = "Flash"
         self.view = "monitor"
         self.sample = 0
         model = "Puzhong F103-Z400" if panel else "ALIENTEK Core Board V1.3"
         self.response = (
             f"Board: STM32F103ZET6 {model}\nUSART1 PA9(TX)/PA10(RX)\n"
             "Clock=HSE/PLL HCLK=72000000 PCLK1=36000000 PCLK2=72000000\n"
-            "24C02 ACK at 0x50\nGD25Q128 JEDEC=C84018 files=false\n"
+            f"24C02 ACK at 0x50\nGD25Q128 JEDEC=C84018 files={str(panel).lower()}\n"
         )
         if panel:
             self.response += "Gienah Panel | KEY0 next\n"
@@ -64,12 +66,14 @@ class Console:
             "stats": stats,
             "ps": "\n".join(f"{i} {name} Ready" for i, name in enumerate(tasks)),
             "free": "failed=0",
-            "fs info": "FS Ram dirty=false",
+            "fs info": f"FS {self.panel_medium} dirty=false" if self.panel else "FS Ram dirty=false",
             "board keys": f"LED0(PB5)={owner} LED1(PE5)=off KEY0(PE4)=up WK_UP(PA0)=up"
             + (" KEY1(PE3)=up KEY2(PE2)=up" if self.panel else ""),
-            "parts": "NOR 16777216B sector=4096B",
+            "parts": "NOR 16777216B sector=4096B" + (" log=0xfee000+65536 files=0xffe000,0xfff000" if self.panel else ""),
             "board eeprom 0": "24C02[0]=0x3F",
-            "board lcd": f"view={self.view} theme=dark",
+            "board lcd": f"view={self.view} theme=dark buffer={self.buffer}",
+            "io config status": "config store=empty",
+            "board sram": "FSMC NE3 SRAM total=1048576",
         }[command]
 
 
@@ -92,6 +96,16 @@ class Acceptance(unittest.TestCase):
             self.inspect(Console(stalled=True))
         with self.assertRaisesRegex(ValueError, "静音"):
             self.inspect(Console(alarm=True))
+
+    def test_panel_requires_persistent_storage_and_an_external_tile(self):
+        console = Console()
+        console.panel_medium = "Ram"
+        with self.assertRaisesRegex(ValueError, "Flash 文件卷"):
+            self.inspect(console)
+        console = Console()
+        console.buffer = "internal"
+        with self.assertRaisesRegex(ValueError, "外部绘图缓冲"):
+            self.inspect(console)
 
     def test_sensor_stall_and_unfinished_boot(self):
         console = Console()

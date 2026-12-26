@@ -9,6 +9,8 @@ use gienah_bootloader_stm32::{choose_boot, jump, uart, BootDecision, BootError, 
 fn main() -> ! {
     uart::initialize();
     uart::line("Gienah bootloader");
+    #[cfg(all(feature = "stm32f103ze", not(feature = "qemu")))]
+    gienah_bootloader_stm32::serial_recovery(false);
     let slot = match choose_boot() {
         Ok(BootDecision::Confirmed(Slot::A)) => {
             uart::line("BOOT CONFIRMED A");
@@ -41,6 +43,8 @@ fn main() -> ! {
                 BootError::Storage => uart::line("BOOT RECOVERY STORAGE"),
                 _ => uart::line("BOOT RECOVERY"),
             }
+            #[cfg(all(feature = "stm32f103ze", not(feature = "qemu")))]
+            gienah_bootloader_stm32::serial_recovery(true);
             loop {
                 cortex_m::asm::wfi();
             }

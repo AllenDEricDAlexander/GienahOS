@@ -210,7 +210,10 @@ def build_esp(plan, env, cache, out):
 
 def build_arm(plan, env, cache, out):
     package = STM32_PACKAGES[plan.board]
-    platform = "qemu" if plan.qemu else STM32[plan.board]
+    platform = (
+        "qemu-ze-single" if "qemu-single" in plan.features
+        else "qemu" if plan.qemu else STM32[plan.board]
+    )
     remap = source_paths(THUMB, env)
 
     def application(name, extra=()):
@@ -265,13 +268,15 @@ def build_arm(plan, env, cache, out):
             *remap,
         ]
         if plan.qemu:
-            args.extend(["--features", "qemu"])
+            args.extend(["--features", "qemu-single" if platform == "qemu-ze-single" else "qemu"])
         elif plan.board == STM32_CORE:
             args.extend(["--features", platform])
         run(args, env)
         shutil.copyfile(cache / "loader" / THUMB / "release/gienah-boot-stm32", loader)
         second = application("slot-b.elf", ("slot-b",)) if plan.rollback else None
         image = stm32_boot_image.build_image(platform, loader, primary, second)
+        if platform == "stm32f103ze":
+            (out / "update.bin").write_bytes(stm32_boot_image.build_serial_update(primary))
     binary.write_bytes(image)
     if plan.board == STM32_CORE and not plan.qemu:
         base = stm32_boot_image.LAYOUTS[platform]["base"]
@@ -287,6 +292,8 @@ def expected_artifacts(plan: Plan) -> set[str]:
     files = {"firmware.elf", startup_file(plan)}
     if plan.board == STM32_CORE and not plan.qemu:
         files.add("factory.hex")
+        if plan.boot == "stm32-loader":
+            files.add("update.bin")
     if plan.boot in ("stm32-loader", "xtensa-loader"):
         files.add("bootloader.elf")
     if plan.rollback:
@@ -390,6 +397,19 @@ def verify(plan, image):
         verify_container_footer(image.read_bytes(), sdk=plan.board == SDK)
         if plan.ota and meta["files"]["update.bin"] != meta["files"]["factory.bin"]:
             raise ValueError("eboot OTA package differs from the factory image")
+    if plan.board == STM32_CORE and not plan.qemu and plan.boot == "stm32-loader":
+        header, payload = stm32_boot_image.read_serial_update(
+            (image.parent / "update.bin").read_bytes()
+        )
+        layout = stm32_boot_image.LAYOUTS["stm32f103ze"]
+        offset = layout["loader_size"]
+        trailer = offset + layout["slot_a"][1] - stm32_boot_image.TRAILER_BYTES
+        factory = image.read_bytes()
+        if (
+            factory[offset : offset + len(payload)] != payload
+            or factory[trailer : trailer + len(header)] != header
+        ):
+            raise ValueError("Serial update package differs from the factory application")
 
 
 def qemu_command(plan, image):

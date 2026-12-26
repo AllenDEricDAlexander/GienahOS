@@ -44,6 +44,16 @@ LAYOUTS = {
         "metadata": 0x0807F000,
         "page_bytes": 2048,
     },
+    "qemu-ze-single": {
+        "base": 0x00000000,
+        "size": 0x40000,
+        "loader_size": 0x4000,
+        "slot_a": (0x00004000, 0x3B800),
+        "slot_b": None,
+        "ram_end": 0x2000F800,
+        "metadata": 0x0003F800,
+        "page_bytes": PAGE_BYTES,
+    },
 }
 
 
@@ -183,6 +193,46 @@ def image_trailer(base, image, version):
     return header + struct.pack("<I", zlib.crc32(header))
 
 
+def build_serial_update(slot_a, version=1):
+    """Compact ZE serial container: the checked trailer followed by its payload."""
+    layout = LAYOUTS["stm32f103ze"]
+    base, size = layout["slot_a"]
+    payload = read_elf_image(slot_a, base, size - TRAILER_BYTES, layout["ram_end"])
+    return image_trailer(base, payload, version) + payload
+
+
+def read_serial_update(body):
+    """Validate the entire package and vector table before opening a serial port."""
+    layout = LAYOUTS["stm32f103ze"]
+    base, capacity = layout["slot_a"]
+    if len(body) < TRAILER_BYTES + 8:
+        raise ValueError("Truncated serial update")
+    header, payload = body[:TRAILER_BYTES], body[TRAILER_BYTES:]
+    magic, fmt, address, length, checksum, _, reserved, header_crc = struct.unpack(
+        "<4sIIIIIII", header
+    )
+    if (
+        magic != b"GNBI"
+        or fmt != 1
+        or reserved != 0
+        or address != base
+        or not 8 <= length <= capacity - TRAILER_BYTES
+        or length != len(payload)
+        or header_crc != zlib.crc32(header[:-4])
+        or checksum != zlib.crc32(payload)
+    ):
+        raise ValueError("Invalid ZE serial update header, size or checksum")
+    stack, reset = struct.unpack_from("<II", payload)
+    if (
+        not 0x20000000 < stack <= layout["ram_end"]
+        or stack & 7
+        or not reset & 1
+        or not base + 8 <= reset & ~1 < base + length
+    ):
+        raise ValueError("Invalid ZE serial update vector table")
+    return header, payload
+
+
 def journal_record(active_crc, trial_crc=None, sequence=0):
     record = bytearray(TRAILER_BYTES)
     record[:4] = b"GNBJ"
@@ -222,7 +272,7 @@ def build_image(platform, loader, slot_a, slot_b=None, trial_b=False, version_a=
     boot = read_elf_image(loader, base, layout["loader_size"], layout["ram_end"])
     # The C8 and ZE loaders start at the same Flash address. Detect an
     # accidentally reused C8 loader by its vector table's initial MSP.
-    if platform != "qemu" and struct.unpack_from("<I", boot)[0] != layout["ram_end"]:
+    if not platform.startswith("qemu") and struct.unpack_from("<I", boot)[0] != layout["ram_end"]:
         ram_kib = (layout["ram_end"] - 0x20000000) // 1024
         raise ValueError(f"{platform.upper()} loader must use the {ram_kib} KiB SRAM layout")
     output[: len(boot)] = boot

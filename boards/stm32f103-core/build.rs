@@ -3,12 +3,14 @@ use std::{env, fs, path::PathBuf};
 fn main() {
     let qemu = env::var_os("CARGO_FEATURE_QEMU").is_some();
     let loader = env::var_os("CARGO_FEATURE_BOOTLOADER").is_some();
+    let single = env::var_os("CARGO_FEATURE_QEMU_SINGLE").is_some();
     // Keep the trailer out of the application. LM3S uses retained SRAM for its
     // journal, whereas the ZET6 reserves the last two 2-KiB internal Flash pages.
     let (origin, flash, ram) = match (qemu, loader) {
         (false, false) => (0x0800_0000, 0x80000, 0x10000),
         (false, true) => (0x0800_4000, 0x7b000 - 32, 0x10000),
         (true, false) => (0, 0x40000, 0x10000),
+        (true, true) if single => (0x4000, 0x3b800 - 32, 0xf800),
         (true, true) => (0x4000, 0x1c000 - 32, 0xf800),
     };
     let memory = format!(

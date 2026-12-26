@@ -45,6 +45,11 @@ mod rx_queue;
     feature = "high",
     any(test, all(target_arch = "arm", not(feature = "qemu")))
 ))]
+pub mod sdio;
+#[cfg(all(
+    feature = "high",
+    any(test, all(target_arch = "arm", not(feature = "qemu")))
+))]
 pub mod sram;
 #[cfg(all(
     feature = "high",

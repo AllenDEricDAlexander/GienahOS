@@ -1,5 +1,7 @@
 mod arch;
 mod image;
+#[cfg(all(not(feature = "qemu"), feature = "stm32f103ze"))]
+mod serial_recovery;
 mod storage;
 mod watchdog;
 
@@ -13,6 +15,8 @@ use storage::{JournalPageError, PageStorage};
 use watchdog::{allow_confirmed_watchdog_service, arm_trial_watchdog};
 
 pub use arch::{jump, reset};
+#[cfg(all(not(feature = "qemu"), feature = "stm32f103ze"))]
+pub use serial_recovery::serial_recovery;
 pub use watchdog::service_watchdog;
 
 fn map_journal_error(error: JournalError<JournalPageError>) -> BootError {

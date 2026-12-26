@@ -15,6 +15,7 @@ CASES = {
     "arm-core": (ARM, "core"),
     "stm32-core": (STM32_CORE, "core"),
     "stm32-files": (STM32_CORE, "files"),
+    "stm32-panel": (STM32_CORE, "panel"),
     "files": (ESP, "files"),
     "lab": (ESP, "lab"),
 }
@@ -54,6 +55,32 @@ def exercise(s, profile):
             if (i + 1) % 10 == 0:
                 s.cmd("sys", "expired=false")
         summary.update(rounds=100, bytes_per_file=len(payload))
+    elif profile == "panel":
+        # Fill every file slot, then wrap both simulated 4 KiB log sectors.
+        s.cmd("fs info", "max_files=16 max_bytes=232")
+        for i in range(16):
+            s.cmd(f"fs write /f{i} record{i}", "(Flash)")
+        s.cmd("fs write /extra overflow", "NoSpace")
+        s.cmd("fs append /f0 " + "a" * 100, "Wrote 100 B")
+        s.cmd("fs append /f0 " + "b" * 100, "Wrote 100 B")
+        s.cmd("fs append /f0 " + "c" * 25, "Wrote 25 B")
+        s.cmd("fs append /f0 X", "NoSpace")
+        for seq in range(1, 101):
+            s.cmd(f"board log add event-{seq}", f"Logged #{seq}")
+            if seq in (32, 64, 65, 96, 97, 100):
+                oldest = max(1, 1 + ((seq - 1) // 32 - 1) * 32)
+                text = s.cmd("board log tail 64", f"Log entries={seq + 1 - oldest}")
+                entries = re.findall(r"^#(\d+) event-(\d+)$", text, re.MULTILINE)
+                check(entries == [(str(n), str(n)) for n in range(seq, oldest - 1, -1)], text)
+                s.cmd("sys", "expired=false")
+        s.cmd("fs unmount", "Unmounted")
+        s.cmd("fs mount", "Mounted Flash")
+        s.cmd("fs info", "sequence=Some(19)", "dirty=false")
+        s.cmd("fs cat /f0", "\nrecord0" + "a" * 100 + "b" * 100 + "c" * 25 + "\n")
+        for i in range(1, 16):
+            s.cmd(f"fs cat /f{i}", f"\nrecord{i}\n")
+        s.cmd("board lcd", "view=monitor")
+        summary.update(rounds=100, file_slots=16, largest_file=232, journal_wraps=2)
     elif profile == "lab":
         s.cmd("sim-iot web-flow", "login=200 pwd=200 mqtt_cfg=200 dash=200")
         s.until("iot status", r"MQTT +: connected=true")

@@ -29,7 +29,12 @@ pub fn init() {
     shell::register_command("boot", "Show boot slot and trial state", status)
         .expect("boot command");
 
-    // Physical F103C8 has only slot A. It never enters the dual-slot trial path.
+    // A single-slot QEMU board cannot start a trial. Keep its RAM available
+    // for the simulated NOR instead of linking the unused trial task stack.
+    #[cfg(all(target_arch = "arm", feature = "qemu"))]
+    if boot::SLOT_B.is_none() {
+        return;
+    }
     #[cfg(feature = "qemu")]
     if state.trial.is_some() {
         // This one-shot stack is not taken from the steady-state task heap.

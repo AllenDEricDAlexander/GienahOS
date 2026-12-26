@@ -1,4 +1,4 @@
-//! A mode-0 peer for the W25Q128/GD25Q128 driver. Only the two file sectors are
+//! A mode-0 peer for the W25Q128/GD25Q128 driver. Only the configured final sectors are
 //! backed by RAM. The model has no write latency and resets with the emulator.
 
 use core::sync::atomic::{AtomicU8, Ordering};
@@ -22,7 +22,7 @@ impl OutputPin for ChipSelect {
 }
 
 pub struct NorSpi {
-    memory: &'static mut [u8; 8192],
+    memory: &'static mut [u8],
     jedec: [u8; 3],
     write_enabled: bool,
     opcode: u8,
@@ -30,11 +30,11 @@ pub struct NorSpi {
 }
 
 impl NorSpi {
-    pub fn new(memory: &'static mut [u8; 8192]) -> Self {
+    pub fn new(memory: &'static mut [u8]) -> Self {
         Self::with_jedec(memory, [0xef, 0x40, 0x18])
     }
 
-    pub fn with_jedec(memory: &'static mut [u8; 8192], jedec: [u8; 3]) -> Self {
+    pub fn with_jedec(memory: &'static mut [u8], jedec: [u8; 3]) -> Self {
         memory.fill(0xff);
         Self {
             memory,
@@ -56,13 +56,21 @@ impl SpiBus for NorSpi {
                     [0x06] => self.write_enabled = true,
                     [0x04] => self.write_enabled = false,
                     [0x05 | 0x9f] => {}
-                    [0x03 | 0x02 | 0x20, 0xff, hi, lo] if *hi >= 0xe0 => {
-                        self.offset = u16::from_be_bytes([hi - 0xe0, *lo]) as usize;
+                    [0x03 | 0x02 | 0x20, 0xff, hi, lo] => {
+                        let end_distance = 65536 - usize::from(u16::from_be_bytes([*hi, *lo]));
+                        self.offset = self
+                            .memory
+                            .len()
+                            .checked_sub(end_distance)
+                            .ok_or(HalError::InvalidChannel)?;
                         if self.opcode == 0x20 {
                             if !self.write_enabled || self.offset % 4096 != 0 {
                                 return Err(HalError::ProtocolError);
                             }
-                            self.memory[self.offset..self.offset + 4096].fill(0xff);
+                            self.memory
+                                .get_mut(self.offset..self.offset + 4096)
+                                .ok_or(HalError::InvalidChannel)?
+                                .fill(0xff);
                             self.write_enabled = false;
                         }
                     }
@@ -73,7 +81,13 @@ impl SpiBus for NorSpi {
                 if self.offset % 256 + bytes.len() > 256 {
                     return Err(HalError::ProtocolError);
                 }
-                for (to, &byte) in self.memory[self.offset..].iter_mut().zip(bytes) {
+                for (to, &byte) in self
+                    .memory
+                    .get_mut(self.offset..self.offset + bytes.len())
+                    .ok_or(HalError::InvalidChannel)?
+                    .iter_mut()
+                    .zip(bytes)
+                {
                     *to &= byte;
                 }
                 self.write_enabled = false;

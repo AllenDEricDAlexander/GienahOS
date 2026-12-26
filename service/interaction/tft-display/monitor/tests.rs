@@ -663,3 +663,123 @@ fn touch_follows_completed_layout_even_after_rejected_transfer() {
     assert!(m.accepts_touch(Page::Clock, Some(0)));
     assert!(!m.accepts_touch(Page::Clock, Some(1)));
 }
+
+#[test]
+fn external_render_tile_matches_internal_and_retries_partial_transfer() {
+    use gienah_os_core::memory::external::ExternalRam;
+    use std::{
+        boxed::Box,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
+    struct Ram {
+        words: Vec<u16>,
+        leased: &'static AtomicBool,
+    }
+
+    impl ExternalRam for Ram {
+        fn words(&self) -> usize {
+            self.words.len()
+        }
+
+        fn with_words(
+            &mut self,
+            offset: usize,
+            count: usize,
+            access: &mut dyn FnMut(&mut [u16]),
+        ) -> Result<(), HalError> {
+            assert!(!self.leased.swap(true, Ordering::SeqCst));
+            access(&mut self.words[offset..offset + count]);
+            self.leased.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct ExclusiveLcd {
+        inner: Mock,
+        leased: &'static AtomicBool,
+        fail_after_one: bool,
+    }
+
+    impl Panel for ExclusiveLcd {
+        fn show(
+            &mut self,
+            _: u8,
+            _: impl FnOnce(&mut dyn FnMut(u16, u16)),
+        ) -> Result<(), HalError> {
+            unreachable!()
+        }
+        fn update(&mut self, draw: impl FnOnce(&mut crate::tft::Blit<'_>)) -> Result<(), HalError> {
+            assert!(!self.leased.load(Ordering::SeqCst));
+            if self.fail_after_one && self.inner.calls == 1 {
+                self.fail_after_one = false;
+                return Err(HalError::Busy);
+            }
+            self.inner.update(draw)
+        }
+        fn backlight(&mut self, _: bool) {}
+    }
+
+    let make_lcd = || Mock {
+        pixels: vec![0; 480 * 320],
+        writes: 0,
+        calls: 0,
+        fail: false,
+    };
+    let leased = Box::leak(Box::new(AtomicBool::new(false)));
+    let pool = Box::leak(Box::new(Pool::new()));
+    let mut external = Monitor::new(BOARD, || FIXTURE);
+    assert_eq!(
+        external.enable_external_tile(pool),
+        Err(HalError::NotAttached)
+    );
+    assert_eq!(external.buffer_kind(), "internal");
+
+    let driver = Box::leak(Box::new(Ram {
+        words: vec![0xffff; EXTERNAL_TILE_PIXELS * 2],
+        leased,
+    }));
+    pool.attach(driver).unwrap();
+    external.enable_external_tile(pool).unwrap();
+    assert_eq!(external.buffer_kind(), "external");
+    assert_eq!(pool.stats().unwrap().used_bytes, EXTERNAL_TILE_PIXELS * 2);
+
+    let mut lcd = ExclusiveLcd {
+        inner: make_lcd(),
+        leased,
+        fail_after_one: true,
+    };
+    let mut safe = Monitor::new(BOARD, || FIXTURE);
+    let mut expected = make_lcd();
+    let mut ext_anim = effects::Animation::default();
+    let mut safe_anim = effects::Animation::default();
+    assert_eq!(
+        external.batch(&mut lcd, 0, CONFIG, &mut ext_anim),
+        Err(HalError::Busy)
+    );
+    assert_eq!(lcd.inner.calls, 1);
+    assert_eq!(external.frames, 0);
+    assert!(!leased.load(Ordering::SeqCst));
+
+    for time in [
+        0,
+        CONSOLE_MS,
+        CONSOLE_MS + 40,
+        CONSOLE_MS + 80,
+        CONSOLE_MS + 40 + SPLASH_MS,
+    ] {
+        expected.draw(&mut safe, &mut safe_anim, time);
+        lcd.inner.calls = 0;
+        lcd.inner.writes = 0;
+        while external
+            .batch(&mut lcd, time, CONFIG, &mut ext_anim)
+            .unwrap()
+        {
+            assert!(lcd.inner.calls < 80);
+        }
+        assert_eq!(&lcd.inner.pixels, &expected.pixels);
+    }
+    assert_eq!(external.view, View::Live);
+    external.release_external_tile();
+    assert_eq!(pool.stats().unwrap().used_bytes, 0);
+}

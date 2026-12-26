@@ -1,4 +1,4 @@
-//! W25Q128 and GD25Q128 3.3 V SPI NOR, with two optional writable file sectors.
+//! W25Q128 and GD25Q128 3.3 V SPI NOR, with opt-in file and diagnostic partitions.
 //!
 //! Uses the common 24-bit SPI instructions (mode 0). The board must
 //! supply a dedicated chip select and a bus running at no more than 18 MHz.
@@ -32,6 +32,7 @@ pub struct SpiNor128<S, C> {
     cs: C,
     jedec: Option<[u8; 3]>,
     files_enabled: bool,
+    log_start: u32,
 }
 
 pub type W25q128<S, C> = SpiNor128<S, C>;
@@ -44,6 +45,7 @@ impl<S: SpiBus, C: OutputPin> SpiNor128<S, C> {
             cs,
             jedec: None,
             files_enabled: false,
+            log_start: FILE_A,
         }
     }
 
@@ -84,6 +86,16 @@ impl<S: SpiBus, C: OutputPin> SpiNor128<S, C> {
     /// settings are left intact. The rest of the chip remains read-only.
     pub fn enable_files(&mut self) {
         self.files_enabled = true;
+    }
+
+    /// Reserve the sectors immediately before the snapshots for a log.
+    /// The board must explicitly select this layout. No automatic formatting.
+    pub fn enable_log(&mut self, sectors: u8) -> Result<(), HalError> {
+        if !self.files_enabled || !(2..=16).contains(&sectors) {
+            return Err(HalError::InvalidChannel);
+        }
+        self.log_start = FILE_A - u32::from(sectors) * SECTOR_BYTES;
+        Ok(())
     }
 
     fn transaction<T>(
@@ -132,7 +144,10 @@ impl<S: SpiBus, C: OutputPin> SpiNor128<S, C> {
 
     fn check_writable(&self, offset: u32, len: usize) -> Result<(), HalError> {
         self.check_range(offset, len)?;
-        if !self.files_enabled || offset < FILE_A {
+        if !self.files_enabled
+            || offset < self.log_start
+            || (offset < FILE_A && len > (FILE_A - offset) as usize)
+        {
             return Err(HalError::Unsupported);
         }
         Ok(())
@@ -208,6 +223,11 @@ impl<S: SpiBus, C: OutputPin> FlashStorage for SpiNor128<S, C> {
 
     fn file_sectors(&self) -> Option<(u32, u32)> {
         (self.model().is_some() && self.files_enabled).then_some((FILE_A, FILE_B))
+    }
+
+    fn log_region(&self) -> Option<(u32, u32)> {
+        (self.model().is_some() && self.log_start < FILE_A)
+            .then_some((self.log_start, FILE_A - self.log_start))
     }
 
     fn read(&mut self, offset: u32, data: &mut [u8]) -> Result<(), HalError> {
@@ -443,6 +463,26 @@ mod tests {
         let flash = W25q128::new(FakeSpi(state.clone()), FakeCs(state.clone()));
         assert!(state.borrow().cs_high);
         (flash, state)
+    }
+
+    #[test]
+    fn log_requires_board_opt_in_and_cannot_cross_into_snapshots() {
+        let (mut flash, state) = device();
+        state.borrow_mut().id = GIGADEVICE;
+        flash.probe().unwrap();
+        assert!(flash.enable_log(16).is_err());
+        flash.enable_files();
+        assert_eq!(flash.log_region(), None);
+        for n in [0, 1, 17, 255] {
+            assert!(flash.enable_log(n).is_err());
+        }
+        flash.enable_log(16).unwrap();
+        assert_eq!(flash.log_region(), Some((0xfee000, 65536)));
+        assert_eq!(flash.file_sectors(), Some((FILE_A, FILE_B)));
+        assert_eq!(flash.write(0xfedfff, &[1]), Err(HalError::Unsupported));
+        assert_eq!(flash.write(FILE_A - 1, &[1, 2]), Err(HalError::Unsupported));
+        assert_eq!(flash.erase_sector(0xfed000), Err(HalError::Unsupported));
+        assert_eq!(state.borrow().write_enables, 0);
     }
 
     #[test]

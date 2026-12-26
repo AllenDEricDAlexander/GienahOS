@@ -2,9 +2,13 @@
 //! decisions common to the actual board and the Cortex-M3 simulation.
 
 #[cfg(all(feature = "panel", not(feature = "qemu")))]
+mod extmem;
+#[cfg(all(feature = "panel", not(feature = "qemu")))]
 mod inputs;
 #[cfg(feature = "panel")]
 pub mod panel;
+#[cfg(all(feature = "panel", not(feature = "qemu")))]
+mod tf;
 
 #[cfg_attr(feature = "qemu", path = "bsp/qemu.rs")]
 #[cfg_attr(not(feature = "qemu"), path = "bsp/hardware.rs")]
@@ -101,6 +105,10 @@ fn register_flash<S: SpiBus + Send, C: OutputPin + Send>(
     let name = flash.driver_name();
     #[cfg(feature = "flash-fs")]
     flash.enable_files();
+    #[cfg(all(feature = "panel", feature = "flash-fs"))]
+    flash
+        .enable_log(if cfg!(feature = "qemu") { 2 } else { 16 })
+        .expect("log partition");
     match device::register_flash_named("flash0", flash) {
         Ok(_) => FlashStatus::Online(name, id),
         Err(e) => FlashStatus::Offline(e, Some(id)),
@@ -164,7 +172,11 @@ pub fn init() -> Board {
     #[cfg(feature = "shell")]
     gienah_os::shell::register_command(
         "board",
-        if cfg!(any(feature = "demo", feature = "panel")) {
+        if cfg!(all(feature = "panel", feature = "flash-fs")) {
+            "Keys | led1 on/off | eeprom <0..255> | lcd | sram [check] | log [snapshot | add TEXT | tail N]"
+        } else if cfg!(feature = "panel") {
+            "Keys | led1 on/off | eeprom <0..255> | lcd | sram [check]"
+        } else if cfg!(feature = "demo") {
             "Keys | led1 on/off | eeprom <0..255> | lcd | sram (sample and restore)"
         } else {
             "Keys | led1 on/off | eeprom <0..255> | lcd"
@@ -217,6 +229,16 @@ pub fn show_banner(
     if let Some(stack) = stack {
         use tft::monitor::Monitor;
         let view = cortex_m::singleton!(: Monitor = Monitor::new(info, panel::live)).unwrap();
+        #[cfg(not(feature = "qemu"))]
+        match extmem::status()
+            .and_then(|()| view.enable_external_tile(&gienah_os::memory::external::EXTERNAL_RAM))
+        {
+            Ok(()) => kinfo!("FSMC NE3 SRAM 1MiB | application pool | TFT external tile"),
+            Err(error) => kwarn!(
+                "External TFT tile unavailable: {:?}; using internal RAM",
+                error
+            ),
+        }
         return DISPLAY.attach_monitor(panel, config, stack, view);
     }
     DISPLAY.attach(panel, config, stack)
@@ -224,6 +246,52 @@ pub fn show_banner(
 
 #[cfg(feature = "shell")]
 fn command(args: &str, out: &mut dyn core::fmt::Write) {
+    #[cfg(all(feature = "panel", feature = "flash-fs"))]
+    if args == "log" || args.starts_with("log ") {
+        use gienah_os::fs::journal;
+        let result = if args == "log snapshot" || args.starts_with("log add ") {
+            let record = if let Some(text) = args.strip_prefix("log add ") {
+                journal::append(text)
+            } else {
+                let state = panel::live();
+                journal::append_fmt(format_args!(
+                    "tick={} mode={} light={:?} imu_centi_c={:?} heap={} tasks={}",
+                    tick_count(),
+                    state.mode,
+                    state.light,
+                    state.motion.map(|m| m.temp_centi_c),
+                    state.heap_used,
+                    state.tasks
+                ))
+            };
+            record.map(|seq| {
+                let _ = writeln!(out, "Logged #{seq}");
+            })
+        } else if args == "log" || args.starts_with("log tail ") {
+            let count = if args == "log" {
+                Some(8)
+            } else {
+                args[9..].trim().parse::<u32>().ok()
+            };
+            let Some(n @ 1..=512) = count else {
+                let _ = writeln!(out, "Usage: board log tail 1..512");
+                return;
+            };
+            journal::tail(n, |seq, text| {
+                let _ = writeln!(out, "#{seq} {text}");
+            })
+            .map(|n| {
+                let _ = writeln!(out, "Log entries={n}");
+            })
+        } else {
+            let _ = writeln!(out, "Usage: board log [snapshot | add TEXT | tail COUNT]");
+            return;
+        };
+        if let Err(e) = result {
+            let _ = writeln!(out, "Log error: {e:?}");
+        }
+        return;
+    }
     if args == "lcd" || args.starts_with("lcd ") {
         #[cfg(feature = "tft-display")]
         DISPLAY.command(args[3..].trim(), out);
@@ -233,8 +301,16 @@ fn command(args: &str, out: &mut dyn core::fmt::Write) {
         let _ = writeln!(out, "TFT service disabled");
         return;
     }
-    #[cfg(any(feature = "demo", feature = "panel"))]
-    if args == "sram" {
+    #[cfg(all(feature = "panel", not(feature = "qemu")))]
+    if args == "sram" || args.starts_with("sram ") {
+        extmem::command(args[4..].trim(), out);
+        return;
+    }
+    #[cfg(any(
+        all(feature = "demo", not(feature = "panel")),
+        all(feature = "panel", feature = "qemu")
+    ))]
+    if args == "sram" || (cfg!(all(feature = "panel", feature = "qemu")) && args == "sram check") {
         #[cfg(not(feature = "qemu"))]
         let result = platform::sample_sram();
         #[cfg(feature = "qemu")]

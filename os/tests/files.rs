@@ -3,7 +3,11 @@
 use gienah_os::fs::{Error, Mode, Volume, FILES, FILE_BYTES, NAME_BYTES};
 use gienah_os::hal::{FlashStorage, HalError};
 
-const SECTOR: usize = 512;
+const SECTOR: usize = if cfg!(feature = "large-files") {
+    4096
+} else {
+    512
+};
 const START: usize = 4 * SECTOR;
 // Header, fixed records, and the durable intent marker.
 const PROGRAM_BYTES: usize = 16 + FILES * (4 + NAME_BYTES + FILE_BYTES) + 8;
@@ -38,13 +42,13 @@ impl FlashStorage for Flash {
         self.bytes.len() as u32
     }
     fn config_sector_offsets(&self) -> (u32, u32) {
-        (512, 1024)
+        (SECTOR as u32, 2 * SECTOR as u32)
     }
     fn ota_region(&self) -> (u32, u32) {
-        (1536, 512)
+        (3 * SECTOR as u32, SECTOR as u32)
     }
     fn file_sectors(&self) -> Option<(u32, u32)> {
-        Some((2048, 2560))
+        Some((START as u32, (START + SECTOR) as u32))
     }
 
     fn read(&mut self, at: u32, dst: &mut [u8]) -> Result<(), HalError> {
@@ -315,4 +319,98 @@ fn failed_writes_cannot_replace_unreadable_media() {
     let original = media.bytes;
     assert_eq!(fs.sync_flash(&mut media), Err(Error::Corrupt));
     assert_eq!(media.bytes, original);
+}
+
+#[test]
+fn replacing_identical_contents_and_rejected_appends_do_not_dirty_flash() {
+    let mut flash = Flash::blank();
+    let mut fs = Volume::new();
+    fs.mount_flash(&mut flash).unwrap();
+    fs.put("/state", b"abc", false).unwrap();
+    fs.put("/state", b"def", true).unwrap();
+    fs.sync_flash(&mut flash).unwrap();
+    let committed = flash.bytes;
+    fs.put("/state", b"abcdef", false).unwrap();
+    assert_eq!(
+        fs.put("/state", &[0; FILE_BYTES], true),
+        Err(Error::NoSpace)
+    );
+    assert_eq!(
+        fs.put("/missing", &[0; FILE_BYTES + 1], false),
+        Err(Error::NoSpace)
+    );
+    assert_eq!(fs.open("/missing", Mode::Read), Err(Error::NotFound));
+    assert!(!fs.is_dirty());
+    fs.sync_flash(&mut flash).unwrap();
+    assert_eq!(flash.bytes, committed);
+    assert_eq!(load(&mut flash), b"abcdef");
+    fs.put("/state", b"x", false).unwrap();
+    fs.sync_flash(&mut flash).unwrap();
+    assert_eq!(load(&mut flash), b"x");
+}
+
+#[test]
+fn each_file_can_reach_capacity_and_survive_a_fresh_mount() {
+    let mut media = Flash::blank();
+    let mut fs = Volume::new();
+    fs.mount_flash(&mut media).unwrap();
+    for i in 0..FILES {
+        fs.put(&format!("/f{i}"), &[i as u8; FILE_BYTES], false)
+            .unwrap();
+    }
+    assert_eq!(fs.put("/extra", b"full", false), Err(Error::NoSpace));
+    fs.sync_flash(&mut media).unwrap();
+    let mut restored = Volume::new();
+    restored.mount_flash(&mut media).unwrap();
+    for i in 0..FILES {
+        let h = restored.open(&format!("/f{i}"), Mode::Read).unwrap();
+        let mut out = [0; FILE_BYTES];
+        assert_eq!(restored.read(h, &mut out), Ok(FILE_BYTES));
+        assert_eq!(out, [i as u8; FILE_BYTES]);
+        restored.close(h).unwrap();
+    }
+}
+
+#[cfg(feature = "large-files")]
+#[test]
+fn upgrade_only_after_a_real_write_and_retain_legacy_fallback() {
+    let mut nor = Flash::blank();
+    let old = &mut nor.bytes[START..];
+    old[..480].fill(0);
+    old[..4].copy_from_slice(b"GNF1");
+    old[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+    old[8..12].copy_from_slice(&464u32.to_le_bytes());
+    for (i, entry) in old[16..480].chunks_exact_mut(116).enumerate() {
+        entry[0] = 1;
+        entry[1] = 96;
+        entry[4] = b'a' + i as u8;
+        entry[20..].fill(i as u8 + 1);
+    }
+    // CRC of the v1 header and four full legacy records, computed by zlib.
+    old[12..16].copy_from_slice(&0x5f786e64u32.to_le_bytes());
+    let prior = nor.bytes;
+    let mut fs = Volume::new();
+    fs.mount_flash(&mut nor).unwrap();
+    for (i, path) in ["/a", "/b", "/c", "/d"].iter().enumerate() {
+        let h = fs.open(path, Mode::Read).unwrap();
+        let mut buf = [0; 96];
+        assert_eq!(fs.read(h, &mut buf), Ok(96));
+        assert_eq!(buf, [i as u8 + 1; 96]);
+        fs.close(h).unwrap();
+    }
+    fs.sync_flash(&mut nor).unwrap();
+    assert_eq!(nor.bytes, prior);
+    fs.put("/large", &[3; 232], false).unwrap();
+    fs.sync_flash(&mut nor).unwrap();
+    assert_eq!(&nor.bytes[..START + SECTOR], &prior[..START + SECTOR]);
+    assert_eq!(&nor.bytes[START + SECTOR..START + SECTOR + 4], b"GNF2");
+    fs.unmount().unwrap();
+    fs.mount_flash(&mut nor).unwrap();
+    let h = fs.open("/large", Mode::Read).unwrap();
+    fs.close(h).unwrap();
+    fs.unmount().unwrap();
+    nor.bytes[START + SECTOR + 44] ^= 1;
+    fs.mount_flash(&mut nor).unwrap();
+    assert_eq!(fs.open("/large", Mode::Read), Err(Error::NotFound));
+    assert!(fs.open("/d", Mode::Read).is_ok());
 }

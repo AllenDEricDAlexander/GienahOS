@@ -4,7 +4,7 @@ use gienah_os_core::fs::*;
 pub fn register_shell() -> Result<(), gienah_kernel::KernelError> {
     crate::shell::register_command(
         "fs",
-        "info | ls | cat /file | write /file text | rm /file | sync | mount | unmount",
+        "info | ls | cat /file | write|append /file text | rm /file | sync | mount | unmount",
         command,
     )
 }
@@ -14,15 +14,10 @@ fn command(args: &str, out: &mut dyn Write) {
     let rest = rest.trim_start();
     let result = with(|fs| {
         match op {
-            "write" => {
+            "write" | "append" => {
                 let (path, text) = rest.split_once(' ').ok_or(Error::BadPath)?;
-                if text.len() > FILE_BYTES {
-                    return Err(Error::NoSpace);
-                }
-                let h = fs.open(path, Mode::Truncate)?;
-                let result = fs.write(h, text.as_bytes());
-                fs.close(h)?;
-                let n = result?;
+                fs.put(path, text.as_bytes(), op == "append")?;
+                let n = text.len();
                 fs.sync()?;
                 let _ = writeln!(out, "Wrote {} B ({:?})", n, fs.medium().unwrap());
             }
@@ -63,18 +58,19 @@ fn command(args: &str, out: &mut dyn Write) {
                 if let Some(medium) = fs.medium() {
                     let _ = writeln!(
                         out,
-                        "FS {:?} dirty={} max_files={} max_bytes={}",
+                        "FS {:?} dirty={} max_files={} max_bytes={} sequence={:?}",
                         medium,
                         fs.is_dirty(),
                         FILES,
-                        FILE_BYTES
+                        FILE_BYTES,
+                        fs.sequence()
                     );
                 } else {
                     let _ = writeln!(out, "FS unmounted");
                 }
             }
             _ => {
-                let _ = writeln!(out, "fs info|ls|cat|write|rm|sync|mount|unmount");
+                let _ = writeln!(out, "fs info|ls|cat|write|append|rm|sync|mount|unmount");
             }
         }
         Ok(())

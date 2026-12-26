@@ -27,6 +27,7 @@ pub struct Layout {
     pub config: [Region; 2],
     pub ota: Region,
     pub files: Option<[Region; 2]>,
+    pub log: Option<Region>,
 }
 
 impl Layout {
@@ -63,6 +64,7 @@ impl Layout {
             },
             ota: Region { start, len },
             files: flash.file_sectors().map(pair),
+            log: flash.log_region().map(|(start, len)| Region { start, len }),
         };
         if capacity == 0 || sector == 0 || capacity % sector != 0 {
             return Err(HalError::InvalidChannel);
@@ -73,6 +75,7 @@ impl Layout {
                 .chain(core::iter::once(&map.ota))
                 .filter(|_| !data_only)
                 .chain(map.files.iter().flatten())
+                .chain(map.log.iter())
         };
         for (i, p) in areas().enumerate() {
             let end = p.start.checked_add(p.len).ok_or(HalError::InvalidChannel)?;
@@ -96,6 +99,8 @@ enum Area {
     Ota,
     #[cfg(feature = "fs")]
     Files,
+    #[cfg(feature = "fs")]
+    Log,
 }
 
 struct ScopedFlash<'a> {
@@ -110,6 +115,8 @@ impl ScopedFlash<'_> {
         let valid = match self.area {
             Area::Config => self.map.config.iter().any(|p| p.contains(at, len)),
             Area::Ota => self.map.ota.contains(at, len),
+            #[cfg(feature = "fs")]
+            Area::Log => self.map.log.is_some_and(|p| p.contains(at, len)),
             #[cfg(feature = "fs")]
             Area::Files => self.map.files.iter().flatten().any(|p| p.contains(at, len)),
         };
@@ -139,6 +146,9 @@ impl FlashStorage for ScopedFlash<'_> {
     }
     fn file_sectors(&self) -> Option<(u32, u32)> {
         self.map.files.map(|r| (r[0].start, r[1].start))
+    }
+    fn log_region(&self) -> Option<(u32, u32)> {
+        self.map.log.map(|r| (r.start, r.len))
     }
     fn erase_sector(&mut self, at: u32) -> Result<(), HalError> {
         if at % self.map.sector != 0 {
@@ -193,6 +203,13 @@ pub fn with_file_flash<T>(
     access(Area::Files, f)
 }
 
+#[cfg(feature = "fs")]
+pub(crate) fn with_log_flash<T>(
+    f: impl FnOnce(&mut dyn FlashStorage) -> Result<T, HalError>,
+) -> Result<T, HalError> {
+    access(Area::Log, f)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,6 +218,7 @@ mod tests {
         config: (u32, u32),
         ota: (u32, u32),
         touched: usize,
+        log: Option<(u32, u32)>,
     }
 
     impl FlashStorage for Flash {
@@ -219,6 +237,9 @@ mod tests {
         fn file_sectors(&self) -> Option<(u32, u32)> {
             Some((0x6000, 0x7000))
         }
+        fn log_region(&self) -> Option<(u32, u32)> {
+            self.log
+        }
         fn read(&mut self, _: u32, _: &mut [u8]) -> Result<(), HalError> {
             panic!()
         }
@@ -232,11 +253,49 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "fs")]
+    #[test]
+    fn journal_is_disjoint_and_restricted_to_assigned_sectors() {
+        let mut flash = Flash {
+            config: (0x1000, 0x2000),
+            ota: (0x3000, 0x1000),
+            log: None,
+            touched: 0,
+        };
+        for bad in [
+            (0x1000, 0x1000),
+            (0x3000, 0x1000),
+            (0x4001, 0x1000),
+            (0x5000, 0x2000),
+            (0x8000, 0x1000),
+            (0xffff_f000, 0x2000),
+        ] {
+            flash.log = Some(bad);
+            assert!(Layout::inspect(&flash).is_err());
+        }
+        flash.log = Some((0x4000, 0x2000));
+        let map = Layout::inspect(&flash).unwrap();
+        let mut scoped = ScopedFlash {
+            raw: &mut flash,
+            map,
+            area: Area::Log,
+        };
+        assert!(scoped.write(0x3fff, &[1, 2]).is_err());
+        assert!(scoped.write(0x5fff, &[1, 2]).is_err());
+        assert!(scoped.erase_sector(0x6000).is_err());
+        scoped.erase_sector(0x4000).unwrap();
+        scoped.write(0x5fff, &[1]).unwrap();
+        scoped.area = Area::Files;
+        assert!(scoped.erase_sector(0x5000).is_err());
+        assert_eq!(flash.touched, 2);
+    }
+
     #[test]
     fn data_only_nor_exposes_no_config_or_ota_bytes() {
         let mut flash = Flash {
             config: (0, 0),
             ota: (0, 0),
+            log: None,
             touched: 0,
         };
         let map = Layout::inspect(&flash).unwrap();
@@ -284,6 +343,7 @@ mod tests {
             assert!(Layout::inspect(&Flash {
                 config: (0x1000, 0x2000),
                 ota,
+                log: None,
                 touched: 0
             })
             .is_err());
@@ -295,6 +355,7 @@ mod tests {
         let mut flash = Flash {
             config: (0x1000, 0x2000),
             ota: (0x3000, 0x3000),
+            log: None,
             touched: 0,
         };
         let map = Layout::inspect(&flash).unwrap();

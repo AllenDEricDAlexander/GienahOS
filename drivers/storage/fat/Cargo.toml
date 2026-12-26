@@ -1,0 +1,9 @@
+[package]
+name = "gienah-fat"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Bounded FAT16/32 access on removable block devices"
+
+[dependencies]
+embedded-sdmmc = { version = "0.9", default-features = false }

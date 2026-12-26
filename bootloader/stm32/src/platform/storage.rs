@@ -91,7 +91,7 @@ impl JournalStorage for PageStorage {
 }
 
 #[cfg(not(feature = "qemu"))]
-mod stm32_flash {
+pub(super) mod stm32_flash {
     use super::JournalPageError;
     use core::ptr;
 

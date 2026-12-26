@@ -1,5 +1,8 @@
-//! Non-multiplexed 512K × 16 SRAM on FSMC NE3. Only probed on request.
-//! Normal boot, kernel stacks and the heap use internal SRAM exclusively.
+//! Non-multiplexed 512K × 16 SRAM on FSMC NE3. The board may probe it
+//! on request or initialize a volatile application-memory bank for the OS.
+//! Kernel stacks and the system heap stay in internal SRAM.
+
+pub const WORDS: usize = 512 * 1024;
 
 use gienah_hal::HalError;
 
@@ -56,30 +59,34 @@ mod hardware {
         }
     }
 
-    /// # Safety
-    /// Caller owns NE3, NBL0/1, NOE, NWE, A0..18 and D0..15. No other code
-    /// may access the SRAM, and all other chips on the bus must be deselected.
-    pub unsafe fn check_sram_ne3(fsmc: &mut pac::FSMC) -> Result<(), HalError> {
+    unsafe fn configure(fsmc: &mut pac::FSMC) -> Result<(), HalError> {
+        for port in [D, E, F, G] {
+            port.require_clock()?;
+        }
         let rcc = &*pac::RCC::ptr();
         rcc.ahbenr().modify(|_, w| w.fsmcen().set_bit());
         if rcc.ahbenr().read().fsmcen().bit_is_clear() {
             return Err(HalError::Unsupported);
         }
-        // Keep NE3 inactive until all the address and data pins are configured.
-        let _ = crate::Stm32GpioPin::into_push_pull_output(G, 10, true);
-        fsmc.bcr3().modify(|_, w| w.mbken().disabled());
-        for (port, pins) in [
-            (D, 0xff33u16), // D0..3/13..15, NOE, NWE, A16..18
-            (E, 0xff83),    // NBL0/1 and D4..12
-            (F, 0xf03f),    // A0..5, A6..9
-            (G, 0x043f),    // A10..15, NE3
-        ] {
-            for pin in 0..16 {
-                if pins & (1 << pin) != 0 {
-                    config_crl_crh(port, pin, 0b1011);
+        if fsmc.bcr4().read().mbken().bit_is_set() || fsmc.bcr3().read().mbken().bit_is_set() {
+            return Err(HalError::Busy);
+        }
+        // Keep NE3 inactive until all address and data pins are configured.
+        cortex_m::interrupt::free(|_| {
+            let _ = crate::Stm32GpioPin::into_push_pull_output(G, 10, true);
+            for (port, pins) in [
+                (D, 0xff33u16), // D0..3/13..15, NOE, NWE, A16..18
+                (E, 0xff83),    // NBL0/1 and D4..12
+                (F, 0xf03f),    // A0..5, A6..9
+                (G, 0x003f),    // A10..15
+            ] {
+                for pin in 0..16 {
+                    if pins & (1 << pin) != 0 {
+                        config_crl_crh(port, pin, 0b1011);
+                    }
                 }
             }
-        }
+        });
         // AN2784, asynchronous mode 1. At HCLK <= 72 MHz leave at least
         // 27 ns of address setup and 69 ns of data access per operation.
         fsmc.btr3().write(|w| w.bits(2 | (5 << 8) | (1 << 16)));
@@ -97,19 +104,90 @@ mod hardware {
                 .wren()
                 .enabled()
                 .mbken()
-                .enabled()
+                .disabled()
         });
-        cortex_m::asm::dsb();
-        let result = sample(&mut Bank3);
-        cortex_m::asm::dsb();
-        fsmc.bcr3().modify(|_, w| w.mbken().disabled());
-        let _ = crate::Stm32GpioPin::into_push_pull_output(G, 10, true);
-        result
+        Ok(())
+    }
+
+    /// Reserve NE3 for one synchronous memory transaction. Keep NE4
+    /// explicitly deselected throughout, just as during the original probe.
+    struct BankLease<'a>(&'a mut pac::FSMC);
+
+    impl<'a> BankLease<'a> {
+        unsafe fn open(fsmc: &'a mut pac::FSMC) -> Result<Self, HalError> {
+            if fsmc.bcr3().read().mbken().bit_is_set() || fsmc.bcr4().read().mbken().bit_is_set() {
+                return Err(HalError::Busy);
+            }
+            fsmc.bcr3().modify(|_, w| w.mbken().enabled());
+            cortex_m::asm::dsb();
+            cortex_m::interrupt::free(|_| config_crl_crh(G, 10, 0b1011));
+            cortex_m::asm::dsb();
+            Ok(Self(fsmc))
+        }
+    }
+
+    impl Drop for BankLease<'_> {
+        fn drop(&mut self) {
+            cortex_m::asm::dsb();
+            cortex_m::interrupt::free(|_| {
+                let _ = crate::Stm32GpioPin::into_push_pull_output(G, 10, true);
+            });
+            self.0.bcr3().modify(|_, w| w.mbken().disabled());
+            cortex_m::asm::dsb();
+        }
+    }
+
+    /// Probe 21 words and restore the original contents.
+    ///
+    /// # Safety
+    /// Caller owns NE3, NBL0/1, NOE, NWE, A0..18 and D0..15. No other code
+    /// may access the SRAM, and all other chips on the bus must be deselected.
+    pub unsafe fn check_sram_ne3(fsmc: &mut pac::FSMC) -> Result<(), HalError> {
+        configure(fsmc)?;
+        let _lease = BankLease::open(fsmc)?;
+        sample(&mut Bank3)
+    }
+
+    /// Initialize the validated bank as volatile OS memory at boot. Every
+    /// word receives a known value before any application can borrow it.
+    ///
+    /// # Safety
+    /// Same pin and bus ownership as `check_sram_ne3`. No existing SRAM
+    /// allocation or retained data may be in use.
+    pub unsafe fn initialize_sram_ne3(fsmc: &mut pac::FSMC) -> Result<(), HalError> {
+        check_sram_ne3(fsmc)?;
+        let _lease = BankLease::open(fsmc)?;
+        for word in 0..WORDS {
+            Bank3.write(word, 0);
+        }
+        Ok(())
+    }
+
+    /// Access a bounded word range while NE4 is disabled.
+    ///
+    /// # Safety
+    /// The bank must have been initialized at boot. The caller owns the
+    /// shared bus for the entire synchronous callback and must ensure
+    /// exclusive access to the requested SRAM range. The address/data pin
+    /// configuration must remain valid between transactions.
+    pub unsafe fn with_sram_ne3(
+        fsmc: &mut pac::FSMC,
+        offset: usize,
+        count: usize,
+        access: &mut dyn FnMut(&mut [u16]),
+    ) -> Result<(), HalError> {
+        if count == 0 || offset > WORDS || count > WORDS - offset {
+            return Err(HalError::InvalidChannel);
+        }
+        let _lease = BankLease::open(fsmc)?;
+        let words = core::slice::from_raw_parts_mut((BASE + offset * 2) as *mut u16, count);
+        access(words);
+        Ok(())
     }
 }
 
 #[cfg(all(target_arch = "arm", not(feature = "qemu")))]
-pub use hardware::check_sram_ne3;
+pub use hardware::{check_sram_ne3, initialize_sram_ne3, with_sram_ne3};
 
 #[cfg(test)]
 mod tests {

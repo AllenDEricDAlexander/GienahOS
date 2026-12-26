@@ -1,0 +1,24 @@
+# Optional factory bootloader and serial recovery for the Puzhong F103-Z400.
+[board]
+name = "stm32f103-core"
+
+[bootloader]
+enabled = true
+
+[kernel]
+max_tasks = 8
+max_timers = 4
+heap_bytes = 16384
+
+[os]
+filesystem = "flash"
+watchdog = true
+
+[drivers]
+enabled = ["ssd1306"]
+
+[app]
+name = "gienah-panel"
+
+[services]
+enabled = ["shell", "led-effect", "tft-display"]

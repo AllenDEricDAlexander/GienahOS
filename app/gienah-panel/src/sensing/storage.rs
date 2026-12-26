@@ -1,7 +1,8 @@
-//! Persistent MPU6050 and touchscreen calibration on the panel's 24C02.
+//! Persistent panel preferences, MPU6050 and touchscreen calibration on 24C02.
 //! Each format owns two disjoint 32-byte slots. The commit byte is written
 //! only after the complete versioned, checksummed record has been read back.
 
+use crate::peripherals::preferences::Preferences;
 use core::sync::atomic::{AtomicBool, Ordering};
 use gienah_os_core::{
     device::{self, DeviceHandle},
@@ -27,13 +28,17 @@ type TouchPoints = [(u16, u16); 4];
 enum Format {
     Motion,
     Touch,
+    Preferences,
 }
 
 impl Format {
     fn bases(self) -> [u8; 2] {
+        // 0xC0–0xFF is left intact for pre-existing board data. Keep the
+        // three supported record formats entirely within 0x00–0xBF.
         match self {
             Self::Motion => [0x80, 0xa0],
             Self::Touch => [0x40, 0x60],
+            Self::Preferences => [0x00, 0x20],
         }
     }
 
@@ -41,6 +46,7 @@ impl Format {
         match self {
             Self::Motion => *b"MPC1",
             Self::Touch => *b"TPC1",
+            Self::Preferences => *b"PCF1",
         }
     }
 
@@ -50,6 +56,7 @@ impl Format {
             Self::Touch => decode_points(payload)
                 .iter()
                 .all(|(x, y)| (16..=4080).contains(x) && (16..=4080).contains(y)),
+            Self::Preferences => Preferences::decode(payload).is_some(),
         }
     }
 }
@@ -148,7 +155,7 @@ fn erased(bytes: &[u8]) -> bool {
     bytes.iter().all(|&byte| byte == ERASED)
 }
 
-// IEEE CRC-32, covering magic/version, sequence and all calibration values.
+// IEEE CRC-32, covering magic/version, sequence and the entire payload.
 fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = u32::MAX;
     for &byte in bytes {
@@ -452,6 +459,16 @@ fn save_touch_to(media: &mut impl Media, points: TouchPoints) -> Result<(), HalE
     save_payload(media, Format::Touch, encode_points(points))
 }
 
+fn load_preferences_from(media: &mut impl Media) -> Result<Option<Preferences>, HalError> {
+    Ok(load_payload(media, Format::Preferences)?
+        .as_ref()
+        .and_then(Preferences::decode))
+}
+
+fn save_preferences_to(media: &mut impl Media, preferences: Preferences) -> Result<(), HalError> {
+    save_payload(media, Format::Preferences, preferences.encode())
+}
+
 /// Read either committed slot without writing any EEPROM bytes.
 pub(super) fn load(bus: DeviceHandle) -> Result<Option<Record>, HalError> {
     load_from(&mut Eeprom(bus))
@@ -477,8 +494,25 @@ pub(crate) fn save_touch(bus: DeviceHandle, points: [(u16, u16); 4]) -> Result<(
     save_touch_to(&mut Eeprom(bus), points)
 }
 
+/// Read settings without modifying any EEPROM data.
+pub(crate) fn load_preferences(bus: DeviceHandle) -> Result<Option<Preferences>, HalError> {
+    load_preferences_from(&mut Eeprom(bus))
+}
+
+/// Called only by the Shell. Share the same writer as both calibrations.
+#[inline(never)]
+pub(crate) fn save_preferences(
+    bus: DeviceHandle,
+    preferences: Preferences,
+) -> Result<(), HalError> {
+    let _writer = Writer::acquire()?;
+    save_preferences_to(&mut Eeprom(bus), preferences)
+}
+
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
     use super::*;
 
     const FIRST: Record = Record {
@@ -542,7 +576,7 @@ mod tests {
                 return Err(HalError::Timeout);
             }
             let offset = usize::from(offset);
-            assert!((0x40..0xc0).contains(&offset));
+            assert!(offset < 0xc0);
             self.writes += 1;
             if !self.write_protected {
                 self.bytes[offset] = value;
@@ -806,5 +840,229 @@ mod tests {
                 assert_eq!(&torn.bytes[0x80..], &original.bytes[0x80..]);
             }
         }
+    }
+
+    fn panel_preferences(theme: u8, brightness: u8) -> Preferences {
+        Preferences::decode(&[
+            theme, 4, brightness, 1, 0, 0, 1, 7, 30, 15, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff,
+        ])
+        .unwrap()
+    }
+
+    #[test]
+    fn settings_round_trip_without_wear_or_calibration_changes() {
+        let mut media = Mock::new();
+        // Preserve foreign board bytes and both generations of calibration.
+        media.bytes[0xc8] = 0x42;
+        media.bytes[0xff] = 0x19;
+        save_to(&mut media, FIRST).unwrap();
+        save_to(&mut media, SECOND).unwrap();
+        save_touch_to(&mut media, TOUCH_FIRST).unwrap();
+        let before = media.bytes;
+        let first = panel_preferences(2, 30);
+        let second = panel_preferences(1, 95);
+        assert_eq!(load_preferences_from(&mut media), Ok(None));
+        save_preferences_to(&mut media, first).unwrap();
+        assert_eq!(load_preferences_from(&mut media), Ok(Some(first)));
+        assert_eq!(&media.bytes[0..4], b"PCF1");
+        let writes = media.writes;
+        save_preferences_to(&mut media, first).unwrap();
+        assert_eq!(media.writes, writes);
+        save_preferences_to(&mut media, second).unwrap();
+        assert_eq!(load_preferences_from(&mut media), Ok(Some(second)));
+        assert_eq!(&media.bytes[0x20..0x24], b"PCF1");
+        media.bytes[0x2a] ^= 1;
+        assert_eq!(load_preferences_from(&mut media), Ok(Some(first)));
+        assert_eq!(&media.bytes[0x40..], &before[0x40..]);
+        assert_eq!(load_from(&mut media), Ok(Some(SECOND)));
+        assert_eq!(load_touch_from(&mut media), Ok(Some(TOUCH_FIRST)));
+    }
+
+    #[test]
+    fn settings_survive_each_interrupted_byte_program_and_reject_foreign_data() {
+        let first = panel_preferences(2, 30);
+        let second = panel_preferences(1, 95);
+        for existing in [0, 1, 2] {
+            let mut original = Mock::new();
+            if existing >= 1 {
+                save_preferences_to(&mut original, first).unwrap();
+            }
+            if existing >= 2 {
+                save_preferences_to(&mut original, second).unwrap();
+            }
+            let previous = load_preferences_from(&mut original).unwrap();
+            let next = if existing == 2 { first } else { second };
+            let mut completed = original.clone();
+            save_preferences_to(&mut completed, next).unwrap();
+            for fail in original.writes..completed.writes {
+                let mut torn = original.clone();
+                torn.fail_after = Some(fail);
+                assert_eq!(save_preferences_to(&mut torn, next), Err(HalError::Timeout));
+                assert_eq!(
+                    load_preferences_from(&mut torn),
+                    Ok(previous),
+                    "cut after {fail} bytes"
+                );
+                torn.fail_after = None;
+                save_preferences_to(&mut torn, next).unwrap();
+                assert_eq!(load_preferences_from(&mut torn), Ok(Some(next)));
+                assert_eq!(&torn.bytes[0x40..], &original.bytes[0x40..]);
+            }
+        }
+
+        let mut media = Mock::new();
+        media.bytes[..4].copy_from_slice(b"PCF2");
+        let foreign = media.bytes;
+        assert_eq!(
+            load_preferences_from(&mut media),
+            Err(HalError::ProtocolError)
+        );
+        save_preferences_to(&mut media, first).unwrap();
+        assert_eq!(&media.bytes[..0x20], &foreign[..0x20]);
+        assert_eq!(
+            save_preferences_to(&mut media, second),
+            Err(HalError::ProtocolError)
+        );
+        assert_eq!(load_preferences_from(&mut media), Ok(Some(first)));
+    }
+
+    #[test]
+    fn panel_shell_save_and_boot_restore_use_same_preference_record() {
+        use crate::{
+            inputs::{CpuTemperature, ExtraInputs, IrFrame, Pa1Mode},
+            peripherals::{LightOutputs, PeripheralTask, Ports, TouchSample, TouchScreen},
+            rtc::SoftwareClock,
+            sensing::Sensors,
+            Panel,
+        };
+        use gienah_os_core::{hal::I2cBus, periodic::PeriodicTask};
+        use std::{boxed::Box, string::String};
+
+        struct Bus(Mock);
+        impl I2cBus for Bus {
+            fn write(&mut self, addr: u8, bytes: &[u8]) -> Result<(), HalError> {
+                assert_eq!(addr, EEPROM);
+                assert_eq!(bytes.len(), 2);
+                self.0.write_byte(bytes[0], bytes[1])
+            }
+            fn read(&mut self, _: u8, _: &mut [u8]) -> Result<(), HalError> {
+                Err(HalError::Unsupported)
+            }
+            fn write_read(&mut self, addr: u8, wr: &[u8], rd: &mut [u8]) -> Result<(), HalError> {
+                assert_eq!(addr, EEPROM);
+                assert_eq!(wr.len(), 1);
+                self.0.read(wr[0], rd)
+            }
+        }
+
+        struct Inputs;
+        impl ExtraInputs for Inputs {
+            fn pa1_mode(&self) -> Pa1Mode {
+                Pa1Mode::Potentiometer
+            }
+            fn set_pa1_mode(&mut self, _: Pa1Mode) -> Result<(), HalError> {
+                Ok(())
+            }
+            fn read_cpu_temperature(&mut self) -> Result<CpuTemperature, HalError> {
+                Err(HalError::Unsupported)
+            }
+            fn read_potentiometer(&mut self) -> Result<u16, HalError> {
+                Ok(1024)
+            }
+            fn read_touch(&mut self) -> Result<bool, HalError> {
+                Ok(false)
+            }
+            fn ir_online(&self) -> bool {
+                false
+            }
+            fn poll_ir(&mut self) -> Option<IrFrame> {
+                None
+            }
+        }
+        struct Touch;
+        impl TouchScreen for Touch {
+            const DEFAULT_POINTS: [(u16, u16); 4] = TOUCH_FIRST;
+            fn sample(&mut self) -> TouchSample {
+                TouchSample::Up
+            }
+        }
+        struct Outputs;
+        impl LightOutputs for Outputs {
+            fn write(&mut self, _: &[[u8; 3]; 25], _: u8) -> Result<(), HalError> {
+                Ok(())
+            }
+        }
+
+        type Task = PeripheralTask<SoftwareClock, Inputs, Touch, Outputs>;
+        fn boot(bus: DeviceHandle) -> (Task, &'static Sensors) {
+            let panel = Box::leak(Box::new(Panel::new()));
+            let sensors = Box::leak(Box::new(Sensors::new()));
+            let task = Task::new(panel, sensors, |_, _| Some(true));
+            task.attach(
+                Ports {
+                    clock: SoftwareClock,
+                    inputs: Inputs,
+                    touch: Touch,
+                    lights: Outputs,
+                },
+                bus,
+                None,
+            );
+            task.step(0);
+            (task, sensors)
+        }
+        fn io(task: &Task, args: &str) -> String {
+            let mut out = String::new();
+            task.command(args, &mut out);
+            out
+        }
+        fn rtc(task: &Task, args: &str) -> String {
+            let mut out = String::new();
+            task.rtc_command(args, &mut out);
+            out
+        }
+
+        let mut media = Mock::new();
+        save_touch_to(&mut media, TOUCH_FIRST).unwrap();
+        save_to(&mut media, FIRST).unwrap();
+        let bus = device::register_i2c_named(
+            "panel-preferences-test",
+            "mock-eeprom",
+            Box::leak(Box::new(Bus(media))),
+        )
+        .unwrap();
+        let (task, sensors) = boot(bus);
+        assert!(io(&task, "config status").contains("config store=empty theme=auto"));
+        assert!(io(&task, "status").contains("touch=eeprom"));
+        sensors.set_theme(Some(true));
+        io(&task, "mode breathe");
+        io(&task, "brightness 37");
+        io(&task, "pause");
+        io(&task, "layout snake");
+        io(&task, "bar 0x55");
+        assert!(rtc(&task, "alarm 07:30:15").contains("alarm=07:30:15 enabled=on"));
+        let saved = io(&task, "config save");
+        assert!(saved.contains("config store=saved theme=dark mode=3 brightness=37 running=false layout=snake bar=Fixed(85)"), "{saved}");
+        assert!(saved.contains("alarm=07:30:15 enabled=true"));
+        assert!(io(&task, "config defaults")
+            .contains("config store=defaults-ram theme=auto mode=4 brightness=58 running=true"));
+        assert!(io(&task, "config status").contains("config store=modified theme=auto"));
+        assert!(io(&task, "config load")
+            .contains("config store=loaded theme=dark mode=3 brightness=37 running=false"));
+        assert!(sensors.snapshot().dark && !sensors.snapshot().automatic);
+
+        // Reconstruct the complete app runtime over the same EEPROM, just
+        // as on a subsequent boot. No manual load command is needed.
+        let (rebooted, sensors) = boot(bus);
+        assert!(io(&rebooted, "config status").contains(
+            "config store=saved theme=dark mode=3 brightness=37 running=false layout=snake"
+        ));
+        assert!(sensors.snapshot().dark && !sensors.snapshot().automatic);
+        assert!(rtc(&rebooted, "status").contains("alarm=07:30:15 enabled=on"));
+        assert!(io(&rebooted, "status").contains("touch=eeprom"));
+        assert_eq!(load(bus), Ok(Some(FIRST)));
+        assert_eq!(load_touch(bus), Ok(Some(TOUCH_FIRST)));
+        device::detach(bus, Timeout::Immediate).unwrap();
     }
 }

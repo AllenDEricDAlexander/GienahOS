@@ -58,7 +58,51 @@ The STM32F103ZE has 512 KiB internal Flash and 64 KiB internal SRAM ([ST datashe
 
 `make firmware BOARD=stm32f103-core PROFILE=core` selects the `stm32f103ze` feature in both the loader and the application's boot library. The application vector table starts at `0x08004000` with Flash length `0x7AFE0` and SRAM ending at `0x20010000`. The complete factory image is 512 KiB and must be programmed from `0x08000000`. The loader finishes sending its USART1 output before entering the application's reset vector, which can configure the clock.
 
-The ZE layout uses internal Flash for the single-slot boot and its journal. Physical dual-slot trial/rollback support remains unavailable. The `qemu` feature retains the LM3S layout, including when combined with `stm32f103ze`.
+The ZE loader uses a 1 KiB CRC32 table to shorten whole-image validation at the 8 MHz reset clock. The ZE layout uses internal Flash for the single-slot boot and its journal. Physical dual-slot trial/rollback support remains unavailable. The `qemu` feature retains the LM3S layout, including when combined with `stm32f103ze`.
+
+### ZE panel serial upgrade and recovery
+
+`panel` continues to build a directly linked application. Select `panel-boot` to
+install the independent loader and a slot-linked panel application.
+
+```bash
+make firmware BOARD=stm32f103-core PROFILE=panel-boot
+make test-profile BOARD=stm32f103-core PROFILE=panel-boot
+```
+
+Program `target/firmware/stm32f103-core/panel-boot/hardware/stm32-loader/factory.hex`
+or `factory.bin` at `0x08000000` for initial installation. Reset normally with
+BOOT0 low. For later upgrades, close the serial monitor and use the compact
+`update.bin` from the same profile.
+
+```bash
+uv run tools/stm32_serial_update.py \
+    target/firmware/stm32f103-core/panel-boot/hardware/stm32-loader/update.bin \
+    --port /dev/cu.usbserial-140
+```
+
+The host tool verifies the update package before connecting. Use the serial
+port corresponding to your board, then reset the board after the script starts
+waiting. The loader opens a 1.5 second window at 115200 8N1 and waits indefinitely
+if the internal application or boot journal fails validation. USART1 uses
+PA9/PA10 and the panel's normal USB-TTL connection.
+
+The protocol uses a `GNUP` handshake, a checked 32-byte image header and sequential
+2 KiB page frames containing a page index and CRC32. The sender waits for an
+acknowledgement after each frame while the internal Flash controller writes it.
+Address bounds derive from the fixed linked slot. The loader invalidates the
+old trailer before the first application page write, checks the programmed
+whole-image CRC, commits the new trailer and journal, acknowledges the commit
+and resets. External NOR and EEPROM are untouched during the update.
+
+If the transfer or power fails after writing begins, the sole application slot
+may be invalid. Reset and send the complete package again. An invalid image
+stays in serial recovery. The startup window also allows replacement of a valid
+image. The serial protocol checks accidental corruption
+with CRC32 and provides no image authentication or automatic rollback.
+QEMU checks the panel's actual boot handoff using a larger single-slot LM3S
+layout. It lacks the real STM32 Flash erase/program controller. Host recovery
+tests exercise normal writes, invalid frames, interrupted writes and retries.
 
 ## Cortex-M3 QEMU layout
 
@@ -71,6 +115,11 @@ The ZE layout uses internal Flash for the single-slot boot and its journal. Phys
 | `0x2000F800..0x2000FFFF` | QEMU reset-retained metadata SRAM |
 
 Both application slots have capacity `0x1BFE0` bytes excluding the trailer. Both linkers exclude the metadata SRAM from ordinary application RAM. QEMU's LM3S machine exposes its application Flash as ROM and does not implement a Flash erase/program controller. The journal backend therefore uses retained SRAM with explicit erase and program semantics. It preserves committed records across the tested CPU/watchdog resets. A new QEMU process starts from the immutable factory seed; it does not preserve previous runs' metadata.
+
+The `qemu-single` feature used by `panel-boot` merges the simulation's application
+space into a single slot at `0x00004000..0x0003F7FF`, leaving the same journal seed
+and retained SRAM reservation. Its payload capacity is `0x3B7E0` bytes.
+The normal QEMU dual-slot profiles retain their original layout.
 
 The trial workflow is:
 
@@ -87,6 +136,8 @@ The LM3S watchdog cannot be disabled once armed. The application may only feed t
 
 ```bash
 cargo test -p gienah-bootloader
+cargo test --manifest-path bootloader/stm32/Cargo.toml --features stm32f103ze --lib
+python3 -m unittest discover -s tools -p 'test_stm32_serial_update.py'
 python3 -m unittest discover -s tools -p 'test_esp8266_boot_image.py'
 python3 tools/test_bootloader_qemu.py
 ```

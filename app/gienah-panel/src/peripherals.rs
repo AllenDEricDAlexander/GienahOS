@@ -2,6 +2,7 @@
 //! translates user events. Neither the view nor the signal tasks do any bus I/O.
 mod commands;
 mod lights;
+pub(crate) mod preferences;
 mod remote;
 mod touch;
 pub use lights::LightOutputs;
@@ -18,6 +19,7 @@ use gienah_os_core::{
 };
 use gienah_service::tft::monitor::{hit_test, Action, Controls, DateTime, InputMode, Page, Theme};
 use lights::Lights;
+use preferences::Preferences;
 use remote::{Key, Remote};
 use touch::{Calibration, Gesture, Mapping, Press};
 
@@ -55,6 +57,7 @@ struct Runtime<B: ClockBackend, I, T, L> {
     calibration: Option<Calibration>,
     calibration_source: &'static str,
     loading: u8,
+    loading_preferences: u8,
     saving: Option<storage::TouchSave>,
     press: Press,
     last_raw: Option<(u16, u16)>,
@@ -134,9 +137,9 @@ impl<B: ClockBackend, I: ExtraInputs, T: TouchScreen, L: LightOutputs> Periphera
         heartbeat: Option<watchdog::Client>,
     ) {
         let view = Controls {
-            mode: 4,
-            brightness: 58,
-            running: true,
+            mode: Preferences::DEFAULT.mode,
+            brightness: Preferences::DEFAULT.brightness,
+            running: Preferences::DEFAULT.running,
             ..Controls::EMPTY
         };
         let mut clock = Clock::new(ports.clock);
@@ -157,6 +160,7 @@ impl<B: ClockBackend, I: ExtraInputs, T: TouchScreen, L: LightOutputs> Periphera
                     calibration: None,
                     calibration_source: "default",
                     loading: 3,
+                    loading_preferences: 3,
                     saving: None,
                     press,
                     last_raw: None,
@@ -463,6 +467,18 @@ impl<B: ClockBackend + 'static, I: ExtraInputs, T: TouchScreen, L: LightOutputs>
                         }
                     }
                     Err(_) => rt.calibration_source = "default-no-record",
+                }
+            }
+            if rt.loading_preferences != 0 {
+                rt.loading_preferences -= 1;
+                match storage::load_preferences(rt.bus) {
+                    Ok(Some(preferences)) => {
+                        rt.loading_preferences = 0;
+                        // Decode has already validated all preferences.
+                        let _ = rt.apply_preferences(preferences, self.panel, self.sensors);
+                    }
+                    Ok(None) | Err(HalError::ProtocolError) => rt.loading_preferences = 0,
+                    Err(_) => {} // Retry transient bus failures at the next release.
                 }
             }
             if let Some(save) = rt.saving.as_mut() {

@@ -11,7 +11,7 @@ make test-profile PROFILE=panel
 make firmware BOARD=stm32f103-core PROFILE=panel
 ```
 
-将 `target/firmware/stm32f103-core/panel/hardware/direct/factory.hex` 写入并校验，或将同目录的 `factory.bin` 写到 `0x08000000`。使用板载 USB_TTL 时，核对 RX ↔ PA9、TX ↔ PA10 两个跳帽。串口为 **115200、8N1、无流控**。启动日志中有 `Puzhong F103-Z400` 和 `Gienah Panel`。启动默认 DS0 慢闪、蜂鸣器静音，点阵显示彩色菱形。灯效模式、闹钟和遥控学习记录只在本次运行中有效。
+将 `target/firmware/stm32f103-core/panel/hardware/direct/factory.hex` 写入并校验，或将同目录的 `factory.bin` 写到 `0x08000000`。使用板载 USB_TTL 时，核对 RX ↔ PA9、TX ↔ PA10 两个跳帽。串口为 **115200、8N1、无流控**。启动日志中有 `Puzhong F103-Z400` 和 `Gienah Panel`。启动默认 DS0 慢闪、蜂鸣器静音，点阵显示彩色菱形。点阵灯效、闹钟和主题可以用 `io config save` 保存。DS0 模式和遥控学习记录只在本次运行中有效。
 
 | 短按 | 引脚与有效电平 | 操作 |
 | --- | --- | --- |
@@ -36,8 +36,58 @@ make firmware BOARD=stm32f103-core PROFILE=panel
 | `sensors cal` | 校准阶段、已采面数、当前朝向、连续稳定样本数、三轴零偏和正负端点 |
 | `sensors zero`、`sensors six`、`sensors cancel` | 重新静止校零、启动六面采集、取消正在进行的采集 |
 | `sensors save` | 将整组有效参数写入板载 24C02 并回读校验 |
-| `sensors auto`、`sensors dark`、`sensors light` | 自动模式、强制深色、强制浅色。重启后恢复自动 |
+| `sensors auto`、`sensors dark`、`sensors light` | 自动模式、强制深色、强制浅色。重启时使用已保存的偏好，未保存时默认自动 |
 | `board lcd logo`、`board lcd monitor` | 常驻播放原 Logo 或返回实时状态页 |
+
+### 面板存储
+
+`panel` 与 `panel-boot` 使用相同的数据布局。首次使用请核对 SPI NOR 的末尾 72 KiB 和 24C02 的分区。启动时只探测和读取，不格式化介质。NOR 未识别或无可恢复的文件快照时，`fs info` 报告未挂载，不会改用 RAM。空白扇区可直接挂载，第一次写入才创建快照。
+
+| 介质与范围（含两端） | 用途 | 写入时机 |
+| --- | --- | --- |
+| NOR `0x000000–0xFEDFFF` | 保留，驱动禁止擦写 | 无 |
+| NOR `0xFEE000–0xFFDFFF` | 64 KiB 循环日志，16 个扇区，每条占 128 B | `board log add` 或 `board log snapshot` |
+| NOR `0xFFE000–0xFFFFFF` | 两个 4 KiB 扇区交替保存文件快照 | Shell 写入、追加、删除自动同步，OS 调用者显式 `sync()` |
+| 24C02 `0x00–0x3F` | 主题、点阵灯效与亮度、运行状态、行序、八路灯策略及每日闹钟 | `io config save` |
+| 24C02 `0x40–0x7F` | 触摸四点校准 | 成功校准或 `io touch save` |
+| 24C02 `0x80–0xBF` | MPU6050 六面校准及零偏 | `sensors save` |
+| 24C02 `0xC0–0xFF` | 保留原数据 | 无 |
+
+**文件与日志**　先用 `parts`、`fs info`、`fs ls` 查看介质和已有文件。以下示例使用一个未占用的文件名。写入会替换同名文件，追加超限会保留原内容。
+
+```text
+fs write /note panel
+fs append /note -ready
+fs cat /note
+board log add storage-ready
+board log snapshot
+board log tail 2
+```
+
+等命令返回后按 RESET，再执行 `fs cat /note` 应读到 `panel-ready`。用 `fs rm /note` 删除。文件名最多 16 个 ASCII 字节，可用字母、数字、点、短横线和下划线。单层目录最多 16 个文件，每个 232 字节，可同时打开 4 个句柄。重复写入相同内容不产生新快照。用 `fs info` 查看已提交的序号和 `dirty`。写失败后内存中的修改可能尚未持久化，检查介质后执行 `fs sync` 重试，确认 `dirty=false` 再复位。
+
+新格式 GNF2 读取旧 GNF1 的 4 个 96 字节文件，首次修改并同步时写入另一扇区。CRC32 和最后写入的提交标志用于识别有效快照。旧固件不识别 GNF2，降级前请备份文件。日志与文件独立，每条最多 114 字节文本，按新到旧读取，最多容纳 512 条，写满后按扇区淘汰最早的 32 条。`board log` 默认查看最近 8 条，`snapshot` 记录 tick、模式、相对光照、六轴温度、堆和任务数。日志按需扫描，适合低频事件。QEMU 只模拟两个日志扇区和两个文件扇区，重启仿真进程会清空模拟介质。
+
+**偏好设置**　运行 `sensors dark`、`io brightness 60` 后执行 `io config save`。启动时自动加载，`io config status` 查看当前值和保存状态，`io config load` 放弃未保存修改。`io config defaults` 只重置运行时偏好，再执行 `io config save` 才会持久化。三种 EEPROM 记录分别使用两个 32 字节槽和回读校验。相同配置不重复写入，不覆盖未知格式。PA1 接线模式、即时按键和响铃状态不保存。
+
+**TF 卡**　实板使用单线 SDIO（PC8 数据、PC12 时钟、PD2 命令，PC9–PC11 保留）和 DMA2 通道 4。按命令探测，需已有 MBR 第一分区和 FAT16 或 FAT32，仅访问根目录 8.3 短文件名。暂不识别 exFAT、GPT、FAT12 或无分区表的裸卷。卡上 FAT 没有掉电事务保护，请在命令完成后再取卡。
+
+```text
+tf info
+tf ls
+tf create PIC.RGB
+tf append PIC.RGB 0 00f8e0071f00
+tf read PIC.RGB 0 6
+tf stat PIC.RGB
+tf log panel-ready
+```
+
+`tf ls 16` 从第 17 项继续。`tf log` 追加一行到 `PANEL.LOG`。二进制写入要求偏移量等于当前长度，每次最多 40 字节，读取最多 128 字节。可用[串口工具](../../tools/panel_tf.py)传送小图片、下载日志。上传会校验回读内容，已存在的文件不会被截断。续传时加 `--resume` 检查已有前缀。大文件建议用读卡器。图片按原始字节保存，不自动解码或显示。
+
+```sh
+uv run tools/panel_tf.py --port /dev/cu.usbserial-140 put icon.bmp ICON.BMP
+uv run tools/panel_tf.py --port /dev/cu.usbserial-140 get PANEL.LOG panel.log
+```
 
 ### 启动与实时状态页
 
@@ -139,7 +189,7 @@ KEY2 的 SOS 优先于普通灯效，点阵红闪、八路灯跟随 DS0 和蜂�
 | `panel_sense` | 4 | 2048 B | 每 50 ms 独立采集六轴和光照，管理主题与恢复 |
 | `panel_io` | 4 | 3072 B | 每 10 ms 处理输入和提醒，点阵每 50 ms 更新，独立采样电位器、MCU 温度和 RTC |
 | `tft_anim` | 3 | 4096 B | 每 40 ms 检查画面，状态页只更新变化区域。屏幕未就绪时跳过此任务 |
-| `os_shell` | 2 | 3072 B | 处理串口命令，接收由 USART1 中断缓冲 |
+| `os_shell` | 2 | 5120 B | 处理串口命令，接收由 USART1 中断缓冲 |
 
 [应用层](../../app/gienah-panel/src/lib.rs)管理消抖、模式和静音优先规则，[显示服务](../../service/interaction/tft-display/mod.rs)管理图案、特效、背光和显示总线访问。[板级适配](src/bsp/hardware.rs)负责物理引脚和总线。灯效任务不持有屏幕锁。启用 `panel` 后不会启动遥测示例或第二个 DS0 闪烁任务。按键和声光功能不依赖 Wi-Fi、HTTP、MQTT 或屏幕在线。
 
@@ -163,9 +213,9 @@ KEY2 的 SOS 优先于普通灯效，点阵红闪、八路灯跟随 DS0 和蜂�
 
 ![GienahOS 开机图标和字标](../../service/interaction/tft-display/assets/gienah.svg)
 
-接入兼容的 320×480、16 位 8080 并口屏后，四个硬件配置都会自动探测屏幕。`panel` 启动后切到状态页，其他配置常驻 Logo、芯片型号、主频和版本。屏幕缺失或寄存器回读失败时打印 `TFT offline`，继续启动 Shell。可选的 `disp0` 仍然指外接 SSD1306，未接 OLED 时它离线不影响 TFT。
+接入兼容的 320×480、16 位 8080 并口屏后，五个硬件配置都会自动探测屏幕。`panel` 启动后切到状态页，其他配置常驻 Logo、芯片型号、主频和版本。屏幕缺失或寄存器回读失败时打印 `TFT offline`，继续启动 Shell。可选的 `disp0` 仍然指外接 SSD1306，未接 OLED 时它离线不影响 TFT。
 
-72 MHz 下默认启用[欧泊流光与星尘](../../service/interaction/tft-display/effects.rs)。彩光沿字形移动，68 颗粒子在背景中升起、闪烁和淡出。图标和底部信息保持静止。`tft_anim` 以 25 帧/秒为目标，分批更新字标与粒子区域，每批结束后释放 FSMC，允许 `board sram` 在两批之间访问外部 SRAM。`panel` 给显示任务分配 4 KiB 静态栈和可重复使用的 3,840 B 局部像素缓冲，其他配置仅使用 2 KiB 显示任务栈。未接屏时不启动动画任务，回退到 8 MHz 时显示静态画面。
+72 MHz 下默认启用[欧泊流光与星尘](../../service/interaction/tft-display/effects.rs)。彩光沿字形移动，68 颗粒子在背景中升起、闪烁和淡出。图标和底部信息保持静止。`tft_anim` 以 25 帧/秒为目标，分批更新字标与粒子区域，每批结束后释放 FSMC，允许外部 SRAM 分配和访问。`panel` 给显示任务分配 4 KiB 静态栈，并在外部 SRAM 可用时申请 7,680 B 局部 RGB565 绘图缓冲，将每次绘制面积扩大到原来的两倍。原有 3,840 B 内部像素缓冲用于分块传输，并作为外部 SRAM 不可用时的绘图后备。其他配置仅使用 2 KiB 显示任务栈。未接屏时不启动动画任务，回退到 8 MHz 时显示静态画面。
 
 实测使用普中 3.5 寸 TFT。断电后按引脚定义核对接口及供电。核心板原理图中的 JP5 为 32 针，其他版本的插座针数和排列可能不同。数据总线 D0–D15 与外部 SRAM 共用，PG12 接 NE4，PG0 接 A10，PD4 接 RD，PD5 接 WR，PB0 为背光控制信号，复位与 NRST 共用。[FSMC 并口连接参考](https://www.st.com/resource/en/application_note/an2790-tft-lcd-interfacing-with-the-highdensity-stm32f10xxx-fsmc-stmicroelectronics.pdf)
 
@@ -194,6 +244,27 @@ uv run service/interaction/tft-display/assets/pack_font.py /path/to/fonts
 cargo test --locked -p gienah-service --features tft-monitor --lib tft::monitor
 ```
 
+### 外部 SRAM 应用内存
+
+`panel` 实板启动时，对 FSMC NE3（`0x68000000`）进行 21 个半字的地址线和数据位抽检，成功后清零 1 MiB SRAM，并注册为 OS 应用内存池。分配元数据留在片内 SRAM，最多同时管理 16 个分配。内存不足、外设未就绪或总线忙时返回错误。任务堆栈、原有内核堆及静态变量继续使用片内 SRAM。
+
+| 串口命令 | 检查项 |
+| --- | --- |
+| `board sram` | 查看总容量、已用、空闲、最大连续空闲块、分配数、峰值和失败次数，容量均以字节表示 |
+| `board sram check` | 申请独立的 128 B 临时缓冲，写入两组互补数据并回读比对，随后自动释放该缓冲 |
+| `board lcd` | `buffer=external` 代表已申请外部绘图缓冲，`buffer=internal` 代表使用片内绘图缓冲 |
+
+应用和服务可通过 [OS 外部内存接口](../../os/core/src/memory/external.rs)申请字节或半字缓冲。例如在返回 `Result<(), HalError>` 的函数中使用以下方法。
+
+```rust
+use gienah_os::memory::external::EXTERNAL_RAM;
+
+let mut buffer = EXTERNAL_RAM.allocate_bytes(4096)?;
+buffer.with_bytes(|bytes| bytes[..4].copy_from_slice(b"test"))?;
+```
+
+分配内容初始化为零，字节分配按半字向上取整，缓冲句柄离开作用域时释放。访问闭包由驱动独占总线，在闭包返回后才允许切换到 TFT NE4。闭包内仅执行短暂内存访问，不等待其他共享总线事务。外部 SRAM 是易失性存储，重启时重新初始化。QEMU 保留片内绘图模式并提示外部 SRAM 未模拟。
+
 ## 诊断版验收
 
 选择 `diagnostics` 时，正常启动会看到 `STM32F103ZET6 ALIENTEK Core Board V1.3`、`Clock=HSE/PLL HCLK=72000000 PCLK1=36000000 PCLK2=72000000` 和 `gienah>`。LED0 每 500 ms 翻转一次。未接 SSD1306 时 `disp0` 离线是预期行为。
@@ -209,7 +280,7 @@ cargo test --locked -p gienah-service --features tft-monitor --lib tft::monitor
 | `i2c scan`、`board eeprom 0` | PB6/PB7 的 24C02 在 `0x50` 应答。命令读取一个字节，地址范围 0–255，不写 EEPROM |
 | `parts` | 识别到 W25Q128（`EF4018`）或 GD25Q128（`C84018`）时显示 16777216 字节、4096 字节扇区、`config=off ota=off` |
 | `fs info`、`fs write /state ok`、`fs cat /state` | 诊断版只用 RAM，重启后数据丢弃 |
-| `board sram` | `diagnostics` 与 `panel` 可用，按需对外部 SRAM（FSMC NE3，`0x68000000`）抽查 21 个半字。会临时写入并恢复样本，覆盖 19 根地址线及首尾位置。驱动保持 TFT 的 NE4 片选无效。抽检和显示服务通过同一把锁交替使用总线。启动、任务和堆不使用外部 SRAM |
+| `board sram` | `diagnostics` 按需对外部 SRAM（FSMC NE3，`0x68000000`）抽查 21 个半字。会临时写入并恢复样本，覆盖 19 根地址线及首尾位置。驱动保持 TFT 的 NE4 片选无效。抽检和显示服务通过同一把锁交替使用总线。该配置的启动、任务和堆均使用片内 SRAM |
 
 外部 8 MHz 晶振或 PLL 启动超时会报告 `HSI fallback` 并使用 8 MHz 内部时钟。此时仍可用相同串口参数排查 X1、负载电容及供电。外部存储探测失败会输出 `offline` 或 `no ACK`，不阻止进入 Shell。
 
@@ -227,9 +298,21 @@ cargo test --locked -p gienah-service --features tft-monitor --lib tft::monitor
 uv run tools/check_stm32_core.py --port /dev/cu.usbserial-123
 ```
 
-看到提示后松开所有按键，在 30 秒内按一次 RESET。脚本等待目标板的启动信息，随后只发查询命令，两次采样核对 tick、任务切换、喂狗和 LED 翻转，检查任务、堆、RAM 卷、按键初始状态和两颗存储芯片。诊断版额外核对心跳和消息，面板版检查默认慢闪、蜂鸣器静音、外设任务、两路传感器计数，并在接屏时等待状态页和检查帧计数。脚本不会烧录、切换输出、写文件或执行 SRAM 测试。串口驱动打开时可能短暂改变 DTR/RTS。返回 `[PASS]` 后仍需目视检查 LED、操作按键，并按需检查 ADC、PWM、SRAM 和看门狗复位。
+看到提示后松开所有按键，在 30 秒内按一次 RESET。脚本等待目标板的启动信息，随后只发查询命令，两次采样核对 tick、任务切换、喂狗和 LED 翻转，检查任务、堆、文件卷（诊断版 RAM，面板版 Flash）、按键初始状态和两颗存储芯片。诊断版额外核对心跳和消息，面板版检查默认慢闪、蜂鸣器静音、外设任务、两路传感器计数，并在接屏时等待状态页和检查帧计数。脚本不会烧录、切换输出、写文件或执行 SRAM 测试。串口驱动打开时可能短暂改变 DTR/RTS。返回 `[PASS]` 后仍需目视检查 LED、操作按键，并按需检查 ADC、PWM、SRAM 和看门狗复位。
 
 ## 实板验证
+
+### Z400 存储与串口恢复
+
+在普中 F103-Z400 上通过 USB_TTL 回读 512 KiB 内部 Flash 和 256 B EEPROM，确认原程序与校准记录后再测试。板上没有插入 TF 卡。以下复位均使用硬件复位线或软件复位，未切断整板供电。
+
+| 项目 | 验收结果 |
+| --- | --- |
+| GD25Q128 | 实板交替擦写两个 4 KiB 扇区。文件和独立日志经卸载重挂、复位、串口升级后仍可读。相同内容重写不增加快照序号。文件写满 232 B 后追加返回 `NoSpace`，重挂后 232 B 完整 |
+| 24C02 | 保存深色主题与 63% 亮度，复位后自动加载。恢复自动主题与 58% 亮度并保存。升级前后对照 `0x40–0xFF`，触摸、六轴和保留区字节一致 |
+| SRAM 与 TFT | `board sram` 报告总量 1,048,576 B、绘图分配 7,680 B。实时监测页刷新期间，20 次临时分配、读写和释放均通过，帧计数从 142 增至 160 |
+| 引导与恢复 | 应用第一页收到写入确认后立即复位，出现 `BOOT RECOVERY NO_VALID_IMAGE`。通过 USART1 重传完整应用，启动后确认 A 槽。随后第二次正常串口升级成功。实板单槽只支持重传恢复 |
+| TF 卡 | 无卡时 `tf info` 返回 `BusNack`，面板和 Shell 继续运行。主机 FAT16/32 块设备覆盖二进制文件、日志、重新挂载和错误路径。带卡的电气时序和物理读写仍需验证 |
 
 ### Z400 触控、灯组与时钟
 
@@ -297,17 +380,38 @@ MPU6050 的 `WHO_AM_I` 为 `0x68`。59.5 秒内收到 1,190 组运动样本。�
 
 | PROFILE | 复位路径 | 用途 |
 | --- | --- | --- |
-| `panel` | 直启，应用位于 `0x08000000` | 普中四键、声光、触屏、六轴、自动主题、RTC、点阵、八路灯、红外、PA1 输入、RAM 文件、按需 SRAM 检查 |
+| `panel` | 直启，应用位于 `0x08000000` | 普中四键、声光、触屏、六轴、自动主题、RTC、点阵、八路灯、红外、PA1 输入、Flash 文件和日志、外部 SRAM、EEPROM 配置、TF 卡 |
+| `panel-boot` | 16 KiB 引导器 → 单槽应用 `0x08004000` | 同一面板应用，支持串口升级和恢复 |
 | `diagnostics` | 直启，应用位于 `0x08000000` | 首刷、LED 心跳、遥测任务、RAM 文件、按需 SRAM 检查及可选外接 OLED |
 | `core` | 16 KiB 引导器 → 单槽应用 `0x08004000` | 引导先打印 `BOOT CONFIRMED A`。LED0 常亮，用 `boot` 查看状态 |
-| `files` | 同 `core` | 仅此配置允许在已识别的 16 MiB SPI NOR 的 `0xFFE000`、`0xFFF000` 两扇区交替写入小文件。测试前确认末尾 8 KiB 可用。未识别外部芯片或文件卷损坏时保持未挂载 |
+| `files` | 同 `core` | 与两个面板配置共用已识别的 16 MiB SPI NOR 的 `0xFFE000`、`0xFFF000` 两扇区交替写入小文件。测试前确认末尾 8 KiB 可用。未识别外部芯片或文件卷损坏时保持未挂载 |
 
-`core` 和 `files` 的完整 512 KiB 镜像位于 `target/firmware/stm32f103-core/<配置>/hardware/stm32-loader/`，含引导器、应用和两页 2 KiB 引导记录。两种配置均从 `0x08000000` 烧录。详见[引导分区](../../bootloader/README.md#stm32f103zet6-physical-layout)。本板不提供网络、OTA 或实板双槽回滚。
+`core`、`files` 和 `panel-boot` 的完整 512 KiB 镜像位于 `target/firmware/stm32f103-core/<配置>/hardware/stm32-loader/`，含引导器、应用和两页 2 KiB 引导记录。三种配置均从 `0x08000000` 烧录。详见[引导分区](../../bootloader/README.md#stm32f103zet6-physical-layout)。本板不提供网络、OTA 或实板双槽回滚。
 
 - GPIO 编号为端口序号乘 16 加引脚号（A=0，G=6）。例如确认 PF6 空闲后依次执行 `gpio mode 86 out`、`gpio set 86 1`、`gpio get 86`、`gpio set 86 0`。`panel` 保留 PE2、PE3、PB8 供 KEY2、KEY1 和蜂鸣器使用。专用连线及已占用引脚由[板级代码](src/bsp.rs)保护。
 - TIM2 使用 PA1–PA3，通道 1–3 共用周期。仅接受定时器时钟可整除且计数分辨率至少 1000 的频率。单通道变频会立即装载新周期，同频调整占空比在自然更新时生效。多路输出时先关闭其他通道再改频率。通道 0 留给 WK_UP。
 - ADC1 使用 PA1–PA7。测量前确认 JP1 的 VREF 参考端接法及实际参考电压，`adc 1` 读取 PA1，毫伏值按 3.3 V 估算。正在输出 PWM 的引脚禁止采样。PB0/PB1 留给 LCD 和触摸接口。
-- SPI2 的 PB12/PB13/PB14/PB15 依次为 CS、SCK、MISO、MOSI。U3 在原理图上是 W25Q128，本次实板返回了 [GD25Q128 系列的识别码](https://download.gigadevice.com/Datasheet/DS-01121-GD25Q128H-Rev1.2.pdf#page=19) `C84018`。固件按完整 JEDEC ID 选择型号，未知型号只报告 ID 并保持离线。I²C 软件总线共用 PB6 SCL、PB7 SDA。TF 卡 SDIO、USB_DEVICE、触摸和摄像头没有应用驱动。首次上板不需外接模块。
+- SPI2 的 PB12/PB13/PB14/PB15 依次为 CS、SCK、MISO、MOSI。U3 在原理图上是 W25Q128，本次实板返回了 [GD25Q128 系列的识别码](https://download.gigadevice.com/Datasheet/DS-01121-GD25Q128H-Rev1.2.pdf#page=19) `C84018`。固件按完整 JEDEC ID 选择型号，未知型号只报告 ID 并保持离线。I²C 软件总线共用 PB6 SCL、PB7 SDA。面板版使用 SDIO 和触屏，未提供 USB_DEVICE 和摄像头应用驱动。首次上板不需外接模块。
+
+## Panel 引导和串口升级
+
+可通过 `panel-boot` 选择带 16 KiB 二级引导器的面板固件。面板功能和外部存储配置与 `panel` 一致。
+
+```sh
+make firmware BOARD=stm32f103-core PROFILE=panel-boot
+```
+
+首次安装需把该配置生成的 `factory.hex` 或 `factory.bin` 写入内部 Flash（起始地址 `0x08000000`）。应用位于 `0x08004000`，独立引导记录位于片内 Flash 最后 4 KiB。之后升级应用可以沿用原有 USB-TTL 串口和 115200、8N1 设置，无需重复写入引导器。
+
+```sh
+uv run tools/stm32_serial_update.py \
+  target/firmware/stm32f103-core/panel-boot/hardware/stm32-loader/update.bin \
+  --port /dev/cu.usbserial-140
+```
+
+先关闭已有串口监视器，选择实际串口。脚本提示等待时保持 BOOT0 低电平，按复位键即可。引导器每次启动提供约 1.5 秒握手窗口，收到 `GNUP` 后逐页校验并写入 2 KiB 数据。整片应用 CRC 和引导记录提交成功后自动复位。升级过程只写内部 Flash 的应用槽和引导记录，外部 NOR 文件及 EEPROM 校准保留。
+
+传输中断可能使当前单槽应用失效。引导器校验失败后会停留在串口恢复，重新运行同一升级命令发送完整的 `update.bin` 即可重试。CRC32 用于检测意外损坏，实板没有 A/B 自动回滚或固件签名验证。完整格式见[引导器说明](../../bootloader/README.md#ze-panel-serial-upgrade-and-recovery)。
 
 ## QEMU
 
@@ -315,17 +419,17 @@ MPU6050 的 `WHO_AM_I` 为 `0x68`。59.5 秒内收到 1,190 组运动样本。�
 make test-profile BOARD=stm32f103-core PROFILE=diagnostics
 make test-profile PROFILE=panel
 python3 tools/test_qemu.py stm32-core
-python3 tools/test_qemu_stress.py stm32-core stm32-files
+python3 tools/test_qemu_stress.py stm32-core stm32-files stm32-panel
 make qemu BOARD=stm32f103-core PROFILE=diagnostics
 ```
 
-常规回归使用原版 QEMU 的 `lm3s6965evb`，运行 Cortex-M3 指令、SysTick、异常和任务切换，串口为 PL011。引脚检查、PWM 参数计算及 SPI NOR 驱动与实板共用，电平、ADC、I²C 应答、SPI 对端均为模拟数据。`core` 模拟 W25Q128，`diagnostics`、`files` 和 `panel` 模拟实测的 GD25Q128。可用 `board key0 down`、`board key0 up`、`board wk_up down`、`board wk_up up` 注入按键。`panel` 还接受 `board key1 down`、`board key1 up`、`board key2 down`、`board key2 up`。只注入原始按键电平，消抖和模式切换由实际应用执行。可用 `board light 3500`、`board light 1200`、`board light off` 模拟暗、亮及光敏离线。`board mpu off`、`board mpu on` 验证离线和重新识别。用 `board mpu z+` 等命令模拟带偏置的六个静止面（`x+`、`x-`、`y+`、`y-`、`z+`、`z-`），可完成静止校零、六面采集、滤波和校准区写入回读。模拟 EEPROM 的数据只在当前仿真进程内保留。还可用 `board touch 240 300` 和 `board touch up` 注入按下和抬起，用 `board pot 1024`、`board cap down`、`board cap up`、`board ir 43` 测试旋钮、独立电容键和已解码的遥控帧。日期、闰年、提醒、校时和校准逻辑均由实际应用执行。模拟 TFT 检查绘制区域和刷新帧数。实板不支持按键注入。仿真里的 `board sram` 返回 `Unsupported`。
+常规回归使用原版 QEMU 的 `lm3s6965evb`，运行 Cortex-M3 指令、SysTick、异常和任务切换，串口为 PL011。引脚检查、PWM 参数计算及 SPI NOR 驱动与实板共用，电平、ADC、I²C 应答、SPI 对端均为模拟数据。`core` 模拟 W25Q128，`diagnostics`、`files`、`panel` 和 `panel-boot` 模拟实测的 GD25Q128。可用 `board key0 down`、`board key0 up`、`board wk_up down`、`board wk_up up` 注入按键。`panel` 还接受 `board key1 down`、`board key1 up`、`board key2 down`、`board key2 up`。只注入原始按键电平，消抖和模式切换由实际应用执行。可用 `board light 3500`、`board light 1200`、`board light off` 模拟暗、亮及光敏离线。`board mpu off`、`board mpu on` 验证离线和重新识别。用 `board mpu z+` 等命令模拟带偏置的六个静止面（`x+`、`x-`、`y+`、`y-`、`z+`、`z-`），可完成静止校零、六面采集、滤波和校准区写入回读。模拟 EEPROM 的数据只在当前仿真进程内保留。还可用 `board touch 240 300` 和 `board touch up` 注入按下和抬起，用 `board pot 1024`、`board cap down`、`board cap up`、`board ir 43` 测试旋钮、独立电容键和已解码的遥控帧。日期、闰年、提醒、校时和校准逻辑均由实际应用执行。模拟 TFT 检查绘制区域和刷新帧数。实板不支持按键注入。仿真里的 `board sram` 返回 `Unsupported`。
 
 在 `panel` 仿真里，`board touch rail 240` 可模拟只剩水平方向可用的按压，参数取屏幕横坐标 0–479。等待半秒后执行 `board touch up` 和 `io`，应进入外设控制页，`nav_holds` 增加一次，`taps` 不变。
 
 ### 可选的硬件镜像回归
 
-[测试脚本](../../tools/test_stm32_core_qemu.py) 在扩容的 `stm32vldiscovery` 上直接运行上述四个硬件 BIN。该机型默认只有 128 KiB Flash 和 8 KiB SRAM，需在独立的 QEMU 源码目录中把 `include/hw/arm/stm32f100_soc.h` 的 `FLASH_SIZE` 和 `SRAM_SIZE` 分别改成 `(512 * 1024)`、`(64 * 1024)`，保持其余设备实现不变。以 [QEMU 11.2.0](https://download.qemu.org/qemu-11.2.0.tar.xz) 为例，准备好编译器、GLib、pkg-config 和 Ninja 后，在该源码目录运行以下命令。生成的本地可执行文件无需替换系统 QEMU。
+[测试脚本](../../tools/test_stm32_core_qemu.py) 在扩容的 `stm32vldiscovery` 上直接运行上述五个硬件 BIN。该机型默认只有 128 KiB Flash 和 8 KiB SRAM，需在独立的 QEMU 源码目录中把 `include/hw/arm/stm32f100_soc.h` 的 `FLASH_SIZE` 和 `SRAM_SIZE` 分别改成 `(512 * 1024)`、`(64 * 1024)`，保持其余设备实现不变。以 [QEMU 11.2.0](https://download.qemu.org/qemu-11.2.0.tar.xz) 为例，准备好编译器、GLib、pkg-config 和 Ninja 后，在该源码目录运行以下命令。生成的本地可执行文件无需替换系统 QEMU。
 
 ```sh
 mkdir -p build-ze

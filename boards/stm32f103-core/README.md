@@ -30,17 +30,41 @@ make firmware BOARD=stm32f103-core PROFILE=panel
 | `panel slow`、`panel fast`、`panel double`、`panel on` | 直接选择普通灯效 |
 | `panel next`、`panel prev` | 同 KEY0、KEY1 |
 | `panel sos`、`panel off` | 启动循环声光报警、关灯静音 |
-| `stats`、`board keys` | 前者同时显示面板状态和 TFT 帧数，后者显示四键状态，PA0 在串口中写作 `WK_UP` |
+| `stats`、`board keys` | 前者同时显示面板、屏幕和传感器状态，后者显示四键状态，PA0 在串口中写作 `WK_UP` |
+| `sensors`、`sensors status` | 查询光敏原始值、相对亮度、主题、运动数据、芯片温度及采样计数 |
+| `sensors auto`、`sensors dark`、`sensors light` | 自动模式、强制深色、强制浅色。重启后恢复自动 |
+| `board lcd logo`、`board lcd monitor` | 常驻播放原 Logo 或返回实时状态页 |
+
+### 启动与实时状态页
+
+以下两帧由固件的 RGB565 绘制代码重放实板采样数据生成。
+
+| 浅色模式 | 深色模式 |
+| --- | --- |
+| ![光照充足时的浅色状态页](docs/monitor-light.png) | ![遮挡 LS1 后的深色状态页](docs/monitor-dark.png) |
+
+正常上电时，终端逐行显示时钟、复位原因、内存、串口、存储、TFT、按键、传感器和看门狗。绿色 `[ OK ]` 表示该项可用，黄色 `[ -- ]` 表示未就绪。约 2 秒后，系统用 3 秒播放欧泊流光和星尘动画，进度到 100% 后进入状态页。按键与声光任务在此期间正常响应。
+
+- 顶栏显示相对光照、主题控制方式和系统运行时长。太阳为浅色，月亮为深色。
+- 外设区实心圆代表灯亮或蜂鸣器输出开启，空心圆代表关闭。按键按下时高亮，短按也会保留约 220 ms。下方是本次启动以来的次数。SOS 用红色显示。
+- 六轴区显示 MPU6050 的 X、Y、Z 三轴加速度（g）与角速度（°/s）以及芯片温度（°C）。没有进行零偏或重力校准，陀螺仪显示旋转速度，不能直接当作姿态角度。离线时显示 `--`，任务约每秒尝试重新连接。
+- 资源区的静态 RAM 包含已预留的内核堆、静态任务栈和全局数据。堆内存单列堆内已分配量，两者有重叠，不应相加。堆占用达到 80% 后变为琥珀色，达到 90% 后变红。Flash 显示应用镜像大小和片内容量。底栏的 NOR 是已识别的外部 Flash 容量。容量按 KiB、MiB 换算。
+- 其余底栏数据来自看门狗、调度器的任务槽和当前时钟。启动时识别的外设和动态采样的外设分开显示。
+
+**光敏 LS1** 经 PF8 接 ADC3_IN6，光越强原始值越低。这里与 `adc 6` 的 PA6 / ADC1 不同。用四次 12 位采样的移动平均值计算相对亮度，范围为 0–100%，没有做 lux 标定。平均值持续 300 ms ≥ 2600 则切深色，持续 300 ms ≤ 1800 则切浅色，中间保留当前主题。光敏失联也保留当前主题。手动选择主题时照常采样。此功能改变配色，背光由 `board lcd on/off` 单独控制。
+
+**MPU6050** 与 24C02 共用 PB6/SCL、PB7/SDA，7 位地址 `0x68`。采用轮询，无需使用 PA15 中断线。[驱动](../../drivers/sensors/mpu6050.rs)先读 `WHO_AM_I`，再设置 ±2 g、±2000 °/s 量程与 50 Hz 芯片采样率。唤醒后释放总线，至少等待 100 ms 再采样，每次连续读取 14 字节。应用每秒读约 20 组，显示数值的刷新间隔约 160 ms。串口中 `accel_mg` 为千分之一 g，`gyro_mdps` 为千分之一度每秒，`temp_centi_c` 为百分之一摄氏度。接线参考《普中 STM32F1xx 开发攻略 V2.1（标准库版）》印刷页 321–324、610 和 [MPU6050 寄存器表](https://invensense.tdk.com/wp-content/uploads/2015/02/MPU-6000-Register-Map.pdf)。
 
 ### 任务和显示服务
 
-单核由 [OS 周期任务接口](../../os/core/src/periodic.rs)执行抢占调度。周期以绝对 tick 对齐，超期跳过已错过的时刻。两个[应用任务](../../app/gienah-panel/src/tasks.rs)各自向看门狗报告心跳。`sys` 正常显示 `clients=3`、`expired=false`。有屏时 `ps` 包含以下四项和空闲任务 `IDLE`。
+单核由 [OS 周期任务接口](../../os/core/src/periodic.rs)执行抢占调度。周期以绝对 tick 对齐，超期跳过已错过的时刻。按键、声光和采样任务各自向看门狗报告心跳。`sys` 正常显示 `clients=4`、`expired=false`。有屏时 `ps` 包含以下五项和空闲任务 `IDLE`。
 
 | 任务 | 优先级 | 栈 | 职责 |
 | --- | ---: | ---: | --- |
 | `panel_keys` | 6 | 768 B | 每 5 ms 采样，单键稳定 25 ms 才生效，长按只触发一次，开机按住需先释放 |
 | `panel_signal` | 5 | 768 B | 每 5 ms 根据当前模式与时间更新两个输出，报警过程中不阻塞等待 |
-| `tft_anim` | 3 | 2048 B | 每 40 ms 刷新一帧，可抢占长串口回复。屏幕未就绪时跳过此任务 |
+| `panel_sense` | 4 | 2048 B | 每 50 ms 独立采集六轴和光照，管理主题与恢复 |
+| `tft_anim` | 3 | 4096 B | 每 40 ms 检查画面，状态页只更新变化区域。屏幕未就绪时跳过此任务 |
 | `os_shell` | 2 | 2304 B | 处理串口命令，接收由 USART1 中断缓冲 |
 
 [应用层](../../app/gienah-panel/src/lib.rs)管理消抖、模式和静音优先规则，[显示服务](../../service/interaction/tft-display/mod.rs)管理图案、特效、背光和显示总线访问。[板级适配](src/bsp/hardware.rs)负责物理引脚和总线。灯效任务不持有屏幕锁。启用 `panel` 后不会启动遥测示例或第二个 DS0 闪烁任务。按键和声光功能不依赖 Wi-Fi、HTTP、MQTT 或屏幕在线。
@@ -65,16 +89,16 @@ make firmware BOARD=stm32f103-core PROFILE=panel
 
 ![GienahOS 开机图标和字标](../../service/interaction/tft-display/assets/gienah.svg)
 
-接入兼容的 320×480、16 位 8080 并口屏后，四个硬件配置都会自动探测屏幕，横屏显示 GienahOS、芯片型号、当前主频和固件版本。屏幕缺失或寄存器回读失败时打印 `TFT offline`，继续启动 Shell。可选的 `disp0` 仍然指外接 SSD1306，未接 OLED 时它离线不影响 TFT。
+接入兼容的 320×480、16 位 8080 并口屏后，四个硬件配置都会自动探测屏幕。`panel` 启动后切到状态页，其他配置常驻 Logo、芯片型号、主频和版本。屏幕缺失或寄存器回读失败时打印 `TFT offline`，继续启动 Shell。可选的 `disp0` 仍然指外接 SSD1306，未接 OLED 时它离线不影响 TFT。
 
-72 MHz 下默认启用[欧泊流光与星尘](../../service/interaction/tft-display/effects.rs)。彩光沿字形移动，68 颗粒子在背景中升起、闪烁和淡出。图标和底部信息保持静止。`tft_anim` 以 25 帧/秒为目标，分批更新字标与粒子区域，每批结束后释放 FSMC，允许 `board sram` 在两批之间访问外部 SRAM。硬件固件为该任务预留 2 KiB 静态栈。未接屏时不启动动画任务，回退到 8 MHz 时显示静态画面。
+72 MHz 下默认启用[欧泊流光与星尘](../../service/interaction/tft-display/effects.rs)。彩光沿字形移动，68 颗粒子在背景中升起、闪烁和淡出。图标和底部信息保持静止。`tft_anim` 以 25 帧/秒为目标，分批更新字标与粒子区域，每批结束后释放 FSMC，允许 `board sram` 在两批之间访问外部 SRAM。`panel` 给显示任务分配 4 KiB 静态栈和可重复使用的 3,840 B 局部像素缓冲，其他配置仅使用 2 KiB 显示任务栈。未接屏时不启动动画任务，回退到 8 MHz 时显示静态画面。
 
 实测使用普中 3.5 寸 TFT。断电后按引脚定义核对接口及供电。核心板原理图中的 JP5 为 32 针，其他版本的插座针数和排列可能不同。数据总线 D0–D15 与外部 SRAM 共用，PG12 接 NE4，PG0 接 A10，PD4 接 RD，PD5 接 WR，PB0 为背光控制信号，复位与 NRST 共用。[FSMC 并口连接参考](https://www.st.com/resource/en/application_note/an2790-tft-lcd-interfacing-with-the-highdensity-stm32f10xxx-fsmc-stmicroelectronics.pdf)
 
 | 串口命令 | 功能 |
 | --- | --- |
-| `board lcd` | 查看背光、扫描方向、特效状态和已完成的动画帧数。连续查询时 `fx=on` 对应的 `frames` 应递增 |
-| `board lcd fx off`、`board lcd fx on` | 恢复静态画面、重新开启动画。设置在本次运行期间有效 |
+| `board lcd` | 查看背光、方向、特效、帧数、当前页面及主题。状态页的帧数只在实际重绘时增加 |
+| `board lcd fx off`、`board lcd fx on` | 暂停或开启 Logo 特效。状态页的数据更新始终独立运行 |
 | `board lcd mirror`、`board lcd flip` | 分别切换镜像和 180° 旋转，立即重绘 |
 | `board lcd reset` | 恢复默认方向并重新探测和绘制，仅复位 LCD 控制器 |
 | `board lcd off`、`board lcd on` | 切换 PB0 背光信号，关闭时暂停刷新，开启时沿用原特效设置。实际亮灭取决于模块接线 |
@@ -87,6 +111,13 @@ make firmware BOARD=stm32f103-core PROFILE=panel
 npm install --prefix target/tft-art --no-save --ignore-scripts @resvg/resvg-js@2.6.2
 NODE_PATH="$PWD/target/tft-art/node_modules" node service/interaction/tft-display/assets/pack.cjs
 python3 tools/test_stm32_tft.py
+```
+
+状态页使用 [IBM Plex Mono](https://github.com/google/fonts/tree/main/ofl/ibmplexmono) 和 [Noto Sans SC](https://github.com/google/fonts/tree/main/ofl/notosanssc) 的 4 位抗锯齿字形。字形数据和两份 OFL 许可位于 [assets](../../service/interaction/tft-display/assets)。正常构建不下载字体。需要增补汉字时，在 [pack_font.py](../../service/interaction/tft-display/assets/pack_font.py) 的 `LABELS` 中加入字符，把脚本指定版本的 `IBMPlexMono-Medium.ttf` 和 `NotoSansSC[wght].ttf` 放在同一目录，执行以下命令。
+
+```sh
+uv run service/interaction/tft-display/assets/pack_font.py /path/to/fonts
+cargo test --locked -p gienah-service --features tft-monitor --lib tft::monitor
 ```
 
 ## 诊断版验收
@@ -122,15 +153,23 @@ python3 tools/test_stm32_tft.py
 uv run tools/check_stm32_core.py --port /dev/cu.usbserial-123
 ```
 
-看到提示后松开所有按键，在 30 秒内按一次 RESET。脚本等待目标板的启动信息，随后只发查询命令，两次采样核对 tick、任务切换、喂狗和 LED 翻转，检查任务、堆、RAM 卷、按键初始状态和两颗存储芯片。诊断版额外核对心跳和消息，面板版检查默认慢闪、蜂鸣器静音，并在接屏时检查动画帧计数。脚本不会烧录、切换输出、写文件或执行 SRAM 测试。串口驱动打开时可能短暂改变 DTR/RTS。返回 `[PASS]` 后仍需目视检查 LED、操作按键，并按需检查 ADC、PWM、SRAM 和看门狗复位。
+看到提示后松开所有按键，在 30 秒内按一次 RESET。脚本等待目标板的启动信息，随后只发查询命令，两次采样核对 tick、任务切换、喂狗和 LED 翻转，检查任务、堆、RAM 卷、按键初始状态和两颗存储芯片。诊断版额外核对心跳和消息，面板版检查默认慢闪、蜂鸣器静音、两路传感器计数，并在接屏时等待状态页和检查帧计数。脚本不会烧录、切换输出、写文件或执行 SRAM 测试。串口驱动打开时可能短暂改变 DTR/RTS。返回 `[PASS]` 后仍需目视检查 LED、操作按键，并按需检查 ADC、PWM、SRAM 和看门狗复位。
 
 ## 实板验证
 
-### 四键面板
+### 实时监测版
 
-在普中 F103-Z400 上通过 USB_TTL 写入 `panel`，固件回读与构建产物一致。按键验收时，实板记录 KEY0、KEY1、KEY2、KEY_UP 分别触发 2、1、2、1 次。按键成功切换灯效，蜂鸣器跟随 SOS，KEY_UP 可关灯静音。该轮 45.4 秒内动画完成 1,130 帧。
+本次在四键板上烧录的 `panel` 镜像为 160,112 字节，静态 RAM 为 33,160 字节。USB_TTL 回读与 BIN 一致。串口首次看到 `boot`、`splash`、`monitor` 的时间分别为 196、2,220、5,376 tick。动画计时为 3,000 ms，串口采样还包含首次整页绘制与查询间隔。
 
-在此基础上提高了面板动画相对串口的优先级。最终固件每秒连续查询约 16 次 `stats`，慢闪时 6.02 秒完成 151 帧，SOS 时 3.99 秒完成 100 帧，均约 25 帧/秒。九声 SOS 的 LED 与蜂鸣器各记录 18 次同步翻转。另做 42 轮 SRAM 抽检、按键查询和 ADC 读数，普通模式下蜂鸣器翻转次数为零。三路看门狗心跳正常，堆分配失败为零。
+MPU6050 的 `WHO_AM_I` 为 `0x68`。59.5 秒内收到 1,190 组运动样本。实物遮挡和移开 LS1 时，原始值范围为 1,574–3,214，相对光照为 22%–62%，深浅主题均成功自动切换。倾斜时观测到单轴角速度绝对值最高约 67°/s。这些数据仅记录当时的实验条件，未作传感器校准。
+
+并发读取 ADC1、ADC3、MPU6050、24C02 和 NE3 抽检均正常。显示可切到原 Logo、暂停和恢复特效、回到监测页。四路看门狗心跳正常。额外的寄存器仿真覆盖 MPU6050 缺失或身份错误、ADC3 校准或转换超时、TFT 缺失或回读错误。
+
+### 四键面板（早期常驻 Logo 版）
+
+此前的常驻 Logo 版在普中 F103-Z400 上通过 USB_TTL 写入，固件回读与构建产物一致。按键验收时，实板记录 KEY0、KEY1、KEY2、KEY_UP 分别触发 2、1、2、1 次。按键成功切换灯效，蜂鸣器跟随 SOS，KEY_UP 可关灯静音。该轮 45.4 秒内动画完成 1,130 帧。
+
+在此基础上提高了面板动画相对串口的优先级。当时的固件每秒连续查询约 16 次 `stats`，慢闪时 6.02 秒完成 151 帧，SOS 时 3.99 秒完成 100 帧，均约 25 帧/秒。九声 SOS 的 LED 与蜂鸣器各记录 18 次同步翻转。另做 42 轮 SRAM 抽检、按键查询和 ADC 读数，普通模式下蜂鸣器翻转次数为零。三路看门狗心跳正常，堆分配失败为零。
 
 帧率根据固件完成帧计数与主机采样时长估算。翻转计数来自应用下发的输出状态，实际灯光和声音由现场观察确认。未用示波器测量输出脉宽或相位。连续的长串口回复可能跨越多个绘制周期。
 
@@ -152,7 +191,7 @@ uv run tools/check_stm32_core.py --port /dev/cu.usbserial-123
 
 | PROFILE | 复位路径 | 用途 |
 | --- | --- | --- |
-| `panel` | 直启，应用位于 `0x08000000` | 普中四键、DS0 与蜂鸣器、TFT 动画、RAM 文件、按需 SRAM 检查 |
+| `panel` | 直启，应用位于 `0x08000000` | 普中四键、声光、MPU6050、自动主题、TFT 状态页、RAM 文件、按需 SRAM 检查 |
 | `diagnostics` | 直启，应用位于 `0x08000000` | 首刷、LED 心跳、遥测任务、RAM 文件、按需 SRAM 检查及可选外接 OLED |
 | `core` | 16 KiB 引导器 → 单槽应用 `0x08004000` | 引导先打印 `BOOT CONFIRMED A`。LED0 常亮，用 `boot` 查看状态 |
 | `files` | 同 `core` | 仅此配置允许在已识别的 16 MiB SPI NOR 的 `0xFFE000`、`0xFFF000` 两扇区交替写入小文件。测试前确认末尾 8 KiB 可用。未识别外部芯片或文件卷损坏时保持未挂载 |
@@ -174,7 +213,7 @@ python3 tools/test_qemu_stress.py stm32-core stm32-files
 make qemu BOARD=stm32f103-core PROFILE=diagnostics
 ```
 
-常规回归使用原版 QEMU 的 `lm3s6965evb`，运行 Cortex-M3 指令、SysTick、异常和任务切换，串口为 PL011。引脚检查、PWM 参数计算及 SPI NOR 驱动与实板共用，电平、ADC、I²C 应答、SPI 对端均为模拟数据。`core` 模拟 W25Q128，`diagnostics`、`files` 和 `panel` 模拟实测的 GD25Q128。可用 `board key0 down`、`board key0 up`、`board wk_up down`、`board wk_up up` 注入按键。`panel` 还接受 `board key1 down`、`board key1 up`、`board key2 down`、`board key2 up`。只注入原始按键电平，消抖和模式切换由实际应用执行。模拟 TFT 检查绘制区域和刷新帧数。实板不支持按键注入。仿真里的 `board sram` 返回 `Unsupported`。
+常规回归使用原版 QEMU 的 `lm3s6965evb`，运行 Cortex-M3 指令、SysTick、异常和任务切换，串口为 PL011。引脚检查、PWM 参数计算及 SPI NOR 驱动与实板共用，电平、ADC、I²C 应答、SPI 对端均为模拟数据。`core` 模拟 W25Q128，`diagnostics`、`files` 和 `panel` 模拟实测的 GD25Q128。可用 `board key0 down`、`board key0 up`、`board wk_up down`、`board wk_up up` 注入按键。`panel` 还接受 `board key1 down`、`board key1 up`、`board key2 down`、`board key2 up`。只注入原始按键电平，消抖和模式切换由实际应用执行。可用 `board light 3500`、`board light 1200`、`board light off` 模拟暗、亮及光敏离线。`board mpu off`、`board mpu on` 验证离线和重新识别。模拟 TFT 检查绘制区域和刷新帧数。实板不支持按键注入。仿真里的 `board sram` 返回 `Unsupported`。
 
 ### 可选的硬件镜像回归
 

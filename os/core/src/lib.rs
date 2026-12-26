@@ -10,6 +10,7 @@ pub mod event_group;
 pub mod fs;
 pub mod io;
 pub mod memory;
+pub mod periodic;
 pub mod power;
 pub mod resource;
 pub mod storage;
@@ -23,6 +24,7 @@ pub use timer::{TimerId, TimerMode};
 
 pub mod prelude {
     pub use crate::event_group::{EventGroup, EventWaitMode};
+    pub use crate::periodic::PeriodicTask;
     pub use crate::timer::{TimerId, TimerMode};
     pub use crate::{kerror, kinfo, kprint, kprintln, kwarn};
     pub use gienah_hal::{

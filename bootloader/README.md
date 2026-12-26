@@ -45,6 +45,21 @@ The application vector table starts at `0x08003000`. Link application Flash with
 
 The physical loader uses the STM32 Flash controller for two independent journal pages. The inactive application slot is absent on this device, so physical rollback and dual-slot OTA are unavailable.
 
+## STM32F103ZET6 physical layout
+
+The STM32F103ZE has 512 KiB internal Flash and 64 KiB internal SRAM ([ST datasheet](https://www.st.com/resource/en/datasheet/stm32f103ze.pdf)). Its high-density Flash erase pages are 2 KiB ([PM0075, Table 4](https://www.st.com/resource/en/programming_manual/pm0075-stm32f10xxx-flash-memory-programming-stmicroelectronics.pdf)). The core board uses the following layout.
+
+| Range | Role |
+|---|---|
+| `0x08000000..0x08003FFF` | Independent bootloader (16 KiB) |
+| `0x08004000..0x0807EFFF` | Single application slot (492 KiB, including a 32-byte trailer) |
+| `0x0807F000..0x0807F7FF` | First 2 KiB boot metadata page |
+| `0x0807F800..0x0807FFFF` | Second 2 KiB boot metadata page |
+
+`make firmware BOARD=stm32f103-core PROFILE=core` selects the `stm32f103ze` feature in both the loader and the application's boot library. The application vector table starts at `0x08004000` with Flash length `0x7AFE0` and SRAM ending at `0x20010000`. The complete factory image is 512 KiB and must be programmed from `0x08000000`. The loader finishes sending its USART1 output before entering the application's reset vector, which can configure the clock.
+
+The ZE layout uses internal Flash for the single-slot boot and its journal. Physical dual-slot trial/rollback support remains unavailable. The `qemu` feature retains the LM3S layout, including when combined with `stm32f103ze`.
+
 ## Cortex-M3 QEMU layout
 
 | Range | Role |
@@ -73,7 +88,7 @@ The LM3S watchdog cannot be disabled once armed. The application may only feed t
 ```bash
 cargo test -p gienah-bootloader
 python3 -m unittest discover -s tools -p 'test_esp8266_boot_image.py'
-python3 tools/test_bootloader_qemu.py --offline
+python3 tools/test_bootloader_qemu.py
 ```
 
 The Cortex-M3 integration script builds independently linked real RTOS A and B applications, exercises their shell-controlled trial selection and reboot behavior, and waits beyond the trial watchdog timeout after a confirmed boot. It verifies watchdog rollback using a failing application and verifies corrupted image handling. It also builds and packages a physical STM32 single-slot firmware without burning it to hardware.

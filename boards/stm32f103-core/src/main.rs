@@ -47,7 +47,10 @@ fn main() -> ! {
         }
         bsp::FlashStatus::Offline(e, None) => kwarn!("SPI NOR offline: {:?}", e),
     }
-    match gienah_os::device::with_i2c(|bus| bus.probe_address_result(bsp::EEPROM)) {
+    let eeprom = gienah_os::device::with_i2c(|bus| bus.probe_address_result(bsp::EEPROM));
+    #[cfg(feature = "panel")]
+    let info = bsp::panel::board_info(&board.flash, matches!(eeprom, Ok(true)), board.reset);
+    match eeprom {
         Ok(true) => kinfo!("24C02 ACK at 0x50"),
         Ok(false) => kwarn!("24C02 no ACK at 0x50"),
         Err(e) => kwarn!("24C02 offline: {:?}", e),
@@ -71,7 +74,17 @@ fn main() -> ! {
     boot::init();
     // Reserve the mandatory task slots before the optional animation worker.
     #[cfg(feature = "tft-display")]
-    match bsp::show_banner(board.lcd, hz) {
+    match bsp::show_banner(
+        board.lcd,
+        hz,
+        #[cfg(feature = "panel")]
+        info,
+    ) {
+        #[cfg(feature = "panel")]
+        Ok(()) if hz != 8_000_000 => kinfo!(
+            "TFT 480x320 RGB565 | {} | GienahOS boot console / monitor",
+            bsp::TFT_BUS
+        ),
         Ok(()) => kinfo!("TFT 480x320 RGB565 | {} | GienahOS banner", bsp::TFT_BUS),
         Err(e) => kinfo!("TFT offline: {:?}", e),
     }

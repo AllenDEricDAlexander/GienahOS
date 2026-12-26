@@ -8,7 +8,7 @@ description = "GienahOS on STM32F103ZET6 core board V1.3 and Puzhong F103-Z400"
 [features]
 default = ["shell", "demo", "watchdog", "tft-display"]
 tft-display = ["gienah-service/tft-display"]
-panel = ["dep:gienah-panel", "shell", "tft-display"]
+panel = ["dep:gienah-panel", "shell", "tft-display", "gienah-service/tft-monitor"]
 shell = ["gienah-os/shell"]
 fs = ["gienah-os/fs"]
 flash-fs = ["fs", "gienah-os/flash-fs"]

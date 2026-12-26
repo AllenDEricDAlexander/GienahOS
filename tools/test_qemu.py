@@ -215,23 +215,50 @@ def exercise_panel(s):
         s.cmd(f"board {name} up", f"Simulated {name} up")
         s.until("panel status", rf"mode={mode} .*pressed=0x0 events={count}\b")
 
+    s.until("sensors", r"mode=auto theme=light .*raw=1200 .*mpu=online address=0x68")
+    s.cmd("sensors", "accel_mg=500,-250,1000", "gyro_mdps=10000,-5000,2500", "temp_centi_c=3753")
     s.cmd("panel", "mode=SLOW", "beep=off", "events=0")
     press("key0", 1, "FAST", 1)
     press("key0", 1, "DOUBLE", 2)
     press("key1", 2, "FAST", 3)
     s.cmd("panel status", "beep_edges=0")
+    s.until("board lcd", "view=monitor theme=light", timeout=10)
     press("key2", 4, "SOS", 4)
     before = frames()
     s.until("panel status", "mode=SOS led=on beep=on")
     s.until("panel status", "mode=SOS led=off beep=off")
-    check(frames() > before, "Animation stalled during SOS")
+    check(frames() > before, "Status display stalled during SOS")
     press("wk_up", 8, "OFF", 5)
     s.cmd("panel", "mode=OFF led=off beep=off")
     press("wk_up", 8, "FAST", 6)
     s.cmd("panel", "beep=off", "key0=2 key1=1 key2=1 key_up=2")
     s.cmd("panel slow", "mode=SLOW")
+    # Exercise physical-level changes through the same ADC filter and I2C
+    # driver as the real panel. The dead band must preserve the active theme.
+    s.cmd("board light 4096", "Usage:")
+    s.cmd("board light 3500", "Simulated light 3500")
+    s.until("board lcd", "view=monitor theme=dark")
+    s.cmd("board light 2200", "Simulated light 2200")
+    s.until("sensors", "theme=dark light=online raw=2200")
+    s.cmd("board mpu off", "Simulated mpu off")
+    s.until("sensors", "mpu=offline address=none accel_mg=none gyro_mdps=none")
+    s.cmd("board eeprom 0", "24C02[0]=0xFF")
+    s.cmd("board light off", "Simulated light off")
+    s.until("sensors", "theme=dark light=offline raw=none")
+    s.cmd("sensors light", "mode=manual theme=light")
+    s.until("board lcd", "view=monitor theme=light")
+    s.cmd("board mpu on", "Simulated mpu on")
+    s.cmd("board light 3200", "Simulated light 3200")
+    s.until("sensors", r"mode=manual theme=light .*raw=3200 .*mpu=online")
+    s.cmd("sensors auto", "mode=auto")
+    s.until("board lcd", "view=monitor theme=dark")
+    s.cmd("board light 1200", "Simulated light 1200")
+    s.until("board lcd", "view=monitor theme=light")
+    s.cmd("board lcd logo", "view=logo")
+    s.cmd("board lcd monitor", "view=monitor")
+    s.cmd("sensors invalid", "Usage:")
     if s.plan.watchdog:
-        s.cmd("sys", "Watchdog enabled=true clients=3", "expired=false")
+        s.cmd("sys", "Watchdog enabled=true clients=4", "expired=false")
 
 
 def exercise_core_board(s, banner, devices, demo):
@@ -253,7 +280,7 @@ def exercise_core_board(s, banner, devices, demo):
     s.cmd("board led1 on", "LED1(PE5)=on")
     if s.plan.panel:
         exercise_panel(s)
-        for pin in (24, 66, 67):  # PB8 buzzer, PE2/PE3 buttons
+        for pin in (24, 66, 67, 88):  # PB8 buzzer, PE2/PE3 buttons, PF8 light
             s.cmd(f"gpio mode {pin} out", "resource busy")
     else:
         s.cmd("board key0 down", "KEY0(PE4)=down", "WK_UP(PA0)=up")
@@ -416,16 +443,17 @@ def test_plan(plan, image):
                     r"^\d+\s+(\w+)\s+\w+\s+(\d+)/", tasks, re.MULTILINE
                 )
             }
-            order = ("panel_keys", "panel_signal", "tft_anim", "os_shell")
+            order = ("panel_keys", "panel_signal", "panel_sense", "tft_anim", "os_shell")
             check(all(name in priorities for name in order), tasks)
-            keys, signal, screen, shell = (priorities[name] for name in order)
-            check(keys > signal > screen > shell, tasks)
+            keys, signal, sense, screen, shell = (priorities[name] for name in order)
+            check(keys > signal > sense > screen > shell, tasks)
         for name, enabled in (
             ("sensor_tx", demo),
             ("worker_rx", demo),
             ("led_blinky", demo and not network),
             ("panel_keys", plan.panel),
             ("panel_signal", plan.panel),
+            ("panel_sense", plan.panel),
             ("tft_anim", "tft-display" in plan.services),
             ("iot_led_fx", network),
             ("iot_btn_rst", network),

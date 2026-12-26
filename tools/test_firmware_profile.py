@@ -96,7 +96,7 @@ class Profiles(unittest.TestCase):
     def test_minimum_is_exact_aligned_heap_requirement(self):
         for profile in PROFILES:
             plan = load(profile, qemu=True)
-            static = {"IDLE", "tft_anim", "panel_keys", "panel_signal"}
+            static = {"IDLE", "tft_anim", "panel_keys", "panel_signal", "panel_sense"}
             budget = sum(size + 64 for task, size in plan.task_stacks.items() if task not in static)
             self.assertEqual(plan.heap_min_bytes % 16, 0)
             self.assertGreaterEqual(plan.heap_min_bytes * 7, budget * 8)
@@ -215,7 +215,8 @@ class Profiles(unittest.TestCase):
             self.assertTrue(p.panel and not p.iot)
             self.assertEqual(set(p.services), {"shell", "led-effect", "tft-display"})
             self.assertNotIn("demo", p.features)
-            self.assertEqual(p.task_slots_needed, 5)
+            self.assertEqual(p.task_slots_needed, 6)
+            self.assertTrue({"mpu6050", "adc3-light"}.issubset(p.drivers))
             self.assertEqual(
                 p.task_stacks,
                 {
@@ -223,7 +224,8 @@ class Profiles(unittest.TestCase):
                     "os_shell": 2304,
                     "panel_keys": 768,
                     "panel_signal": 768,
-                    "tft_anim": 2048,
+                    "panel_sense": 2048,
+                    "tft_anim": 4096,
                 },
             )
             self.assertEqual(p.heap_min_bytes, load("core", STM32_CORE, qemu).heap_min_bytes)
@@ -233,7 +235,7 @@ class Profiles(unittest.TestCase):
                 resolve(base, board, "wrong-board")
         for extra in (
             {"os": {"demo": True}},
-            {"kernel": {"max_tasks": 4}},
+            {"kernel": {"max_tasks": 5}},
             {"services": {"enabled": ["wifi-scan"]}},
             {"services": {"enabled": ["mqtt-client"]}},
             {"services": {"enabled": ["ota"]}},

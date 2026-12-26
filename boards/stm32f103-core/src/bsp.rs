@@ -119,6 +119,8 @@ pub fn init() -> Board {
         (E.pin(2), Owner::BUTTON),
         #[cfg(feature = "panel")]
         (B.pin(8), Owner::BOARD),
+        #[cfg(feature = "panel")]
+        (F.pin(8), Owner::ADC),
         (B.pin(6), Owner::I2C),
         (B.pin(7), Owner::I2C),
         (B.pin(12), Owner::SPI),
@@ -137,6 +139,9 @@ pub fn init() -> Board {
     let bus = device::find("i2c0").expect("I2C bus");
     resource::reserve(Resource::I2cAddress { bus, addr7: EEPROM }, Owner::BOARD)
         .expect("24C02 address");
+    #[cfg(feature = "panel")]
+    resource::reserve(Resource::I2cAddress { bus, addr7: 0x68 }, Owner::BOARD)
+        .expect("MPU6050 address");
     #[cfg(feature = "ext-oled")]
     {
         use gienah_os::drivers::Ssd1306SharedI2c;
@@ -171,7 +176,11 @@ pub fn init() -> Board {
 pub use platform::enable_watchdog;
 
 #[cfg(feature = "tft-display")]
-pub fn show_banner(panel: platform::Lcd, hz: u32) -> Result<(), HalError> {
+pub fn show_banner(
+    panel: platform::Lcd,
+    hz: u32,
+    #[cfg(feature = "panel")] info: tft::monitor::BoardInfo,
+) -> Result<(), HalError> {
     let clock = match hz {
         72_000_000 => "72 MHz",
         8_000_000 => "8 MHz",
@@ -185,11 +194,18 @@ pub fn show_banner(panel: platform::Lcd, hz: u32) -> Result<(), HalError> {
         version: env!("CARGO_PKG_VERSION"),
         landscape: 0xe0,
     };
+    const STACK: usize = if cfg!(feature = "panel") { 4096 } else { 2048 };
     let stack = if hz == 72_000_000 || cfg!(feature = "qemu") {
-        cortex_m::singleton!(: [u8; 2048] = [0; 2048]).map(|storage| &mut storage[..])
+        cortex_m::singleton!(: [u8; STACK] = [0; STACK]).map(|storage| &mut storage[..])
     } else {
         None
     };
+    #[cfg(feature = "panel")]
+    if let Some(stack) = stack {
+        use tft::monitor::Monitor;
+        let view = cortex_m::singleton!(: Monitor = Monitor::new(info, panel::live)).unwrap();
+        return DISPLAY.attach_monitor(panel, config, stack, view);
+    }
     DISPLAY.attach(panel, config, stack)
 }
 

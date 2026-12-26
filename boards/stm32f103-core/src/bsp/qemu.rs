@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(feature = "panel")]
+use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU8, Ordering};
 use cortex_m::singleton;
 use gienah_os::qemu_sim::{
     w25q128::{ChipSelect, NorSpi},
@@ -60,7 +62,149 @@ impl tft::Panel for Lcd {
 }
 
 #[cfg(feature = "panel")]
-static KEYS: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+static KEYS: AtomicU8 = AtomicU8::new(0);
+
+#[cfg(feature = "panel")]
+const LIGHT_DISCONNECTED: u16 = u16::MAX;
+#[cfg(feature = "panel")]
+static LIGHT_RAW: AtomicU16 = AtomicU16::new(1200);
+
+#[cfg(feature = "panel")]
+pub struct Light;
+
+#[cfg(feature = "panel")]
+impl gienah_panel::sensing::Light for Light {
+    fn read_raw(&mut self) -> Result<u16, HalError> {
+        match LIGHT_RAW.load(Ordering::Relaxed) {
+            LIGHT_DISCONNECTED => Err(HalError::NotAttached),
+            raw => Ok(raw),
+        }
+    }
+}
+
+// Low bit is the connection state. Advance the upper bits on disconnect
+// so that even a rapid off/on transition makes the virtual sensor restart
+// in its power-on state on the next I2C transaction.
+#[cfg(feature = "panel")]
+static MPU_LINK: AtomicU32 = AtomicU32::new(1);
+
+#[cfg(feature = "panel")]
+struct PanelI2cBus {
+    peers: VirtualI2cBus,
+    mpu: [u8; 0x80],
+    mpu_link: u32,
+    mpu_pointer: usize,
+}
+
+#[cfg(feature = "panel")]
+impl PanelI2cBus {
+    const MPU_ADDRESS: u8 = 0x68;
+
+    const fn reset_mpu() -> [u8; 0x80] {
+        let mut registers = [0; 0x80];
+        registers[0x75] = Self::MPU_ADDRESS; // WHO_AM_I
+        registers[0x6b] = 0x40; // PWR_MGMT_1: sleep after reset
+
+        // ACCEL XYZ ±2 g, temperature, GYRO XYZ ±2000 deg/s.
+        // The real driver decodes this burst as signed big-endian values.
+        let sample = [8192_i16, -4096, 16384, 340, 164, -82, 41];
+        let mut i = 0;
+        while i < sample.len() {
+            let bytes = sample[i].to_be_bytes();
+            registers[0x3b + i * 2] = bytes[0];
+            registers[0x3c + i * 2] = bytes[1];
+            i += 1;
+        }
+        registers
+    }
+
+    const fn new() -> Self {
+        Self {
+            peers: VirtualI2cBus::with_24c02(),
+            mpu: Self::reset_mpu(),
+            mpu_link: 1,
+            mpu_pointer: 0,
+        }
+    }
+
+    fn check_mpu(&mut self) -> Result<(), HalError> {
+        let link = MPU_LINK.load(Ordering::Relaxed);
+        if link & 1 == 0 {
+            return Err(HalError::BusNack);
+        }
+        if self.mpu_link != link {
+            self.mpu = Self::reset_mpu();
+            self.mpu_pointer = 0;
+            self.mpu_link = link;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "panel")]
+impl I2cBus for PanelI2cBus {
+    fn write(&mut self, addr7: u8, bytes: &[u8]) -> Result<(), HalError> {
+        if addr7 != Self::MPU_ADDRESS {
+            return self.peers.write(addr7, bytes);
+        }
+        self.check_mpu()?;
+        match bytes {
+            [] => Ok(()), // address-only probe
+            [reg] if usize::from(*reg) < self.mpu.len() => {
+                self.mpu_pointer = usize::from(*reg);
+                Ok(())
+            }
+            // The polling driver writes these writable configuration
+            // registers. WHO_AM_I and the measurement bytes are read-only.
+            [reg @ (0x19..=0x1c | 0x23 | 0x38 | 0x6a..=0x6c), value] => {
+                self.mpu[usize::from(*reg)] = *value;
+                self.mpu_pointer = usize::from(*reg) + 1;
+                Ok(())
+            }
+            _ => Err(HalError::Unsupported),
+        }
+    }
+
+    fn read(&mut self, addr7: u8, data: &mut [u8]) -> Result<(), HalError> {
+        if addr7 != Self::MPU_ADDRESS {
+            return self.peers.read(addr7, data);
+        }
+        self.check_mpu()?;
+        // The fixture supplies a fresh burst only after the polling
+        // configuration has enabled all axes, the filter and the PLL.
+        // An unnoticed disconnect/reconnect must reinitialize the sensor.
+        if self.mpu_pointer == 0x3b
+            && data.len() == 14
+            && (self.mpu[0x6b] != 0x01
+                || self.mpu[0x6c] != 0x00
+                || self.mpu[0x19] != 19
+                || self.mpu[0x1a] != 0x04
+                || self.mpu[0x1b] != 0x18
+                || self.mpu[0x1c] != 0x00)
+        {
+            return Err(HalError::ProtocolError);
+        }
+        let end = self
+            .mpu_pointer
+            .checked_add(data.len())
+            .ok_or(HalError::InvalidChannel)?;
+        let bytes = self
+            .mpu
+            .get(self.mpu_pointer..end)
+            .ok_or(HalError::InvalidChannel)?;
+        data.copy_from_slice(bytes);
+        self.mpu_pointer = end;
+        Ok(())
+    }
+
+    fn write_read(&mut self, addr7: u8, write: &[u8], read: &mut [u8]) -> Result<(), HalError> {
+        if addr7 != Self::MPU_ADDRESS {
+            return self.peers.write_read(addr7, write, read);
+        }
+        self.write(addr7, write)?;
+        self.read(addr7, read)
+    }
+}
 
 #[cfg(feature = "panel")]
 pub struct Keys;
@@ -68,7 +212,7 @@ pub struct Keys;
 #[cfg(feature = "panel")]
 impl gienah_panel::tasks::Keys for Keys {
     fn pressed(&self) -> u8 {
-        KEYS.load(core::sync::atomic::Ordering::Relaxed)
+        KEYS.load(Ordering::Relaxed)
     }
 }
 
@@ -82,14 +226,38 @@ impl gienah_panel::tasks::Signals for Signals {
     }
 }
 
-// Inject an input level only. The same debounce logic and output tasks as
-// on the device handle the edge on subsequent RTOS ticks.
+// Inject virtual input levels or device presence. The actual panel tasks
+// handle debounce, filtering and sensor recovery on subsequent RTOS ticks.
 #[cfg(feature = "panel")]
 pub(super) fn inject_key(args: &str, out: &mut dyn core::fmt::Write) -> bool {
-    use core::sync::atomic::Ordering;
     let Some((name, level)) = args.split_once(' ') else {
         return false;
     };
+    if name == "light" {
+        if level == "off" {
+            LIGHT_RAW.store(LIGHT_DISCONNECTED, Ordering::Relaxed);
+            let _ = writeln!(out, "Simulated light off");
+        } else if let Some(raw) = level.parse::<u16>().ok().filter(|raw| *raw <= 4095) {
+            LIGHT_RAW.store(raw, Ordering::Relaxed);
+            let _ = writeln!(out, "Simulated light {}", raw);
+        } else {
+            let _ = writeln!(out, "Usage: board light <0..4095|off>");
+        }
+        return true;
+    }
+    if name == "mpu" {
+        let link = MPU_LINK.load(Ordering::Relaxed);
+        match level {
+            "on" => MPU_LINK.store(link | 1, Ordering::Relaxed),
+            "off" => MPU_LINK.store(link.wrapping_add(2) & !1, Ordering::Relaxed),
+            _ => {
+                let _ = writeln!(out, "Usage: board mpu <on|off>");
+                return true;
+            }
+        }
+        let _ = writeln!(out, "Simulated mpu {}", level);
+        return true;
+    }
     let mask = match name {
         "key0" => 1,
         "key1" => 2,
@@ -116,11 +284,19 @@ pub(super) fn init() -> (Board, Controls) {
     let gpio = singleton!(: Stm32GpioBank = Stm32GpioBank::with_filter(header_pin)).unwrap();
     let pwm = singleton!(: Stm32Tim2Pwm = Stm32Tim2Pwm::new(Stm32Clock::PLL72.tim2_hz())).unwrap();
     let adc = singleton!(: Stm32Adc1 = Stm32Adc1::new()).unwrap();
+    #[cfg(feature = "panel")]
+    let i2c = singleton!(: PanelI2cBus = PanelI2cBus::new()).unwrap();
+    #[cfg(not(feature = "panel"))]
     let i2c = singleton!(: VirtualI2cBus = VirtualI2cBus::with_24c02()).unwrap();
     device::register_gpio_named("gpio0", "qemu-gpio(PA..PG)", gpio).expect("GPIO");
     device::register_pwm_named("pwm0", "qemu-tim2-pwm(PA1..3)", pwm).expect("PWM");
     device::register_adc_named("adc0", "qemu-adc1-12bit", adc).expect("ADC");
-    device::register_i2c_named("i2c0", "qemu-i2c(24C02,OLED)", i2c).expect("I2C");
+    let i2c_description = if cfg!(feature = "panel") {
+        "qemu-i2c(24C02,OLED,MPU6050)"
+    } else {
+        "qemu-i2c(24C02,OLED)"
+    };
+    device::register_i2c_named("i2c0", i2c_description, i2c).expect("I2C");
     let mem = singleton!(: [u8; 8192] = [0; 8192]).unwrap();
     // Exercise the fitted GD25Q128 in diagnostics/files and the schematic's
     // W25Q128 in core. Only the simulated SPI peer chooses the part.
@@ -148,6 +324,7 @@ pub(super) fn init() -> (Board, Controls) {
         pins: panel::Pins {
             keys: Keys,
             signals: Signals,
+            light: Light,
         },
         #[cfg(feature = "tft-display")]
         lcd: Lcd,

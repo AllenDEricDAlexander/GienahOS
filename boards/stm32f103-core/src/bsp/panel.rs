@@ -1,19 +1,61 @@
 //! Wire the Puzhong F103-Z400 inputs and outputs to the panel application.
 //! These tasks never borrow the display, the SRAM bus or the shell's LED1.
-use super::{platform, DISPLAY};
+use super::{platform, FlashStatus, DISPLAY};
 use cortex_m::singleton;
 use gienah_os::{prelude::*, shell, watchdog};
 use gienah_panel::{
+    sensing::{SensorTask, Sensors},
     tasks::{KeyTask, SignalTask},
     Panel,
 };
+use gienah_service::tft::monitor::{BoardInfo, Snapshot};
 
 pub struct Pins {
+    pub light: platform::Light,
     pub keys: platform::Keys,
     pub signals: platform::Signals,
 }
 
 pub(super) static APP: Panel = Panel::new();
+
+static SENSORS: Sensors = Sensors::new();
+
+pub(super) fn live() -> Snapshot {
+    let led1 = super::with_controls(|io| Ok(io.led1.is_on())).unwrap_or(false);
+    APP.snapshot(&SENSORS, led1)
+}
+
+/// Address differences measure image bytes through the last initialised
+/// datum, and SRAM through .uninit, including static stacks and the OS heap.
+pub fn board_info(flash: &FlashStatus, eeprom: bool, reset: &'static str) -> BoardInfo {
+    extern "C" {
+        static __vector_table: u8;
+        static __sidata: u8;
+        static __sdata: u8;
+        static __edata: u8;
+        static __euninit: u8;
+    }
+    let data = core::ptr::addr_of!(__sdata) as u32;
+    let image = core::ptr::addr_of!(__sidata) as u32 - core::ptr::addr_of!(__vector_table) as u32;
+    let used = image + (core::ptr::addr_of!(__edata) as u32 - data);
+    BoardInfo {
+        reset,
+        flash_used: used,
+        flash_total: if cfg!(feature = "qemu") {
+            256 * 1024
+        } else {
+            512 * 1024
+        },
+        static_ram: core::ptr::addr_of!(__euninit) as u32 - data,
+        ram_total: 64 * 1024,
+        nor: match flash {
+            FlashStatus::Online(name, _) => Some(name),
+            FlashStatus::Offline(_, _) => None,
+        },
+        eeprom,
+        simulated: cfg!(feature = "qemu"),
+    }
+}
 
 pub fn start(pins: Pins) -> Result<(), KernelError> {
     let heartbeat = || -> Result<_, KernelError> {
@@ -30,6 +72,13 @@ pub fn start(pins: Pins) -> Result<(), KernelError> {
     keys.start(singleton!(: [u8; 768] = [0; 768]).unwrap())?;
     signals.start(singleton!(: [u8; 768] = [0; 768]).unwrap())?;
 
+    let bus = gienah_os::device::find("i2c0").expect("panel bus");
+    let sensor = SensorTask::new(&SENSORS, pins.light, bus, heartbeat()?);
+    let task = singleton!(: SensorTask<platform::Light> = sensor).unwrap();
+    task.start(singleton!(: [u8; 2048] = [0; 2048]).unwrap())?;
+    shell::register_command("sensors", "status | auto | dark | light", |args, out| {
+        SENSORS.command(args, out)
+    })?;
     shell::register_command(
         "panel",
         "status | slow | fast | double | on | off | sos | next | prev",
@@ -37,10 +86,11 @@ pub fn start(pins: Pins) -> Result<(), KernelError> {
     )?;
     shell::register_command(
         "stats",
-        "Panel input, signal and display counters",
+        "Panel inputs, signals, display and sensors",
         |_, out| {
             APP.command("status", out);
             DISPLAY.command("", out);
+            SENSORS.command("status", out);
         },
     )?;
     Ok(())

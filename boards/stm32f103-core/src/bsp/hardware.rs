@@ -101,6 +101,19 @@ impl gienah_panel::tasks::Keys for Keys {
 }
 
 #[cfg(feature = "panel")]
+pub struct Light(Result<gienah_stm32f1_hal::Stm32Adc3Light, HalError>);
+
+#[cfg(feature = "panel")]
+impl gienah_panel::sensing::Light for Light {
+    fn read_raw(&mut self) -> Result<u16, HalError> {
+        match &mut self.0 {
+            Ok(adc) => adc.read_raw(),
+            Err(error) => Err(*error),
+        }
+    }
+}
+
+#[cfg(feature = "panel")]
 pub struct Signals {
     led: Pin,
     buzzer: Pin,
@@ -134,6 +147,7 @@ pub(super) fn init() -> (Board, Controls) {
     let led0 = ActiveLowLed(Pin::into_push_pull_output(B, 5, true));
     #[cfg(feature = "panel")]
     let pins = panel::Pins {
+        light: Light(gienah_stm32f1_hal::Stm32Adc3Light::new(dp.ADC3, clock)),
         signals: Signals {
             buzzer: Pin::into_push_pull_output(B, 8, false),
             led: Pin::into_push_pull_output(B, 5, true),

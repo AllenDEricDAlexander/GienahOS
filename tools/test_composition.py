@@ -72,6 +72,7 @@ class Composition(unittest.TestCase):
         if plan.board == STM32_CORE:
             self.assertIn("high", packages["gienah-stm32f1-hal"])
             if plan.panel:
+                self.assertIn("tft-monitor", packages["gienah-service"])
                 self.assertNotIn("demo", packages["gienah-os"])
                 self.assertFalse(
                     {"http-server", "mqtt-client", "wifi-scan", "ota"} & packages["gienah-service"]

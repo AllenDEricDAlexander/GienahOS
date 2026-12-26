@@ -194,7 +194,7 @@ def resolve(data, board, name, qemu=False):
     if board == STM32_CORE:
         drivers.update(("24c02", "w25q128", "gd25q128"))
         if panel:
-            drivers.update(("z400-keys", "active-buzzer"))
+            drivers.update(("z400-keys", "active-buzzer", "mpu6050", "adc3-light"))
         if not qemu:
             drivers.add("tft-dcs")
             services.add("tft-display")
@@ -256,10 +256,10 @@ def resolve(data, board, name, qemu=False):
         if demo:
             task_stacks.update(worker_rx=1152 if arm else 1408, sensor_tx=768, led_blinky=768)
         if panel:
-            task_stacks.update(panel_keys=768, panel_signal=768)
+            task_stacks.update(panel_keys=768, panel_signal=768, panel_sense=2048)
         if "tft-display" in services:
             # Worst case: a detected TFT at 72 MHz starts the animation task.
-            task_stacks["tft_anim"] = 2048
+            task_stacks["tft_anim"] = 4096 if panel else 2048
         if net:
             task_stacks.update(iot_led_fx=1280, iot_btn_rst=2048)
             if web:
@@ -269,7 +269,7 @@ def resolve(data, board, name, qemu=False):
                 4608 if ota else 3072 if mqtt else 2304
             )
     needed = len(task_stacks) + int(rollback)
-    static = {"IDLE", "tft_anim", "panel_keys", "panel_signal"}
+    static = {"IDLE", "tft_anim", "panel_keys", "panel_signal", "panel_sense"}
     dynamic = [size for task, size in task_stacks.items() if task not in static]
     reserved = sum(dynamic) + 64 * len(dynamic)
     max_tasks = limit("max_tasks", 12, 4, 32)

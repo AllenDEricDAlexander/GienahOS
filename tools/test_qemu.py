@@ -308,6 +308,7 @@ def exercise_panel_io(s):
     s.cmd("io", "page=overview", "mode=pattern", "matrix_error=None", "mcu_centi_c=",
           "pa1=pot", "ir=true", "touch=default", absent=("mcu_centi_c=--",))
     s.cmd("board touch 480 320", "Usage:")
+    s.cmd("board touch rail 480", "Usage:")
     s.cmd("board pot 4096", "Usage:")
     s.cmd("board ir 123", "Usage:")
     s.cmd("io brightness 101", "Usage:")
@@ -315,8 +316,24 @@ def exercise_panel_io(s):
     tap(220, 300)
     s.cmd("io", "page=overview", "taps=0")
     s.cmd("board lcd monitor", "view=monitor")
+    # A stuck vertical channel must never become a tap at an invented height.
+    # A brief contact does nothing. A hold can only select a navigation column.
+    time.sleep(0.15)
+    s.cmd("board touch rail 240", "Simulated touch rail")
+    time.sleep(0.1)
+    s.cmd("board touch up", "Simulated touch up")
+    time.sleep(0.08)
+    s.cmd("io", "page=overview", "taps=0", "nav_holds=0")
+    for count, (x, page) in enumerate(((240, "lights"), (397, "clock"), (85, "overview")), 1):
+        s.cmd(f"board touch rail {x}", "Simulated touch rail")
+        s.until("io", f"nav_holds={count}")
+        s.cmd("io", f"page={page}", "limited=true", f"nav_holds={count}", "taps=0")
+        s.cmd("board touch up", "Simulated touch up")
+        time.sleep(0.12)
+    s.cmd("io", "mode=pattern", "brightness=58", "cal=None")
     tap(220, 300)
     s.until("io", "page=lights")
+    s.cmd("io", "limited=false", "taps=1")
     tap(430, 82)
     s.cmd("io", "mode=chase", "taps=2")
     tap(210, 155)
@@ -378,6 +395,11 @@ def exercise_panel_io(s):
     s.cmd("rtc alarm clear", "alarm=unset")
     tap(240, 66)
     s.cmd("io", "page=edit")
+    s.cmd("board touch rail 390", "Simulated touch rail")
+    time.sleep(0.55)
+    s.cmd("board touch up", "Simulated touch up")
+    time.sleep(0.08)
+    s.cmd("io", "page=edit", "nav_holds=3")
     tap(123, 117)  # 2029, February clamps to 28
     tap(123, 209)  # hour +1
     tap(357, 251)
@@ -390,6 +412,11 @@ def exercise_panel_io(s):
     # six-axis record must remain valid and its first byte must be unchanged.
     tap(378, 232)
     s.until("io", r"cal=Some\(0\)")
+    s.cmd("board touch rail 230", "Simulated touch rail")
+    time.sleep(0.55)
+    s.cmd("board touch up", "Simulated touch up")
+    time.sleep(0.08)
+    s.cmd("io", "page=clock", "cal=Some(0)", "nav_holds=3")
     for i, (x, y) in enumerate(((30, 30), (450, 30), (450, 290), (30, 290))):
         tap(x, y)
         if i < 3:

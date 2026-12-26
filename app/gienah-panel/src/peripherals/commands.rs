@@ -23,6 +23,7 @@ struct Report {
     raw: Option<(u16, u16)>,
     point: Option<(u16, u16)>,
     taps: u32,
+    diagnostics: TouchDiagnostics,
     source: &'static str,
 }
 
@@ -82,6 +83,12 @@ impl Report {
             out,
             "touch={} taps={} raw={:?} point={:?} cal={:?}",
             self.source, self.taps, self.raw, self.point, v.calibration
+        )?;
+        let d = self.diagnostics;
+        writeln!(
+            out,
+            "touch_xy={} noise={} x_rail={} last_rail={:?} limited={} nav_holds={}",
+            d.points, d.noise, d.saturated, d.last_fault, v.touch_limited, d.nav_holds
         )
     }
 }
@@ -108,6 +115,7 @@ impl<B: ClockBackend, I: ExtraInputs, T: TouchScreen, L: LightOutputs> Runtime<B
             raw: self.last_raw,
             point: self.last_pixel,
             taps: self.taps,
+            diagnostics: self.touch_diagnostics,
             source: self.calibration_source,
         }
     }

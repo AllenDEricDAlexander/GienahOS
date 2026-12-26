@@ -67,10 +67,9 @@ impl TouchScreen for Touch {
         if !sensor.pressed() {
             return TouchSample::Up;
         }
-        match sensor.read() {
-            Some((x, y)) => TouchSample::Down(x, y),
-            None => TouchSample::Noise,
-        }
+        sensor
+            .read_contact()
+            .map_or(TouchSample::Noise, TouchSample::from_contact)
     }
 }
 

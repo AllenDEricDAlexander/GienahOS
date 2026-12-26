@@ -223,7 +223,9 @@ fn header(c: &mut Canvas, p: Palette, s: &Snapshot, secs: u32) {
     if c.area.x < 165 {
         brand(c, p);
     }
-    if c.overlaps(rect(180, 0, 155, 44)) {
+    if s.panel.touch_limited {
+        c.center(260, 28, Label, p.warn, "触摸异常 按0.4s切换");
+    } else if c.overlaps(rect(180, 0, 155, 44)) {
         if s.dark {
             c.dot(200, 22, 8, p.violet);
             c.dot(204, 19, 7, p.bg);

@@ -19,7 +19,8 @@ const NO_IR: u16 = 0x100;
 static POT_RAW: AtomicU16 = AtomicU16::new(2048);
 static CAP_DOWN: AtomicBool = AtomicBool::new(false);
 static IR: AtomicU16 = AtomicU16::new(NO_IR);
-// Zero is released; a nonzero word packs both 12-bit raw samples.
+// Zero is released. Bit 31 injects the X/Z saturation seen on the real panel.
+const RAIL: u32 = 1 << 31;
 static POSITION: AtomicU32 = AtomicU32::new(0);
 
 struct ClaimedIr {
@@ -145,6 +146,13 @@ impl TouchScreen for Touch {
         let position = POSITION.load(Ordering::Relaxed);
         if position == 0 {
             TouchSample::Up
+        } else if position & RAIL != 0 {
+            TouchSample::from_contact(gienah_os::drivers::xpt2046::Contact {
+                x: 4091,
+                y: position as u16,
+                z1: 4087,
+                z2: 4091,
+            })
         } else {
             TouchSample::Down(position as u16, (position >> 16) as u16)
         }
@@ -175,6 +183,13 @@ pub(super) fn inject(name: &str, args: &str, out: &mut dyn Write) -> bool {
             if args == "up" {
                 POSITION.store(0, Ordering::Relaxed);
                 let _ = writeln!(out, "Simulated touch up");
+            } else if let Some(x) = args
+                .strip_prefix("rail ")
+                .and_then(|x| x.parse::<u16>().ok())
+                .filter(|x| *x < 480)
+            {
+                POSITION.store(RAIL | u32::from(3700 - x * 7), Ordering::Relaxed);
+                let _ = writeln!(out, "Simulated touch rail {x}");
             } else if let Some((x, y)) = touch_point(args) {
                 let raw_x = 600 + y * 8;
                 let raw_y = 3700 - x * 7;
@@ -182,7 +197,7 @@ pub(super) fn inject(name: &str, args: &str, out: &mut dyn Write) -> bool {
                 POSITION.store(word, Ordering::Relaxed);
                 let _ = writeln!(out, "Simulated touch {x} {y}");
             } else {
-                let _ = writeln!(out, "Usage: board touch <0..479> <0..319>|up");
+                let _ = writeln!(out, "Usage: board touch <0..479> <0..319>|rail <0..479>|up");
             }
         }
         "pot" => {

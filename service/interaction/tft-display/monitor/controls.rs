@@ -67,6 +67,8 @@ pub struct Controls {
     pub potentiometer: Option<u8>,
     pub input_mode: InputMode,
     pub touch_pressed: bool,
+    /// The last screen contact had only a usable horizontal coordinate.
+    pub touch_limited: bool,
     pub ir_code: Option<u32>,
     pub alarm: Option<(u8, u8)>,
     pub alarm_enabled: bool,
@@ -90,6 +92,7 @@ impl Controls {
         potentiometer: None,
         input_mode: InputMode::Off,
         touch_pressed: false,
+        touch_limited: false,
         ir_code: None,
         alarm: None,
         alarm_enabled: false,
@@ -183,6 +186,15 @@ pub(super) const EDIT_FIELDS: [EditField; 6] = [
 
 fn contains(r: Rect, x: i16, y: i16) -> bool {
     x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+}
+
+/// Single-axis navigation is confined to the interior of a tab's column.
+/// In particular it cannot produce a control action or an editing command.
+pub fn navigation_column(x: u16) -> Option<Page> {
+    let x = i16::try_from(x).ok()?;
+    NAV.iter()
+        .find(|(r, _, _)| (r.x + 8..r.x + r.w - 8).contains(&x))
+        .map(|(_, page, _)| *page)
 }
 
 /// Translate a debounced point in landscape panel coordinates into an intent.

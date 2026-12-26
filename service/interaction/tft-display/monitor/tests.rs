@@ -412,6 +412,15 @@ fn control_pages_repaint_consistently() {
     lcd.draw(&mut m, &mut anim, 1040);
     assert!(lcd.writes < 480 * 320 / 3);
     lcd.check_live(&m);
+    for (now, limited) in [(1050, true), (1060, false)] {
+        INTERACTIVE_SOURCE.lock().unwrap().panel.touch_limited = limited;
+        lcd.draw(&mut m, &mut anim, now);
+        lcd.check_live(&m);
+        assert!(lcd.writes < 480 * 44);
+        if limited {
+            lcd.save("touch-limited.raw");
+        }
+    }
 
     {
         let mut s = INTERACTIVE_SOURCE.lock().unwrap();

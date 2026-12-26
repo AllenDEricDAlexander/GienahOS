@@ -19,7 +19,16 @@ use gienah_os_core::{
 use gienah_service::tft::monitor::{hit_test, Action, Controls, DateTime, InputMode, Page, Theme};
 use lights::Lights;
 use remote::{Key, Remote};
-use touch::{Calibration, Mapping, Press};
+use touch::{Calibration, Gesture, Mapping, Press};
+
+#[derive(Default, Clone, Copy)]
+struct TouchDiagnostics {
+    points: u32,
+    noise: u32,
+    saturated: u32,
+    last_fault: Option<[u16; 4]>,
+    nav_holds: u32,
+}
 
 pub struct Ports<B, I, T, L> {
     pub clock: B,
@@ -51,6 +60,7 @@ struct Runtime<B: ClockBackend, I, T, L> {
     last_raw: Option<(u16, u16)>,
     last_pixel: Option<(u16, u16)>,
     taps: u32,
+    touch_diagnostics: TouchDiagnostics,
     remote: Remote,
     pot_raw: Option<u16>,
     cpu: Option<CpuTemperature>,
@@ -152,6 +162,7 @@ impl<B: ClockBackend, I: ExtraInputs, T: TouchScreen, L: LightOutputs> Periphera
                     last_raw: None,
                     last_pixel: None,
                     taps: 0,
+                    touch_diagnostics: TouchDiagnostics::default(),
                     remote: Remote::default(),
                     pot_raw: None,
                     cpu: None,
@@ -282,9 +293,35 @@ impl<B: ClockBackend, I: ExtraInputs, T: TouchScreen, L: LightOutputs> Runtime<B
             Some(true) => {}
         }
         let sample = self.touch.sample();
-        let Some(raw) = self.press.sample(sample, self.calibration.is_some()) else {
-            return;
+        let diag = &mut self.touch_diagnostics;
+        match sample {
+            TouchSample::Up => {}
+            TouchSample::Noise => diag.noise = diag.noise.wrapping_add(1),
+            TouchSample::Down(..) => diag.points = diag.points.wrapping_add(1),
+            TouchSample::SaturatedX(c) => {
+                diag.saturated = diag.saturated.wrapping_add(1);
+                diag.last_fault = Some([c.x, c.y, c.z1, c.z2]);
+            }
+        }
+        let gesture = self
+            .press
+            .sample(sample, now, &self.mapping, self.calibration.is_some());
+        if self.press.limited_contact() {
+            self.view.touch_limited = true;
+        }
+        let raw = match gesture {
+            None => return,
+            Some(Gesture::Navigate(page)) => {
+                // A single axis cannot confirm alarm, edit or calibration actions.
+                if self.view.page != Page::EditClock && !panel.signals().1 {
+                    diag.nav_holds = diag.nav_holds.wrapping_add(1);
+                    self.apply(Action::Page(page), now, panel, sensors);
+                }
+                return;
+            }
+            Some(Gesture::Point(x, y)) => (x, y),
         };
+        self.view.touch_limited = false;
         self.last_raw = Some(raw);
         self.taps = self.taps.wrapping_add(1);
         self.last_pixel = self.mapping.position(raw);

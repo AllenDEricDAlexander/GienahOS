@@ -6,7 +6,8 @@ mod paint;
 use super::{effects, Config, Panel};
 use canvas::{rect, Canvas, Rect, FULL};
 pub use controls::{
-    calibration_target, hit_test, Action, Controls, DateTime, InputMode, Page, Theme,
+    calibration_target, hit_test, navigation_column, Action, Controls, DateTime, InputMode, Page,
+    Theme,
 };
 use gienah_hal::HalError;
 
@@ -285,7 +286,9 @@ impl Monitor {
                     {
                         a.add(rect(345, 0, 135, 44));
                     }
-                    if (next.light, next.automatic) != (old.light, old.automatic) {
+                    if (next.light, next.automatic, next.panel.touch_limited)
+                        != (old.light, old.automatic, old.panel.touch_limited)
+                    {
                         a.add(rect(182, 6, 159, 33));
                     }
                     match next.panel.page {

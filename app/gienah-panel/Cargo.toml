@@ -7,5 +7,5 @@ description = "Gienah panel button and synchronized light/sound application"
 
 [dependencies]
 gienah-drivers = { path = "../../drivers" }
-gienah-os-core = { path = "../../os/core" }
+gienah-os-core = { path = "../../os/core", features = ["large-resource-table"] }
 gienah-service = { path = "../../service", features = ["led-effect","tft-monitor"] }

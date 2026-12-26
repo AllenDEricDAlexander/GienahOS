@@ -67,7 +67,13 @@ struct Claim {
 
 // Covers board pin reservations plus concurrent resource and device claims,
 // without a dynamic allocator. Exhaustion is reported to the caller.
-const MAX_CLAIMS: usize = 32;
+// The Z400 panel alone reserves more than 32 resources with the matrix,
+// eight discrete LEDs, touch, and IR enabled. Keep other profiles compact.
+const MAX_CLAIMS: usize = if cfg!(feature = "large-resource-table") {
+    48
+} else {
+    32
+};
 struct Registry(UnsafeCell<[Option<Claim>; MAX_CLAIMS]>);
 unsafe impl Sync for Registry {}
 static CLAIMS: Registry = Registry(UnsafeCell::new([None; MAX_CLAIMS]));

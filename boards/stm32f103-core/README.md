@@ -1,8 +1,51 @@
-# STM32F103ZET6 核心板 V1.3
+# STM32F103ZET6 核心板 V1.3 与普中 F103-Z400
 
-按原理图第 1 页 U1 的 **STM32F103ZET6** 和第 4 页 PCB 丝印选板。请核对实物芯片顶标。此目标使用 512 KiB 内部 Flash、64 KiB 内部 SRAM 和 Cortex-M3，和 `stm32-bluepill` 分开构建。
+两块板都使用 **STM32F103ZET6**、512 KiB 内部 Flash、64 KiB 内部 SRAM 和 Cortex-M3，和 `stm32-bluepill` 分开构建。请先核对芯片顶标、丝印及按键接法。V1.3 原理图的 KEY0 与 BOOT0 共线，普中 F103-Z400 使用四个独立按键，KEY0 极性也不同。
 
-## 首次上板
+## 普中 F103-Z400 四键声光面板
+
+带 KEY0、KEY1、KEY2、KEY_UP 和 PB8 有源蜂鸣器的板子使用 [panel 配置](../../firmware/panel/profiles/panel.toml)。首次使用 Rust 交叉编译时先执行 `rustup target add thumbv7m-none-eabi`。
+
+```sh
+make test-profile PROFILE=panel
+make firmware BOARD=stm32f103-core PROFILE=panel
+```
+
+将 `target/firmware/stm32f103-core/panel/hardware/direct/factory.hex` 写入并校验，或将同目录的 `factory.bin` 写到 `0x08000000`。使用板载 USB_TTL 时，核对 RX ↔ PA9、TX ↔ PA10 两个跳帽。串口为 **115200、8N1、无流控**。启动日志中有 `Puzhong F103-Z400` 和 `Gienah Panel`。启动默认 DS0 慢闪、蜂鸣器静音，操作只在本次运行中有效。
+
+| 短按 | 引脚与有效电平 | 操作 |
+| --- | --- | --- |
+| KEY0 | PE4 低 | 慢闪 → 快闪 → 双闪 → 常亮 → 慢闪 |
+| KEY1 | PE3 低 | 按相反方向切换 |
+| KEY2 | PE2 低 | 进入循环 SOS，再按一次恢复之前的普通灯效 |
+| KEY_UP | PA0 高 | 关灯静音，再按恢复之前的普通灯效。恢复时不会重新报警 |
+
+慢闪每 500 ms 翻转，快闪每 200 ms 翻转，双闪每秒亮两次、每次 100 ms。SOS 为三短、三长、三短，短亮 150 ms，长亮 450 ms，整组连同停顿为 4.75 秒。DS0 由 PB5 低电平点亮，蜂鸣器由 PB8 高电平经 Q2 驱动。两路电平在同一次 GPIOB BSRR 写入中切换。普通灯效始终静音。KEY0、KEY1 也可退出 SOS 并切换模式。
+
+按键和蜂鸣器电路见《普中 STM32F1xx 开发攻略 V2.1（标准库版）》印刷页 149、155。这里控制的是板载 DS0，独立的 PE5 指示灯仍可用 `board led1 on`、`board led1 off` 控制。四键、PB5、PE5、PB8 均由板级代码保留，通用 GPIO 命令不能接管。
+
+| 串口命令 | 作用 |
+| --- | --- |
+| `panel`、`panel status` | 当前模式、LED 与蜂鸣器输出、消抖后按键位图、各键次数和输出翻转计数 |
+| `panel slow`、`panel fast`、`panel double`、`panel on` | 直接选择普通灯效 |
+| `panel next`、`panel prev` | 同 KEY0、KEY1 |
+| `panel sos`、`panel off` | 启动循环声光报警、关灯静音 |
+| `stats`、`board keys` | 前者同时显示面板状态和 TFT 帧数，后者显示四键状态，PA0 在串口中写作 `WK_UP` |
+
+### 任务和显示服务
+
+单核由 [OS 周期任务接口](../../os/core/src/periodic.rs)执行抢占调度。周期以绝对 tick 对齐，超期跳过已错过的时刻。两个[应用任务](../../app/gienah-panel/src/tasks.rs)各自向看门狗报告心跳。`sys` 正常显示 `clients=3`、`expired=false`。有屏时 `ps` 包含以下四项和空闲任务 `IDLE`。
+
+| 任务 | 优先级 | 栈 | 职责 |
+| --- | ---: | ---: | --- |
+| `panel_keys` | 6 | 768 B | 每 5 ms 采样，单键稳定 25 ms 才生效，长按只触发一次，开机按住需先释放 |
+| `panel_signal` | 5 | 768 B | 每 5 ms 根据当前模式与时间更新两个输出，报警过程中不阻塞等待 |
+| `tft_anim` | 3 | 2048 B | 每 40 ms 刷新一帧，可抢占长串口回复。屏幕未就绪时跳过此任务 |
+| `os_shell` | 2 | 2304 B | 处理串口命令，接收由 USART1 中断缓冲 |
+
+[应用层](../../app/gienah-panel/src/lib.rs)管理消抖、模式和静音优先规则，[显示服务](../../service/interaction/tft-display/mod.rs)管理图案、特效、背光和显示总线访问。[板级适配](src/bsp/hardware.rs)负责物理引脚和总线。灯效任务不持有屏幕锁。启用 `panel` 后不会启动遥测示例或第二个 DS0 闪烁任务。按键和声光功能不依赖 Wi-Fi、HTTP、MQTT 或屏幕在线。
+
+## V1.3 核心板首次上板
 
 1. 在仓库根目录运行 `make firmware BOARD=stm32f103-core PROFILE=diagnostics`。首次使用 Rust 交叉编译时先执行 `rustup target add thumbv7m-none-eabi`。
 2. 用 SWD 连接 JP6。1 脚为板上 3.3 V 电源网，按探针说明接参考电压，2 脚 SWDIO（PA13），3 脚 SWCLK（PA14），4 脚 GND。先确认供电方式，避免把两个供电输出并联。
@@ -22,9 +65,9 @@
 
 ![GienahOS 开机图标和字标](../../service/interaction/tft-display/assets/gienah.svg)
 
-接入兼容的 320×480、16 位 8080 并口屏后，三个硬件配置都会自动探测屏幕，横屏显示 GienahOS、芯片型号、当前主频和固件版本。屏幕缺失或寄存器回读失败时打印 `TFT offline`，继续启动 Shell。可选的 `disp0` 仍然指外接 SSD1306，未接 OLED 时它离线不影响 TFT。
+接入兼容的 320×480、16 位 8080 并口屏后，四个硬件配置都会自动探测屏幕，横屏显示 GienahOS、芯片型号、当前主频和固件版本。屏幕缺失或寄存器回读失败时打印 `TFT offline`，继续启动 Shell。可选的 `disp0` 仍然指外接 SSD1306，未接 OLED 时它离线不影响 TFT。
 
-72 MHz 下默认启用[欧泊流光与星尘](../../service/interaction/tft-display/effects.rs)。彩光沿字形移动，68 颗粒子在背景中升起、闪烁和淡出。图标和底部信息保持静止。低优先级任务 `tft_anim` 以 25 帧/秒为目标，分批更新字标与粒子区域，每批结束后释放 FSMC，允许 `board sram` 在两批之间访问外部 SRAM。硬件固件为该任务预留 2 KiB 静态栈。未接屏时不启动动画任务，回退到 8 MHz 时显示静态画面。
+72 MHz 下默认启用[欧泊流光与星尘](../../service/interaction/tft-display/effects.rs)。彩光沿字形移动，68 颗粒子在背景中升起、闪烁和淡出。图标和底部信息保持静止。`tft_anim` 以 25 帧/秒为目标，分批更新字标与粒子区域，每批结束后释放 FSMC，允许 `board sram` 在两批之间访问外部 SRAM。硬件固件为该任务预留 2 KiB 静态栈。未接屏时不启动动画任务，回退到 8 MHz 时显示静态画面。
 
 实测使用普中 3.5 寸 TFT。断电后按引脚定义核对接口及供电。核心板原理图中的 JP5 为 32 针，其他版本的插座针数和排列可能不同。数据总线 D0–D15 与外部 SRAM 共用，PG12 接 NE4，PG0 接 A10，PD4 接 RD，PD5 接 WR，PB0 为背光控制信号，复位与 NRST 共用。[FSMC 并口连接参考](https://www.st.com/resource/en/application_note/an2790-tft-lcd-interfacing-with-the-highdensity-stm32f10xxx-fsmc-stmicroelectronics.pdf)
 
@@ -46,9 +89,9 @@ NODE_PATH="$PWD/target/tft-art/node_modules" node service/interaction/tft-displa
 python3 tools/test_stm32_tft.py
 ```
 
-## 验收
+## 诊断版验收
 
-正常启动会看到 `STM32F103ZET6 ALIENTEK Core Board V1.3`、`Clock=HSE/PLL HCLK=72000000 PCLK1=36000000 PCLK2=72000000` 和 `gienah>`。LED0 每 500 ms 翻转一次。未接 SSD1306 时 `disp0` 离线是预期行为。
+选择 `diagnostics` 时，正常启动会看到 `STM32F103ZET6 ALIENTEK Core Board V1.3`、`Clock=HSE/PLL HCLK=72000000 PCLK1=36000000 PCLK2=72000000` 和 `gienah>`。LED0 每 500 ms 翻转一次。未接 SSD1306 时 `disp0` 离线是预期行为。
 
 | 串口命令 | 检查项 |
 | --- | --- |
@@ -61,7 +104,7 @@ python3 tools/test_stm32_tft.py
 | `i2c scan`、`board eeprom 0` | PB6/PB7 的 24C02 在 `0x50` 应答。命令读取一个字节，地址范围 0–255，不写 EEPROM |
 | `parts` | 识别到 W25Q128（`EF4018`）或 GD25Q128（`C84018`）时显示 16777216 字节、4096 字节扇区、`config=off ota=off` |
 | `fs info`、`fs write /state ok`、`fs cat /state` | 诊断版只用 RAM，重启后数据丢弃 |
-| `board sram` | 仅诊断版，按需对 U2 IS61LV51216（FSMC NE3，`0x68000000`）抽查 21 个半字。会临时写入并恢复样本，覆盖 19 根地址线及首尾位置。驱动保持 TFT 的 NE4 片选无效。抽检时请勿并发操作共享总线。启动、任务和堆不使用外部 SRAM |
+| `board sram` | `diagnostics` 与 `panel` 可用，按需对外部 SRAM（FSMC NE3，`0x68000000`）抽查 21 个半字。会临时写入并恢复样本，覆盖 19 根地址线及首尾位置。驱动保持 TFT 的 NE4 片选无效。抽检和显示服务通过同一把锁交替使用总线。启动、任务和堆不使用外部 SRAM |
 
 外部 8 MHz 晶振或 PLL 启动超时会报告 `HSI fallback` 并使用 8 MHz 内部时钟。此时仍可用相同串口参数排查 X1、负载电容及供电。外部存储探测失败会输出 `offline` 或 `no ACK`，不阻止进入 Shell。
 
@@ -73,17 +116,27 @@ python3 tools/test_stm32_tft.py
 
 ### 可选的串口自动检查
 
-烧录 `diagnostics` 后，先关闭其他串口终端。将示例端口替换为 CH340C 的实际设备名，再在仓库根目录运行[检查脚本](../../tools/check_stm32_core.py)。使用 `uv` 会自动准备 pyserial 3.5，已安装该依赖时也可直接用 Python 3.9 及以上版本运行。
+烧录 `diagnostics` 或 `panel` 后，先关闭其他串口终端。将示例端口替换为 CH340C 的实际设备名，再在仓库根目录运行[检查脚本](../../tools/check_stm32_core.py)。使用 `uv` 会自动准备 pyserial 3.5，已安装该依赖时也可直接用 Python 3.9 及以上版本运行。
 
 ```sh
 uv run tools/check_stm32_core.py --port /dev/cu.usbserial-123
 ```
 
-看到提示后松开两个按键，在 30 秒内按一次 RESET。脚本等待目标板的启动信息，随后只发查询命令，两次采样核对 tick、任务切换、喂狗及演示计数，检查任务、堆、RAM 卷、按键初始状态和两颗存储芯片。脚本不会烧录、切换输出、写文件或执行 SRAM 测试。串口驱动打开时可能短暂改变 DTR/RTS。返回 `[PASS]` 后仍需目视检查 LED、操作按键，并按需检查 ADC、PWM、SRAM 和看门狗复位。
+看到提示后松开所有按键，在 30 秒内按一次 RESET。脚本等待目标板的启动信息，随后只发查询命令，两次采样核对 tick、任务切换、喂狗和 LED 翻转，检查任务、堆、RAM 卷、按键初始状态和两颗存储芯片。诊断版额外核对心跳和消息，面板版检查默认慢闪、蜂鸣器静音，并在接屏时检查动画帧计数。脚本不会烧录、切换输出、写文件或执行 SRAM 测试。串口驱动打开时可能短暂改变 DTR/RTS。返回 `[PASS]` 后仍需目视检查 LED、操作按键，并按需检查 ADC、PWM、SRAM 和看门狗复位。
 
 ## 实板验证
 
-实际烧录的是 `diagnostics`。已验证串口启动、72 MHz 时钟、GD25Q128 识别、24C02 读取，以及下列外设。DAC 激励、全片 SRAM 写入、显存逐像素回读和心跳故障注入使用从片内 SRAM 运行的临时测试程序。启动固件不自动执行这些测试。
+### 四键面板
+
+在普中 F103-Z400 上通过 USB_TTL 写入 `panel`，固件回读与构建产物一致。按键验收时，实板记录 KEY0、KEY1、KEY2、KEY_UP 分别触发 2、1、2、1 次。按键成功切换灯效，蜂鸣器跟随 SOS，KEY_UP 可关灯静音。该轮 45.4 秒内动画完成 1,130 帧。
+
+在此基础上提高了面板动画相对串口的优先级。最终固件每秒连续查询约 16 次 `stats`，慢闪时 6.02 秒完成 151 帧，SOS 时 3.99 秒完成 100 帧，均约 25 帧/秒。九声 SOS 的 LED 与蜂鸣器各记录 18 次同步翻转。另做 42 轮 SRAM 抽检、按键查询和 ADC 读数，普通模式下蜂鸣器翻转次数为零。三路看门狗心跳正常，堆分配失败为零。
+
+帧率根据固件完成帧计数与主机采样时长估算。翻转计数来自应用下发的输出状态，实际灯光和声音由现场观察确认。未用示波器测量输出脉宽或相位。连续的长串口回复可能跨越多个绘制周期。
+
+### 诊断与外设
+
+诊断版验证了串口、72 MHz 时钟、GD25Q128 识别、24C02 读取，以及下列外设。DAC 激励、全片 SRAM 写入、显存逐像素回读和心跳故障注入使用从片内 SRAM 运行的临时测试程序。启动固件不自动执行这些测试。
 
 | 项目 | 观测结果 |
 | --- | --- |
@@ -99,13 +152,14 @@ uv run tools/check_stm32_core.py --port /dev/cu.usbserial-123
 
 | PROFILE | 复位路径 | 用途 |
 | --- | --- | --- |
+| `panel` | 直启，应用位于 `0x08000000` | 普中四键、DS0 与蜂鸣器、TFT 动画、RAM 文件、按需 SRAM 检查 |
 | `diagnostics` | 直启，应用位于 `0x08000000` | 首刷、LED 心跳、遥测任务、RAM 文件、按需 SRAM 检查及可选外接 OLED |
 | `core` | 16 KiB 引导器 → 单槽应用 `0x08004000` | 引导先打印 `BOOT CONFIRMED A`。LED0 常亮，用 `boot` 查看状态 |
 | `files` | 同 `core` | 仅此配置允许在已识别的 16 MiB SPI NOR 的 `0xFFE000`、`0xFFF000` 两扇区交替写入小文件。测试前确认末尾 8 KiB 可用。未识别外部芯片或文件卷损坏时保持未挂载 |
 
 `core` 和 `files` 的完整 512 KiB 镜像位于 `target/firmware/stm32f103-core/<配置>/hardware/stm32-loader/`，含引导器、应用和两页 2 KiB 引导记录。两种配置均从 `0x08000000` 烧录。详见[引导分区](../../bootloader/README.md#stm32f103zet6-physical-layout)。本板不提供网络、OTA 或实板双槽回滚。
 
-- GPIO 编号为端口序号乘 16 加引脚号（A=0，G=6）。例如确认 PE2 空闲后依次执行 `gpio mode 66 out`、`gpio set 66 1`、`gpio get 66`、`gpio set 66 0`。专用连线及已占用引脚由[板级代码](src/bsp.rs)保护。
+- GPIO 编号为端口序号乘 16 加引脚号（A=0，G=6）。例如确认 PF6 空闲后依次执行 `gpio mode 86 out`、`gpio set 86 1`、`gpio get 86`、`gpio set 86 0`。`panel` 保留 PE2、PE3、PB8 供 KEY2、KEY1 和蜂鸣器使用。专用连线及已占用引脚由[板级代码](src/bsp.rs)保护。
 - TIM2 使用 PA1–PA3，通道 1–3 共用周期。仅接受定时器时钟可整除且计数分辨率至少 1000 的频率。单通道变频会立即装载新周期，同频调整占空比在自然更新时生效。多路输出时先关闭其他通道再改频率。通道 0 留给 WK_UP。
 - ADC1 使用 PA1–PA7。测量前确认 JP1 的 VREF 参考端接法及实际参考电压，`adc 1` 读取 PA1，毫伏值按 3.3 V 估算。正在输出 PWM 的引脚禁止采样。PB0/PB1 留给 LCD 和触摸接口。
 - SPI2 的 PB12/PB13/PB14/PB15 依次为 CS、SCK、MISO、MOSI。U3 在原理图上是 W25Q128，本次实板返回了 [GD25Q128 系列的识别码](https://download.gigadevice.com/Datasheet/DS-01121-GD25Q128H-Rev1.2.pdf#page=19) `C84018`。固件按完整 JEDEC ID 选择型号，未知型号只报告 ID 并保持离线。I²C 软件总线共用 PB6 SCL、PB7 SDA。TF 卡 SDIO、USB_DEVICE、触摸和摄像头没有应用驱动。首次上板不需外接模块。
@@ -114,16 +168,17 @@ uv run tools/check_stm32_core.py --port /dev/cu.usbserial-123
 
 ```sh
 make test-profile BOARD=stm32f103-core PROFILE=diagnostics
+make test-profile PROFILE=panel
 python3 tools/test_qemu.py stm32-core
 python3 tools/test_qemu_stress.py stm32-core stm32-files
 make qemu BOARD=stm32f103-core PROFILE=diagnostics
 ```
 
-常规回归使用原版 QEMU 的 `lm3s6965evb`，运行 Cortex-M3 指令、SysTick、异常和任务切换，串口为 PL011。引脚检查、PWM 参数计算及 SPI NOR 驱动与实板共用，电平、ADC、I²C 应答、SPI 对端均为模拟数据。`core` 模拟 W25Q128，`diagnostics` 和 `files` 模拟实测的 GD25Q128。可用 `board key0 down`、`board key0 up`、`board wk_up down`、`board wk_up up` 注入按键。FSMC 测试返回 `Unsupported`。
+常规回归使用原版 QEMU 的 `lm3s6965evb`，运行 Cortex-M3 指令、SysTick、异常和任务切换，串口为 PL011。引脚检查、PWM 参数计算及 SPI NOR 驱动与实板共用，电平、ADC、I²C 应答、SPI 对端均为模拟数据。`core` 模拟 W25Q128，`diagnostics`、`files` 和 `panel` 模拟实测的 GD25Q128。可用 `board key0 down`、`board key0 up`、`board wk_up down`、`board wk_up up` 注入按键。`panel` 还接受 `board key1 down`、`board key1 up`、`board key2 down`、`board key2 up`。只注入原始按键电平，消抖和模式切换由实际应用执行。模拟 TFT 检查绘制区域和刷新帧数。实板不支持按键注入。仿真里的 `board sram` 返回 `Unsupported`。
 
 ### 可选的硬件镜像回归
 
-[测试脚本](../../tools/test_stm32_core_qemu.py) 在扩容的 `stm32vldiscovery` 上直接运行上述三个硬件 BIN。该机型默认只有 128 KiB Flash 和 8 KiB SRAM，需在独立的 QEMU 源码目录中把 `include/hw/arm/stm32f100_soc.h` 的 `FLASH_SIZE` 和 `SRAM_SIZE` 分别改成 `(512 * 1024)`、`(64 * 1024)`，保持其余设备实现不变。以 [QEMU 11.2.0](https://download.qemu.org/qemu-11.2.0.tar.xz) 为例，准备好编译器、GLib、pkg-config 和 Ninja 后，在该源码目录运行以下命令。生成的本地可执行文件无需替换系统 QEMU。
+[测试脚本](../../tools/test_stm32_core_qemu.py) 在扩容的 `stm32vldiscovery` 上直接运行上述四个硬件 BIN。该机型默认只有 128 KiB Flash 和 8 KiB SRAM，需在独立的 QEMU 源码目录中把 `include/hw/arm/stm32f100_soc.h` 的 `FLASH_SIZE` 和 `SRAM_SIZE` 分别改成 `(512 * 1024)`、`(64 * 1024)`，保持其余设备实现不变。以 [QEMU 11.2.0](https://download.qemu.org/qemu-11.2.0.tar.xz) 为例，准备好编译器、GLib、pkg-config 和 Ninja 后，在该源码目录运行以下命令。生成的本地可执行文件无需替换系统 QEMU。
 
 ```sh
 mkdir -p build-ze
@@ -132,6 +187,6 @@ cd build-ze
 ninja qemu-system-arm
 ```
 
-回到 GienahOS 根目录运行 `python3 tools/test_stm32_core_qemu.py --qemu /path/to/build-ze/qemu-system-arm`，可加 `--reuse` 测试已构建的硬件镜像。它检查真实向量、USART1 中断接收、连续输入、引导校验与损坏副本拒绝，以及外设缺失时的降级。该模型是固定 24 MHz 的 STM32F100，未模拟 RCC，固件会进入 HSI 回退，仿真时间不代表实际秒数。该模型没有 TFT 和 IWDG，预期会看到屏幕离线及看门狗配置未核实的提示。它只检查外设缺失时能否继续启动。
+回到 GienahOS 根目录运行 `python3 tools/test_stm32_core_qemu.py --qemu /path/to/build-ze/qemu-system-arm`，可加 `--reuse` 测试已构建的硬件镜像。它检查真实向量、USART1 中断接收、连续输入、引导校验与损坏副本拒绝，以及外设缺失时的降级。该模型是固定 24 MHz 的 STM32F100，未模拟 RCC，固件会进入 HSI 回退，仿真时间不代表实际秒数。该模型没有 TFT 和 IWDG，预期会看到屏幕离线及看门狗配置未核实的提示。在 `panel` 上还会检查缺屏时按键和声光任务仍在、切换到双闪后 LED 计数继续增长。
 
 硬件依据包括用户提供的核心板 V1.3 原理图、[ST 数据手册 DS5792](https://www.st.com/resource/en/datasheet/stm32f103ze.pdf)、[参考手册 RM0008](https://www.st.com/resource/en/reference_manual/rm0008-stm32f103xx-advanced-armbased-32bit-mcus-stmicroelectronics.pdf) 和 [FSMC 应用说明 AN2784](https://www.st.com/resource/en/application_note/an2784-using-the-highdensity-stm32f10xxx-fsmc-peripheral-to-drive-external-memories-stmicroelectronics.pdf)。

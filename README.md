@@ -2,7 +2,7 @@
 
 GienahOS 是面向单核 MCU 的 Rust `no_std` 实时操作系统。应用、驱动和可选服务在构建时静态链接到同一份固件。原生内核按优先级抢占调度，任务共用地址空间。项目不要求 UEFI、MMU、用户态进程或运行时动态装载器，也不承诺 FreeRTOS 的 API 或 ABI 兼容。
 
-目前支持 ESP8266、STM32F103C8 BluePill 和 [STM32F103ZET6 核心板 V1.3](boards/stm32f103-core/README.md)。ZET6 版支持 3.5 寸 TFT 动态开机画面、板载 SPI Flash 和 1 MiB 外部 SRAM 诊断，接上 USB_TTL 即可通过串口操作。
+目前支持 ESP8266、STM32F103C8 BluePill 和 [STM32F103ZET6 核心板 V1.3、普中 F103-Z400](boards/stm32f103-core/README.md)。ZET6 版支持 3.5 寸 TFT 动画、板载 SPI Flash 和 1 MiB 外部 SRAM 诊断。Z400 的 `panel` 固件可以用四个按键切换灯效、启动和静音 SOS，屏幕持续播放流光和星尘动画。
 
 ## 先运行一块板
 
@@ -14,6 +14,7 @@ make plan PROFILE=full
 make test-profile PROFILE=core
 make test-profile BOARD=stm32-bluepill PROFILE=core
 make test-profile BOARD=stm32f103-core PROFILE=diagnostics
+make test-profile PROFILE=panel
 make test-profile PROFILE=device-only
 make test-profile PROFILE=web-only
 make qemu PROFILE=lab
@@ -28,14 +29,21 @@ make qemu PROFILE=lab
 | [bootloader/](bootloader/README.md) | 镜像校验、引导记录、选槽与试启动。各平台独立链接 |
 | [kernel/](kernel/src/lib.rs) | CPU 上下文、中断、抢占调度、任务、队列、信号量、互斥锁、堆分配器 |
 | [hal/](hal/gienah-hal/src/lib.rs) | 硬件接口及各芯片寄存器、时钟、引脚、总线和 Flash 实现 |
-| [os/core/](os/core/src/lib.rs) | 设备注册、资源占用、I/O、内存观测、定时器、事件组、存储、文件、空闲等待与看门狗 |
+| [os/core/](os/core/src/lib.rs) | [周期任务](os/core/src/periodic.rs)、设备注册、资源占用、I/O、内存观测、定时器、事件组、存储、文件、空闲等待与看门狗 |
 | [drivers/](drivers/lib.rs) | SSD1306、串口 AT Wi-Fi、BLE、ESP-AT 多连接网络驱动 |
-| [service/](service/lib.rs) | 按需启用的 [HTTP 服务器](service/net/http-server/runtime.rs)、[MQTT 客户端](service/net/mqtt-client/runtime.rs)、Wi-Fi 扫描、Shell、OTA、灯效 |
+| [service/](service/lib.rs) | 按需启用的 [TFT 显示](service/interaction/tft-display/mod.rs)、灯效、[HTTP 服务器](service/net/http-server/runtime.rs)、[MQTT 客户端](service/net/mqtt-client/runtime.rs)、Wi-Fi 扫描、Shell、OTA |
+| [app/gienah-panel/](app/gienah-panel/src/lib.rs) | Gienah Panel 离线应用。管理按键消抖、模式切换、LED 和蜂鸣器联动 |
 | [app/gienah-node/](app/gienah-node/src/lib.rs) | Gienah Node 端侧应用。管理设备状态、配网、按键和显示、Web 控制台、MQTT 指令与遥测、升级策略 |
 | [firmware/](firmware/) | 选择板卡配置、一个应用及所需服务。[IoT 固件](firmware/iot-node/Cargo.toml)负责选配，[启动代码](firmware/iot-node/src/runtime.rs)编排 RTOS 任务或 SDK 轮询 |
 | [os/](os/src/lib.rs) | 板级兼容入口，保留 `gienah_os::device`、`drivers` 和按功能启用的 `shell`、`iot` 导入 |
 | [boards/](boards/) | 板卡入口、驱动实例、引脚保留、复位向量、看门狗及启动顺序 |
 | [examples/telemetry/](examples/telemetry/mod.rs)、[sim/](sim/mod.rs) | 可选的队列与定时器示例，以及仅测试使用的虚拟外设和协议对端 |
+
+### Gienah Panel
+
+[周期任务接口](os/core/src/periodic.rs)用静态栈创建独立的可抢占任务，按绝对时刻唤醒。执行超时会跳过错过的周期，避免连续补跑占满 CPU。F103 是单核，多个任务靠优先级抢占实现并发。
+
+在 [panel 配置](firmware/panel/profiles/panel.toml)中，[按键扫描和声光输出](app/gienah-panel/src/tasks.rs)各自每 5 ms 执行一次，优先级高于 Shell 和 25 帧/秒的显示任务。`tft-display` 服务独立管理图形、动画和分批刷新，按键与声光任务不等待屏幕总线。这些任务都使用同一套 OS 周期接口。
 
 ### Gienah Node
 
@@ -70,6 +78,7 @@ cargo test -p gienah-node --features shell,web,mqtt,ota
 | --- | --- | --- |
 | [core](firmware/core/profiles/core.toml) | Shell、看门狗、默认引导路径 | 全部板卡 |
 | [diagnostics](firmware/core/profiles/diagnostics.toml) | Shell、演示任务、可选外接 OLED、RAM 文件，直启 | 原生 ESP8266、两种 STM32 |
+| [panel](firmware/panel/profiles/panel.toml) | Gienah Panel、四键灯效、SOS 声光、TFT 动画、Shell、RAM 文件，直启 | `stm32f103-core` 的普中 F103-Z400 四键接线 |
 | [files](firmware/core/profiles/files.toml) | Shell、双扇区 Flash 文件、12 KiB 内核堆、3 tick 时间片 | 原生 ESP8266、`stm32f103-core` |
 | [device-only](firmware/iot-node/profiles/device-only.toml) | 设备控制、扫描、灯效与 Shell，无 Web 和 MQTT | 两种 ESP8266 |
 | [shell-ota](firmware/iot-node/profiles/shell-ota.toml) | 设备控制加 Shell、OTA，通过串口命令发起升级，无 Web 和 MQTT | 两种 ESP8266 |
@@ -116,7 +125,7 @@ make test-profile PROFILE=./my-node.toml
 make firmware PROFILE=./my-node.toml
 ```
 
-`[app].name` 是单个应用名。系统专用的 `core` 配置省略这一段，清单中的 `app` 为 `null`。业务固件统一选择 `gienah-node`，再通过 `[services].enabled` 裁剪能力。构建工具拒绝多应用列表，也禁止将遥测示例与业务应用混编。遥测示例由 `diagnostics` 单独运行。
+`[app].name` 是单个应用名。系统专用的 `core` 配置省略这一段，清单中的 `app` 为 `null`。ESP8266 联网产品选 `gienah-node`，Z400 四键控制选 `gienah-panel`，后者带 `shell`、`led-effect` 和 `tft-display`，不启用网络和 OTA。构建工具拒绝多应用列表，也禁止将遥测示例与业务应用混编。遥测示例由 `diagnostics` 单独运行。
 
 Gienah Node 自动引入 `led-effect` 和 `wifi-scan`。其余服务按配置启用。
 
@@ -140,13 +149,16 @@ make firmware BOARD=esp8266-nodemcu PROFILE=full
 make firmware BOARD=esp8266-onboard-wifi PROFILE=headless
 make firmware BOARD=stm32-bluepill PROFILE=core
 make firmware BOARD=stm32f103-core PROFILE=diagnostics
+make firmware BOARD=stm32f103-core PROFILE=panel
 ```
 
 产物位于 `target/firmware/<板卡>/<配置>/<hardware 或 qemu>/<引导方式>/`。每个目录有 `manifest.json`，记录应用、服务、驱动、任务栈、内核容量、ELF 段尺寸、文件长度和 SHA-256。动态任务栈已计入内核堆，不要重复加到静态 RAM 上。用于烧录的硬件产物是 `hardware` 下的 `factory.bin`，启用 eboot OTA 后另有 `update.bin`。**禁止把 QEMU 镜像烧入实板。**
 
 ### STM32F103 核心板
 
-首次使用 ZET6 时，选 `BOARD=stm32f103-core PROFILE=diagnostics`。把生成的 `target/firmware/stm32f103-core/diagnostics/hardware/direct/factory.hex` 写入并校验。HEX 自带地址，使用同目录的 `factory.bin` 时起始地址为 `0x08000000`。旧的 `make build-stm32` 和 `make qemu-stm32` 固定选择 BluePill。
+普中 F103-Z400 四键板选 `PROFILE=panel`，V1.3 核心板首次上板选 `BOARD=stm32f103-core PROFILE=diagnostics`。把对应的 `target/firmware/stm32f103-core/<配置>/hardware/direct/factory.hex` 写入并校验。HEX 自带地址，使用同目录的 `factory.bin` 时起始地址为 `0x08000000`。旧的 `make build-stm32` 和 `make qemu-stm32` 固定选择 BluePill。
+
+四键板上 **KEY0** 正向循环慢闪、快闪、双闪、常亮，**KEY1** 反向切换。**KEY2** 开关 SOS，灯和蜂鸣器同步发出三短、三长、三短。**KEY_UP** 关灯静音，再按恢复上次普通灯效。用 `stats` 同时查看模式、按键次数、声光切换次数和动画帧数。
 
 连接板载 **USB_TTL**，以 **115200、8N1** 打开串口。接入兼容的 3.5 寸 TFT 后，72 MHz 下默认显示带欧泊流光字标和星尘粒子的 GienahOS 开机画面。用 `board lcd` 查看帧计数，`board lcd fx off` 恢复静态画面，`board lcd fx on` 重新开启动画。无屏时仍可使用 Shell。接线、串口下载和显示方向调整见[上板指南](boards/stm32f103-core/README.md)。
 
@@ -179,7 +191,8 @@ ESP8266 的配置构建在缓存目录创建独立的 [Xtensa Cargo 工作区](t
 | `ps`、`free`、`sys`、`uptime` | 基础与继承优先级、栈水位、最大空闲块、分配失败、任务回收、定时器、空闲等待、看门狗状态 |
 | `dev`、`dev scan`、`dev detach disp0` | 设备实例、在线状态、探测和卸载。过期句柄不能访问新设备 |
 | `gpio mode`、`gpio set`、`pwm set`、`pwm off`、`adc`、`i2c scan` | 按板级引脚和总线保留关系访问外设 |
-| `board keys`、`board led1 on`、`board lcd`、`board eeprom 0`、`board sram` | ZET6 核心板的按键、LED、TFT、EEPROM 和外部 SRAM 检查。SRAM 抽检仅在诊断版提供 |
+| `board keys`、`board led1 on`、`board lcd`、`board eeprom 0`、`board sram` | ZET6 的按键、LED、TFT、EEPROM 和外部 SRAM 检查。SRAM 抽检由 `diagnostics` 和 `panel` 提供 |
+| `panel status`、`panel next`、`panel prev`、`panel sos`、`panel off` | Z400 的模式、灯光和蜂鸣器控制。`panel sos` 会循环发声，使用 `panel off` 关灯静音 |
 | `disp text 1 Hello`、`wifi status`、`ble status` | 使用已挂载的显示和无线外设 |
 | `parts`、`fs info`、`fs write /state hello`、`fs cat /state`、`fs ls`、`fs rm /state` | 查看分区与可选小文件卷。还支持 `sync`、`mount`、`unmount` |
 | `iot status`、`iot wifi <ssid> <password>`、`iot mqtt <IPv4> [port]`、`iot scan`、`iot selftest` | 配置与诊断 IoT 服务。Shell 会遮蔽密码回显，串口链路仍传输明文 |
@@ -203,6 +216,8 @@ make test-stress      # 另跑持续负载、反复创建和回收、文件重�
 ```
 
 原生 QEMU 执行编译出的 CPU 指令、时钟中断、抢占与上下文切换。Xtensa 使用 `lx60-nommu / lx106`，ARM 使用 `lm3s6965evb / cortex-m3`。在 `core` 的串口运行 `rt-test`，可检查忙循环抢占、多锁优先级继承、多任务事件唤醒和退出后的堆回收。测试还会将 `ps` 的实际任务与栈容量逐项对照构建清单。
+
+`make test-profile PROFILE=panel` 在 QEMU 中注入四个按钮的电平，检查长按只切换一次、SOS 声光同步、静音与恢复、动画帧数增长和 GPIO 占用保护。仿真不能判断实物按键接线、蜂鸣器音量和屏幕实际颜色。
 
 `web-only` 在 QEMU 中还会跨过 5 秒按键阈值，检查 LED 翻转与短按不会清空配网，长按仅清除一次并在松开后请求重启。命令 `button down`、`button up` 只在仿真中注入 FLASH 键电平。
 

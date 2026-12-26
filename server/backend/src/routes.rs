@@ -4,6 +4,10 @@ use crate::models::{
     EventRecord, FirmwareSummary, LedControlRequest, LoginRequest, OtaJobView, OtaUpgradeRequest,
     StatsResponse, WifiConfigRequest, WifiProbeSnapshot,
 };
+use crate::panel::models::{
+    EventQuery, HistoryPoint, Identity, LinkEventRecord, LinkView, MinutePoint, Page, PageQuery,
+    PanelCommand, PanelView,
+};
 use crate::services::{resolve_lan_base_url, ApiError, AppState};
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
@@ -66,6 +70,22 @@ pub fn build_router(state: Arc<AppState>, frontend_dist_dir: Option<PathBuf>) ->
         .route("/api/devices/{device_id}/status", get(device_status))
         .route("/api/devices/{device_id}/led", post(control_led))
         .route("/api/devices/{device_id}/commands", get(command_history))
+        .route("/api/devices/{device_id}/panel", get(panel_snapshot))
+        .route("/api/devices/{device_id}/panel/history", get(panel_history))
+        .route(
+            "/api/devices/{device_id}/panel/history/minute",
+            get(panel_minute_history),
+        )
+        .route(
+            "/api/devices/{device_id}/panel/commands",
+            get(panel_commands),
+        )
+        .route(
+            "/api/devices/{device_id}/panel/brightness",
+            post(panel_brightness),
+        )
+        .route("/api/devices/{device_id}/link", get(panel_link))
+        .route("/api/devices/{device_id}/link/events", get(panel_events))
         .route("/api/devices/{device_id}/self-test", post(self_test))
         .route("/api/devices/{device_id}/reboot", post(reboot_device))
         .route(
@@ -299,18 +319,56 @@ async fn get_device_visits(
         .ok_or_else(|| ApiError::NotFound("未找到设备访问统计".to_string()))
 }
 
-async fn all_presence(State(state): State<Arc<AppState>>) -> Json<Vec<DeviceStatus>> {
-    Json(state.presence.get_all_statuses())
+async fn all_presence(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Vec<DeviceStatus>>, ApiError> {
+    let mut devices = state.presence.get_all_statuses();
+    for (device, last_seen, boot) in state.panel.known_devices()? {
+        if !devices.iter().any(|d| d.device_id == device) {
+            devices.push(historical_presence(device, last_seen, boot));
+        }
+    }
+    devices.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+    Ok(Json(devices))
+}
+
+fn historical_presence(
+    device_id: String,
+    last_seen: chrono::DateTime<chrono::Utc>,
+    boot: u32,
+) -> DeviceStatus {
+    // Only identity and the last known receipt time survive in the paired
+    // store. Do not infer online state or the radio's hardware diagnostics.
+    DeviceStatus {
+        device_id,
+        online: false,
+        boot_id: Some(format!("boot-{boot:08x}")),
+        target_model: "unknown".into(),
+        firmware_version: "unknown".into(),
+        firmware_tag: String::new(),
+        build_time: String::new(),
+        runtime_mode: None,
+        cpu_freq_mhz: None,
+        free_heap: None,
+        led_state: "UNKNOWN".into(),
+        free_sketch_space: 0,
+        rssi: None,
+        last_online_at: Some(last_seen),
+        updated_at: last_seen,
+    }
 }
 
 async fn device_status(
     State(state): State<Arc<AppState>>,
     Path(device_id): Path<String>,
 ) -> Result<Json<DeviceStatus>, ApiError> {
+    if let Some(status) = state.presence.get_status(&device_id) {
+        return Ok(Json(status));
+    }
     state
-        .presence
-        .get_status(&device_id)
-        .map(Json)
+        .panel
+        .known_device(&device_id)?
+        .map(|(last_seen, boot)| Json(historical_presence(device_id, last_seen, boot)))
         .ok_or_else(|| ApiError::NotFound("设备未注册上线".to_string()))
 }
 
@@ -336,6 +394,125 @@ async fn command_history(
     Path(device_id): Path<String>,
 ) -> Json<Vec<CommandRecord>> {
     Json(state.control.get_history(&device_id))
+}
+
+async fn panel_snapshot(
+    State(state): State<Arc<AppState>>,
+    Path(device_id): Path<String>,
+) -> Result<Json<PanelView>, ApiError> {
+    state.panel.snapshot(&device_id).map(Json)
+}
+
+async fn panel_link(
+    State(state): State<Arc<AppState>>,
+    Path(device_id): Path<String>,
+) -> Result<Json<LinkView>, ApiError> {
+    state.panel.link(&device_id).map(Json)
+}
+
+async fn panel_history(
+    State(state): State<Arc<AppState>>,
+    Path(device_id): Path<String>,
+    Query(query): Query<PageQuery>,
+) -> Result<Json<Page<HistoryPoint>>, ApiError> {
+    state.panel.history(&device_id, &query).map(Json)
+}
+
+async fn panel_minute_history(
+    State(state): State<Arc<AppState>>,
+    Path(device_id): Path<String>,
+    Query(query): Query<PageQuery>,
+) -> Result<Json<Page<MinutePoint>>, ApiError> {
+    state.panel.minute_history(&device_id, &query).map(Json)
+}
+
+async fn panel_events(
+    State(state): State<Arc<AppState>>,
+    Path(device_id): Path<String>,
+    Query(query): Query<EventQuery>,
+) -> Result<Json<Page<LinkEventRecord>>, ApiError> {
+    state.panel.events(&device_id, &query).map(Json)
+}
+
+async fn panel_commands(
+    State(state): State<Arc<AppState>>,
+    Path(device_id): Path<String>,
+    Query(query): Query<PageQuery>,
+) -> Result<Json<Page<PanelCommand>>, ApiError> {
+    state.panel.commands(&device_id, &query).map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BrightnessRequest {
+    value: i64,
+    #[serde(default, deserialize_with = "deserialize_expected_identity")]
+    expected_identity: Option<Identity>,
+}
+
+// Optional omission preserves the original API. If the field is present,
+// deserialize a complete object directly so JSON null is not equivalent to
+// omission. Keep this strictness local to HTTP: wire Identity is flattened
+// into several MQTT DTOs.
+fn deserialize_expected_identity<'de, D>(deserializer: D) -> Result<Option<Identity>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct ExpectedIdentity {
+        gateway_boot: u32,
+        panel_boot: u32,
+        session: u32,
+    }
+
+    struct IdentityObject;
+
+    impl<'de> serde::de::Visitor<'de> for IdentityObject {
+        type Value = Identity;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an object with gatewayBoot, panelBoot and session")
+        }
+
+        fn visit_map<A>(self, map: A) -> Result<Identity, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let expected =
+                ExpectedIdentity::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+            Ok(Identity {
+                gateway_boot: expected.gateway_boot,
+                panel_boot: expected.panel_boot,
+                session: expected.session,
+            })
+        }
+    }
+
+    // Deserializing a derived struct directly can also accept a positional
+    // JSON array. Require an object while retaining duplicate-key checks.
+    deserializer.deserialize_map(IdentityObject).map(Some)
+}
+
+async fn panel_brightness(
+    State(state): State<Arc<AppState>>,
+    Path(device_id): Path<String>,
+    Json(body): Json<BrightnessRequest>,
+) -> Result<(StatusCode, Json<PanelCommand>), ApiError> {
+    if !(0..=100).contains(&body.value) {
+        return Err(ApiError::BadRequest("亮度必须为 0 到 100 的整数".into()));
+    }
+    let publisher = state.publisher()?;
+    let result = state.panel.submit(
+        publisher.as_ref(),
+        &device_id,
+        body.value as u8,
+        body.expected_identity,
+    );
+    // A queueing failure may also have persisted an uncertain command outcome.
+    state.notify("panel-command", Some(device_id.clone()));
+    state.notify("link-events", Some(device_id));
+    result.map(|cmd| (StatusCode::ACCEPTED, Json(cmd)))
 }
 
 async fn self_test(

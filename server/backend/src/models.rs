@@ -252,7 +252,7 @@ pub struct MetricPoint {
     pub max_free_block_size: u64,
     pub heap_total: u64,
     pub heap_fragmentation: u32,
-    pub rssi: i32,
+    pub rssi: Option<i32>,
     pub context_switches: u64,
     pub watchdog_feeds: u64,
 }

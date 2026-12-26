@@ -9,6 +9,7 @@ pub struct ServerConfig {
     pub admin_username: String,
     pub default_password: String,
     pub auth_store_path: Option<PathBuf>,
+    pub panel_store_path: Option<PathBuf>,
     pub frontend_dist_dir: Option<PathBuf>,
 }
 
@@ -31,6 +32,11 @@ impl ServerConfig {
             Ok(val) => Some(PathBuf::from(val)),
             Err(_) => Some(PathBuf::from("./data/auth.json")),
         };
+        let panel_store_path = match env::var("GIENAH_PANEL_STORE") {
+            Ok(val) if val.trim().is_empty() => None,
+            Ok(val) => Some(PathBuf::from(val)),
+            Err(_) => Some(PathBuf::from("./data/panel.sqlite")),
+        };
         let frontend_dist_dir = env::var("GIENAH_FRONTEND_DIST")
             .map(PathBuf::from)
             .ok()
@@ -42,6 +48,7 @@ impl ServerConfig {
             admin_username,
             default_password,
             auth_store_path,
+            panel_store_path,
             frontend_dist_dir,
         }
     }
@@ -53,6 +60,7 @@ impl ServerConfig {
             admin_username: "admin".to_string(),
             default_password: "123456".to_string(),
             auth_store_path: None,
+            panel_store_path: None,
             frontend_dist_dir: None,
         }
     }

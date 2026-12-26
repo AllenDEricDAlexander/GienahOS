@@ -5,9 +5,11 @@
 //! and zero-hop downlink command publishing from the HTTP REST API.
 
 use crate::mqtt_codec::{decode_packet, encode_packet, topic_matches, MqttPacket, PublishPacket};
+use crate::panel::{device_topic, gateway_client, panel_topic};
 use crate::services::{ApiError, AppState, CommandPublisher};
 use bytes::{Bytes, BytesMut};
 use parking_lot::RwLock;
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
@@ -19,10 +21,73 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ControlMode {
+    Unknown,
+    Legacy,
+    Paired,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GatewayCapability {
+    device_id: String,
+    online: bool,
+    panel_link: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum LegacyCommandKind {
+    Led,
+    Ota,
+    WifiScan,
+    WifiConfig,
+    SelfTest,
+    DiagSync,
+    Reboot,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyCommand {
+    #[serde(rename = "commandId")]
+    command_id: String,
+    #[serde(rename = "type")]
+    _kind: LegacyCommandKind,
+    #[serde(rename = "action")]
+    _action: Option<String>,
+    #[serde(rename = "intervalMs")]
+    _interval_ms: Option<u32>,
+    #[serde(rename = "issuedAt")]
+    _issued_at: Option<i64>,
+    #[serde(rename = "version")]
+    _version: Option<String>,
+    #[serde(rename = "url")]
+    _url: Option<String>,
+    #[serde(rename = "size")]
+    _size: Option<u64>,
+    #[serde(rename = "sha256")]
+    _sha256: Option<String>,
+    #[serde(rename = "md5")]
+    _md5: Option<String>,
+    #[serde(rename = "enabled")]
+    _enabled: Option<bool>,
+    #[serde(rename = "intervalSec")]
+    _interval_sec: Option<u32>,
+}
+
+fn valid_legacy_command(payload: &[u8]) -> bool {
+    payload.len() < 512
+        && serde_json::from_slice::<LegacyCommand>(payload)
+            .is_ok_and(|cmd| !cmd.command_id.is_empty() && cmd.command_id.len() < 40)
+}
+
 struct ClientSession {
     client_id: String,
+    control_mode: ControlMode,
     subscriptions: Vec<(String, u8)>,
-    tx: mpsc::UnboundedSender<MqttPacket>,
+    tx: mpsc::Sender<MqttPacket>,
 }
 
 pub struct EmbeddedMqttBroker {
@@ -87,7 +152,12 @@ impl EmbeddedMqttBroker {
         if id == 0 { 1 } else { id }
     }
 
-    pub fn route_publish(&self, topic: &str, payload: Bytes, retain: bool) {
+    fn route_publish(&self, topic: &str, payload: Bytes, retain: bool) {
+        // This entry is for legacy publications and commands originated by
+        // server services. Paired ingress needs the actual MQTT connection.
+        if panel_topic(topic, &payload).is_some() {
+            return;
+        }
         if retain {
             let mut rmap = self.retained.write();
             if payload.is_empty() {
@@ -100,9 +170,16 @@ impl EmbeddedMqttBroker {
         // In-process telemetry ingestion into AppState
         self.state.ingest_mqtt_message(topic, &payload);
 
-        // Fan-out to subscribed MQTT clients
-        let sessions = self.sessions.read();
-        for sess in sessions.values() {
+        self.fanout(&self.sessions.read(), topic, &payload);
+    }
+
+    fn fanout(&self, sessions: &HashMap<u64, ClientSession>, topic: &str, payload: &Bytes) {
+        for (&id, sess) in sessions.iter() {
+            if device_topic(topic).is_some_and(|(_, suffix)| suffix == "commands")
+                && !self.state.panel.owns_connection(&sess.client_id, id)
+            {
+                continue;
+            }
             let mut matched_qos: Option<u8> = None;
             for (filter, sub_qos) in &sess.subscriptions {
                 if topic_matches(filter, topic) {
@@ -117,9 +194,65 @@ impl EmbeddedMqttBroker {
                     qos,
                     retain: false,
                 });
-                let _ = sess.tx.send(pkt);
+                if sess.tx.try_send(pkt).is_err() {
+                    warn!(client = %sess.client_id, "MQTT outbound queue unavailable");
+                }
             }
         }
+    }
+
+    fn mark_capability(&self, conn_id: u64, client_id: &str, device: &str, mode: ControlMode) {
+        if !gateway_client(client_id).is_some_and(|(claimed, _)| claimed == device)
+            || !self.state.panel.owns_connection(client_id, conn_id)
+        {
+            return;
+        }
+        if let Some(session) = self.sessions.write().get_mut(&conn_id) {
+            // Once this connection declares the paired protocol, a later
+            // legacy or incomplete status cannot downgrade its control policy.
+            if session.control_mode != ControlMode::Paired {
+                session.control_mode = mode;
+            }
+        }
+    }
+
+    fn observe_status(&self, conn_id: u64, client_id: &str, topic: &str, payload: &[u8]) {
+        let Some((device, "status")) = device_topic(topic) else {
+            return;
+        };
+        let Ok(status) = serde_json::from_slice::<GatewayCapability>(payload) else {
+            return;
+        };
+        if status.online && status.device_id == device {
+            let mode = if status.panel_link == Some(true) {
+                ControlMode::Paired
+            } else {
+                ControlMode::Legacy
+            };
+            self.mark_capability(conn_id, client_id, device, mode);
+        }
+    }
+
+    fn publish_external(&self, topic: &str, payload: Bytes, retain: bool) {
+        if let Some((device, "commands")) = device_topic(topic) {
+            // Unknown connections are fenced until their live birth status.
+            // Historical devices without a panelLink field remain legacy,
+            // but previously paired devices remain protected after reconnect.
+            if retain || !valid_legacy_command(&payload) {
+                return;
+            }
+            let sessions = self.sessions.read();
+            let target_is_legacy = sessions.iter().any(|(&id, s)| {
+                s.control_mode == ControlMode::Legacy
+                    && gateway_client(&s.client_id).is_some_and(|(name, _)| name == device)
+                    && self.state.panel.owns_connection(&s.client_id, id)
+            });
+            if target_is_legacy && matches!(self.state.panel.known_device(device), Ok(None)) {
+                self.fanout(&sessions, topic, &payload);
+            }
+            return;
+        }
+        self.route_publish(topic, payload, retain);
     }
 
     async fn handle_connection(
@@ -158,7 +291,7 @@ impl EmbeddedMqttBroker {
 
         // Disconnect any stale connection sharing the same client_id
         let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, mut rx) = mpsc::unbounded_channel::<MqttPacket>();
+        let (tx, mut rx) = mpsc::channel::<MqttPacket>(128);
         {
             let mut sessions = self.sessions.write();
             sessions.retain(|_, existing| existing.client_id != client_id);
@@ -166,6 +299,7 @@ impl EmbeddedMqttBroker {
                 conn_id,
                 ClientSession {
                     client_id: client_id.clone(),
+                    control_mode: ControlMode::Unknown,
                     subscriptions: Vec::new(),
                     tx,
                 },
@@ -181,7 +315,7 @@ impl EmbeddedMqttBroker {
         }
 
         info!("[Broker] Client connected: {} ({})", client_id, peer);
-        self.state.on_mqtt_client_connected(&client_id);
+        self.state.on_mqtt_client_connected(&client_id, conn_id);
 
         let idle_timeout = if connect.keep_alive_secs == 0 {
             Duration::from_secs(300)
@@ -227,7 +361,8 @@ impl EmbeddedMqttBroker {
                         }
                     }
                 }
-                Some(outbound) = rx.recv() => {
+                outbound = rx.recv() => {
+                    let Some(outbound) = outbound else { break 'conn; };
                     tx_buf.clear();
                     encode_packet(&outbound, &mut tx_buf);
                     if stream.write_all(&tx_buf).await.is_err() {
@@ -250,10 +385,14 @@ impl EmbeddedMqttBroker {
             } else {
                 warn!("[Broker] Client connection lost: {}", client_id);
                 if let Some(will) = connect.will {
-                    self.route_publish(&will.topic, will.payload, will.retain);
+                    // A client cannot use its will to publish commands or
+                    // paired telemetry / execution acknowledgements.
+                    if self.state.panel.owns_connection(&client_id, conn_id) {
+                        self.publish_external(&will.topic, will.payload, will.retain);
+                    }
                 }
             }
-            self.state.on_mqtt_client_disconnected(&client_id);
+            self.state.on_mqtt_client_disconnected(&client_id, conn_id);
         }
     }
 
@@ -265,6 +404,11 @@ impl EmbeddedMqttBroker {
         stream: &mut TcpStream,
         tx_buf: &mut BytesMut,
     ) -> bool {
+        if !self.sessions.read().contains_key(&conn_id)
+            || !self.state.panel.owns_connection(client_id, conn_id)
+        {
+            return false;
+        }
         match pkt {
             MqttPacket::Publish(p) => {
                 if p.qos == 1 {
@@ -282,7 +426,17 @@ impl EmbeddedMqttBroker {
                     p.topic,
                     p.payload.len()
                 );
-                self.route_publish(&p.topic, p.payload, p.retain);
+                if let Some((device, kind)) = panel_topic(&p.topic, &p.payload) {
+                    if !p.retain {
+                        self.mark_capability(conn_id, client_id, device, ControlMode::Paired);
+                        self.state.notify_panel(
+                            self.state.panel.ingest(device, kind, conn_id, &p.payload),
+                        );
+                    }
+                } else {
+                    self.observe_status(conn_id, client_id, &p.topic, &p.payload);
+                    self.publish_external(&p.topic, p.payload, p.retain);
+                }
                 true
             }
             MqttPacket::PubAck { .. } => true,
@@ -375,7 +529,44 @@ impl EmbeddedMqttBroker {
 
 impl CommandPublisher for EmbeddedMqttBroker {
     fn publish_command(&self, topic: &str, payload: Bytes) -> Result<(), ApiError> {
+        if device_topic(topic).is_some_and(|(_, suffix)| suffix == "commands")
+            && !valid_legacy_command(&payload)
+        {
+            return Err(ApiError::BadRequest("无效设备管理命令".into()));
+        }
         self.route_publish(topic, payload, false);
         Ok(())
+    }
+
+    fn publish_panel_command(
+        &self,
+        device: &str,
+        connection: u64,
+        command_id: &str,
+        payload: Bytes,
+    ) -> Result<(), ApiError> {
+        let topic = format!("iot/devices/{device}/commands");
+        let sessions = self.sessions.read();
+        let session = sessions
+            .get(&connection)
+            .filter(|s| s.subscriptions.iter().any(|(filter, _)| filter == &topic))
+            .ok_or_else(|| ApiError::Conflict("网关 MQTT 指令订阅未就绪".into()))?;
+        // Check the current panel identity and enqueue atomically with
+        // respect to telemetry updates. Only this verified gateway receives
+        // the command, and the queue operation cannot block.
+        self.state
+            .panel
+            .dispatch_if_current(device, connection, command_id, || {
+                session
+                    .tx
+                    .try_send(MqttPacket::Publish(PublishPacket {
+                        topic,
+                        payload,
+                        pkid: None,
+                        qos: 0,
+                        retain: false,
+                    }))
+                    .map_err(|_| ApiError::Conflict("网关 MQTT 连接已断开或队列忙".into()))
+            })
     }
 }

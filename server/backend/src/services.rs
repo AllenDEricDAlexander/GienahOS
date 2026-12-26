@@ -5,6 +5,7 @@ use crate::models::{
     HealthSummary, MetricPoint, OtaJobView, OtaProgressMessage, RealtimeEvent, RssiPoint,
     StatsResponse, VisitMessage, WifiProbeSnapshot, WifiScanMessage,
 };
+use crate::panel::{Changes, PanelService};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -54,6 +55,16 @@ impl IntoResponse for ApiError {
 
 pub trait CommandPublisher: Send + Sync {
     fn publish_command(&self, topic: &str, payload: Bytes) -> Result<(), ApiError>;
+
+    fn publish_panel_command(
+        &self,
+        _device: &str,
+        _connection: u64,
+        _command_id: &str,
+        _payload: Bytes,
+    ) -> Result<(), ApiError> {
+        Err(ApiError::Internal("面板 MQTT 发布器未就绪".into()))
+    }
 }
 
 // ============================================================================
@@ -234,7 +245,11 @@ impl PresenceService {
                 .free_sketch_space
                 .or_else(|| prev.as_ref().map(|p| p.free_sketch_space))
                 .unwrap_or(0),
-            rssi: msg.rssi.or_else(|| prev.as_ref().and_then(|p| p.rssi)),
+            rssi: if msg.runtime_mode.as_deref() == Some("rtos/qemu") {
+                None
+            } else {
+                msg.rssi.or_else(|| prev.as_ref().and_then(|p| p.rssi))
+            },
             last_online_at: if online {
                 Some(now)
             } else {
@@ -289,8 +304,8 @@ impl PresenceService {
             if let Some(fs) = diag.free_sketch_space {
                 existing.free_sketch_space = fs;
             }
-            if let Some(r) = diag.rssi {
-                existing.rssi = Some(r);
+            if diag.rssi.is_some() || existing.runtime_mode.as_deref() == Some("rtos/qemu") {
+                existing.rssi = diag.rssi;
             }
             existing.updated_at = Utc::now();
         }
@@ -311,9 +326,9 @@ impl PresenceService {
                     || candidate.starts_with("gienah-")
                     || candidate.starts_with("stm32-")
                 {
-                    self.client_to_device
-                        .lock()
-                        .insert(client_id.to_string(), candidate.to_string());
+                    let mut clients = self.client_to_device.lock();
+                    clients.retain(|_, device| device != candidate);
+                    clients.insert(client_id.to_string(), candidate.to_string());
                     return Some(candidate.to_string());
                 }
             }
@@ -381,7 +396,6 @@ impl DiagnosticsService {
         let max_block = msg.max_free_block_size.unwrap_or(free_heap);
         let heap_total = msg.heap_total.unwrap_or(0);
         let frag = msg.heap_fragmentation.unwrap_or(0);
-        let rssi = msg.rssi.unwrap_or(-100);
         let ctx_sw = msg.context_switches.unwrap_or(0);
         let wdt = msg.watchdog_feeds.unwrap_or(0);
 
@@ -395,7 +409,7 @@ impl DiagnosticsService {
                 max_free_block_size: max_block,
                 heap_total,
                 heap_fragmentation: frag,
-                rssi,
+                rssi: msg.rssi,
                 context_switches: ctx_sw,
                 watchdog_feeds: wdt,
             });
@@ -1232,13 +1246,14 @@ pub struct AppState {
     pub control: ControlService,
     pub ota: OtaService,
     pub wifi_probe: WifiProbeService,
+    pub panel: PanelService,
     pub publisher: RwLock<Option<Arc<dyn CommandPublisher>>>,
     pub sse_tx: broadcast::Sender<RealtimeEvent>,
     http_port: AtomicU16,
 }
 
 impl AppState {
-    pub fn new(auth: AuthService) -> Arc<Self> {
+    pub fn new(auth: AuthService, panel: PanelService) -> Arc<Self> {
         let (sse_tx, _) = broadcast::channel(256);
         Arc::new(Self {
             auth,
@@ -1248,6 +1263,7 @@ impl AppState {
             control: ControlService::default(),
             ota: OtaService::default(),
             wifi_probe: WifiProbeService::default(),
+            panel,
             publisher: RwLock::new(None),
             sse_tx,
             http_port: AtomicU16::new(8080),
@@ -1281,20 +1297,34 @@ impl AppState {
         });
     }
 
-    pub fn on_mqtt_client_connected(&self, client_id: &str) {
-        if let Some(dev) = self.presence.mark_client_connected(client_id) {
-            self.notify("presence", Some(dev));
+    pub fn notify_panel(&self, changes: Changes) {
+        for (kind, device) in changes {
+            self.notify(kind, Some(device));
         }
     }
 
-    pub fn on_mqtt_client_disconnected(&self, client_id: &str) {
-        if let Some(dev) = self.presence.mark_client_offline(client_id) {
-            self.notify("presence", Some(dev));
+    pub fn on_mqtt_client_connected(&self, client_id: &str, conn_id: u64) {
+        self.notify_panel(self.panel.connected(client_id, conn_id));
+        if self.panel.owns_connection(client_id, conn_id) {
+            if let Some(dev) = self.presence.mark_client_connected(client_id) {
+                self.notify("presence", Some(dev));
+            }
+        }
+    }
+
+    pub fn on_mqtt_client_disconnected(&self, client_id: &str, conn_id: u64) {
+        let current = self.panel.owns_connection(client_id, conn_id);
+        self.notify_panel(self.panel.disconnected(client_id, conn_id));
+        if current {
+            if let Some(dev) = self.presence.mark_client_offline(client_id) {
+                self.notify("presence", Some(dev));
+            }
         }
     }
 
     pub fn ingest_mqtt_message(&self, topic: &str, payload: &[u8]) {
-        if !topic.starts_with("iot/devices/") {
+        if !topic.starts_with("iot/devices/") || crate::panel::panel_topic(topic, payload).is_some()
+        {
             return;
         }
         if topic.ends_with("/visits") {

@@ -120,6 +120,22 @@ async fn full_end_to_end_rust_axum_mqtt_diagnostics_and_ota() {
         .unwrap();
     tokio::time::sleep(Duration::from_millis(80)).await;
 
+    let legacy_command = r#"{"commandId":"legacy-direct","type":"LED","action":"ON"}"#;
+    mqtt_client
+        .publish(
+            "iot/devices/esp8266-001/commands",
+            QoS::AtMostOnce,
+            false,
+            legacy_command,
+        )
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), cmd_rx.recv())
+            .await
+            .is_err()
+    );
+
     // Publish online status, visits, dual-heap diagnostics, event, and wifi scan
     mqtt_client
         .publish(
@@ -130,6 +146,47 @@ async fn full_end_to_end_rust_axum_mqtt_diagnostics_and_ota() {
         )
         .await
         .unwrap();
+
+    // Historical gateway status omits panelLink. Its valid, live legacy
+    // MQTT control path remains available to MQTT clients.
+    mqtt_client
+        .publish(
+            "iot/devices/esp8266-001/commands",
+            QoS::AtMostOnce,
+            false,
+            legacy_command,
+        )
+        .await
+        .unwrap();
+    let direct = tokio::time::timeout(Duration::from_secs(2), cmd_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(direct["commandId"], "legacy-direct");
+
+    for disallowed in [
+        r#"{"commandId":"bad1","type":"PANEL_BRIGHTNESS","value":60}"#,
+        r#"{"commandId":"bad2","type":"PANEL_BRIGHTNESS","value":60}"#,
+        r#"{"commandId":"bad3","type":"LED","type":"PANEL_BRIGHTNESS"}"#,
+        r#"{"commandId":"bad4","type":"panel_brightness"}"#,
+        r#"{"commandId":"bad5","type":"FUTURE"}"#,
+        r#"{"commandId":"bad6","type":"LED","action":"ON","action":"OFF"}"#,
+    ] {
+        mqtt_client
+            .publish(
+                "iot/devices/esp8266-001/commands",
+                QoS::AtMostOnce,
+                false,
+                disallowed,
+            )
+            .await
+            .unwrap();
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), cmd_rx.recv())
+            .await
+            .is_err()
+    );
 
     mqtt_client
         .publish(

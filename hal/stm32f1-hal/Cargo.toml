@@ -7,9 +7,13 @@ description = "STM32F103 SoC Hardware Abstraction Layer implementing gienah-hal 
 
 [features]
 default = []
+high = ["stm32f1xx-hal/high"]
 # Adapts UART/IO to run on `qemu-system-arm -M lm3s6965evb` (ARM Cortex-M3 + PL011 UART0)
 qemu = []
 
 [dependencies]
 gienah-hal = { path = "../gienah-hal" }
+# The PAC declares an ELF interrupt section which cannot be linked on macOS.
+[target.'cfg(target_arch = "arm")'.dependencies]
+cortex-m = "0.7"
 stm32f1xx-hal = { version = "0.11", features = ["stm32f103", "medium"] }

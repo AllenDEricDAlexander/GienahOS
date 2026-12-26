@@ -25,7 +25,7 @@ use gienah_stm32f1_hal::{
     Stm32Uart1,
 };
 #[cfg(feature = "qemu")]
-use gienah_stm32f1_hal::{Stm32Clock, Stm32Uart1};
+use gienah_stm32f1_hal::{Stm32Adc1, Stm32Clock, Stm32GpioBank, Stm32Tim2Pwm, Stm32Uart1};
 
 pub const CONSOLE_BAUD: u32 = 115_200;
 
@@ -33,12 +33,10 @@ struct SyncStatic<T>(UnsafeCell<T>);
 unsafe impl<T> Sync for SyncStatic<T> {}
 
 static BOARD_USART1: SyncStatic<Stm32Uart1> = SyncStatic(UnsafeCell::new(Stm32Uart1));
-#[cfg(not(feature = "qemu"))]
 static BOARD_GPIO: SyncStatic<Stm32GpioBank> = SyncStatic(UnsafeCell::new(Stm32GpioBank::new()));
 #[cfg(not(feature = "qemu"))]
 static BOARD_PWM: SyncStatic<MaybeUninit<Stm32Tim2Pwm>> =
     SyncStatic(UnsafeCell::new(MaybeUninit::uninit()));
-#[cfg(not(feature = "qemu"))]
 static BOARD_ADC: SyncStatic<Stm32Adc1> = SyncStatic(UnsafeCell::new(Stm32Adc1::new()));
 #[cfg(not(feature = "qemu"))]
 static BOARD_I2C: SyncStatic<MaybeUninit<SoftI2c<Stm32OpenDrainPin, Stm32OpenDrainPin>>> =
@@ -63,109 +61,9 @@ impl Led for QemuVirtualLed {
 }
 
 #[cfg(feature = "qemu")]
-struct QemuSimIo {
-    pins: [bool; 32],
-    pwm: [Option<(u32, u16)>; 4],
-}
-
-#[cfg(feature = "qemu")]
-impl gienah_hal::GpioController for QemuSimIo {
-    fn is_pin_valid(&self, pin: u8) -> bool {
-        pin < 32
-    }
-    fn set_pin_mode(
-        &mut self,
-        pin: u8,
-        _mode: gienah_hal::PinMode,
-    ) -> Result<(), gienah_hal::HalError> {
-        if pin >= 32 {
-            return Err(gienah_hal::HalError::InvalidChannel);
-        }
-        Ok(())
-    }
-    fn write_pin(&mut self, pin: u8, high: bool) -> Result<(), gienah_hal::HalError> {
-        if pin >= 32 {
-            return Err(gienah_hal::HalError::InvalidChannel);
-        }
-        self.pins[pin as usize] = high;
-        Ok(())
-    }
-    fn read_pin(&self, pin: u8) -> Result<bool, gienah_hal::HalError> {
-        if pin >= 32 {
-            return Err(gienah_hal::HalError::InvalidChannel);
-        }
-        Ok(self.pins[pin as usize])
-    }
-    fn toggle_pin(&mut self, pin: u8) -> Result<bool, gienah_hal::HalError> {
-        if pin >= 32 {
-            return Err(gienah_hal::HalError::InvalidChannel);
-        }
-        self.pins[pin as usize] = !self.pins[pin as usize];
-        Ok(self.pins[pin as usize])
-    }
-}
-
-#[cfg(feature = "qemu")]
-impl gienah_hal::PwmController for QemuSimIo {
-    fn max_channel(&self) -> u8 {
-        3
-    }
-    fn set_pwm(&mut self, ch: u8, f: u32, d: u16) -> Result<(), gienah_hal::HalError> {
-        if ch > 3 {
-            return Err(gienah_hal::HalError::InvalidChannel);
-        }
-        self.pwm[ch as usize] = Some((f, d));
-        Ok(())
-    }
-    fn disable_pwm(&mut self, ch: u8) -> Result<(), gienah_hal::HalError> {
-        if ch > 3 {
-            return Err(gienah_hal::HalError::InvalidChannel);
-        }
-        self.pwm[ch as usize] = None;
-        Ok(())
-    }
-    fn get_pwm(&self, ch: u8) -> Result<Option<(u32, u16)>, gienah_hal::HalError> {
-        if ch > 3 {
-            return Err(gienah_hal::HalError::InvalidChannel);
-        }
-        Ok(self.pwm[ch as usize])
-    }
-}
-
-#[cfg(feature = "qemu")]
-impl gienah_hal::AdcController for QemuSimIo {
-    fn resolution_bits(&self) -> u8 {
-        12
-    }
-    fn read_raw(&mut self, ch: u8) -> Result<u16, gienah_hal::HalError> {
-        if ch > 9 {
-            return Err(gienah_hal::HalError::InvalidChannel);
-        }
-        Ok(2048)
-    }
-    fn read_millivolts(&mut self, ch: u8) -> Result<u16, gienah_hal::HalError> {
-        if ch > 9 {
-            return Err(gienah_hal::HalError::InvalidChannel);
-        }
-        Ok(1650)
-    }
-}
-
-#[cfg(feature = "qemu")]
-static QEMU_GPIO: SyncStatic<QemuSimIo> = SyncStatic(UnsafeCell::new(QemuSimIo {
-    pins: [false; 32],
-    pwm: [None; 4],
-}));
-#[cfg(feature = "qemu")]
-static QEMU_PWM: SyncStatic<QemuSimIo> = SyncStatic(UnsafeCell::new(QemuSimIo {
-    pins: [false; 32],
-    pwm: [None; 4],
-}));
-#[cfg(feature = "qemu")]
-static QEMU_ADC: SyncStatic<QemuSimIo> = SyncStatic(UnsafeCell::new(QemuSimIo {
-    pins: [false; 32],
-    pwm: [None; 4],
-}));
+static QEMU_PWM: SyncStatic<Stm32Tim2Pwm> = SyncStatic(UnsafeCell::new(Stm32Tim2Pwm::new(
+    Stm32Clock::HSI.tim2_hz(),
+)));
 #[cfg(feature = "qemu")]
 static QEMU_I2C: SyncStatic<VirtualI2cBus> = SyncStatic(UnsafeCell::new(VirtualI2cBus::new()));
 #[cfg(feature = "qemu")]
@@ -230,7 +128,7 @@ impl BluePillBoard {
                     &mut *BOARD_GPIO.0.get(),
                 )
                 .expect("register gpio0");
-                let pwm_ref = (*BOARD_PWM.0.get()).write(Stm32Tim2Pwm::new(clock.pclk1_hz));
+                let pwm_ref = (*BOARD_PWM.0.get()).write(Stm32Tim2Pwm::new(clock.tim2_hz()));
                 device::register_pwm_named("pwm0", "stm32-tim2-pwm(PA0..3)", pwm_ref)
                     .expect("register pwm0");
                 device::register_adc_named("adc0", "stm32-adc1-12bit", &mut *BOARD_ADC.0.get())
@@ -260,12 +158,7 @@ impl BluePillBoard {
 
         #[cfg(feature = "qemu")]
         {
-            // QEMU `lm3s6965evb` runs Cortex-M3 SysTick at 12 MHz main crystal clock
-            let clock = Stm32Clock {
-                sysclk_hz: 12_000_000,
-                pclk1_hz: 12_000_000,
-                pclk2_hz: 12_000_000,
-            };
+            let clock = Stm32Clock::LM3S;
             let uart = Stm32Uart1::init(clock.pclk2_hz, CONSOLE_BAUD);
             let console_ref: &'static mut Stm32Uart1 = unsafe {
                 *BOARD_USART1.0.get() = uart;
@@ -275,13 +168,13 @@ impl BluePillBoard {
             unsafe {
                 device::register_gpio_named(
                     "gpio0",
-                    "qemu-cm3-gpio(0..31)",
-                    &mut *QEMU_GPIO.0.get(),
+                    "qemu-cm3-gpio(PA..PC)",
+                    &mut *BOARD_GPIO.0.get(),
                 )
                 .expect("register gpio0");
                 device::register_pwm_named("pwm0", "qemu-cm3-pwm(0..3)", &mut *QEMU_PWM.0.get())
                     .expect("register pwm0");
-                device::register_adc_named("adc0", "qemu-cm3-adc(12bit)", &mut *QEMU_ADC.0.get())
+                device::register_adc_named("adc0", "qemu-cm3-adc(12bit)", &mut *BOARD_ADC.0.get())
                     .expect("register adc0");
                 device::register_i2c_named(
                     "i2c0",

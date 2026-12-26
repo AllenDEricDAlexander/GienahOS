@@ -20,6 +20,15 @@ impl Esp8266Adc {
         Self
     }
 
+    fn millivolts(channel: u8, raw: u16) -> Result<u16, HalError> {
+        let full_scale_mv = match channel {
+            0 => 1_000u32, // Raw ESP8266 TOUT pin (0 .. 1.0 V)
+            1 => 3_200u32, // NodeMCU / Wemos D1 Mini A0 voltage divider (0 .. 3.2 V)
+            _ => return Err(HalError::InvalidChannel),
+        };
+        Ok(((u32::from(raw) * full_scale_mv) / 1023) as u16)
+    }
+
     fn sample_sar_10bit() -> u16 {
         unsafe {
             // Enable SAR single conversion & wait with bounded loop so it never blocks indefinitely
@@ -56,12 +65,33 @@ impl AdcController for Esp8266Adc {
     }
 
     fn read_millivolts(&mut self, channel: u8) -> Result<u16, HalError> {
-        let raw = self.read_raw(channel)? as u32;
-        let full_scale_mv = match channel {
-            0 => 1_000u32, // Raw ESP8266 TOUT pin (0 .. 1.0 V)
-            1 => 3_200u32, // NodeMCU / Wemos D1 Mini A0 voltage divider (0 .. 3.2 V)
-            _ => return Err(HalError::InvalidChannel),
-        };
-        Ok(((raw * full_scale_mv) / 1023) as u16)
+        self.read_sample(channel).map(|(_, millivolts)| millivolts)
+    }
+
+    fn read_sample(&mut self, channel: u8) -> Result<(u16, u16), HalError> {
+        let raw = self.read_raw(channel)?;
+        Ok((raw, Self::millivolts(channel, raw)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adc_millivolts_preserve_both_channel_scales() {
+        for (channel, half_mv, full_mv) in [(0, 500, 1000), (1, 1601, 3200)] {
+            assert_eq!(Esp8266Adc::millivolts(channel, 0), Ok(0));
+            assert_eq!(Esp8266Adc::millivolts(channel, 512), Ok(half_mv));
+            assert_eq!(Esp8266Adc::millivolts(channel, 1023), Ok(full_mv));
+        }
+        assert_eq!(
+            Esp8266Adc::millivolts(2, 512),
+            Err(HalError::InvalidChannel)
+        );
+        assert_eq!(
+            Esp8266Adc::new().read_sample(2),
+            Err(HalError::InvalidChannel)
+        );
     }
 }

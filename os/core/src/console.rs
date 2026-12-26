@@ -80,9 +80,13 @@ pub fn write_emergency_fmt(args: fmt::Arguments<'_>) {
 
 /// Poll one incoming byte from the system console UART.
 pub fn try_read_byte() -> Option<u8> {
-    with_console(Timeout::from_ms(50), |serial| Ok(serial.try_read_byte()))
-        .ok()
-        .flatten()
+    try_read_byte_checked().ok().flatten()
+}
+
+pub fn try_read_byte_checked() -> Result<Option<u8>, HalError> {
+    with_console(Timeout::from_ms(50), |serial| {
+        serial.try_read_byte_checked()
+    })
 }
 
 /// Echo a single raw byte to the system console UART.

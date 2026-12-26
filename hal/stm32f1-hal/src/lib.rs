@@ -387,12 +387,13 @@ impl PwmController for Stm32Tim2Pwm {
 // Hardware 12-bit `ADC1` (`0x4001_2400`, Channels `0..9` = `PA0..PA7, PB0..PB1`)
 // ============================================================================
 
-const ADC1_SR: usize = ADC1_BASE + 0x00;
+const ADC1_SR: usize = ADC1_BASE;
 const ADC1_CR2: usize = ADC1_BASE + 0x08;
 const ADC1_SMPR2: usize = ADC1_BASE + 0x10;
 const ADC1_SQR3: usize = ADC1_BASE + 0x34;
 const ADC1_DR: usize = ADC1_BASE + 0x4C;
 
+#[derive(Default)]
 pub struct Stm32Adc1 {
     initialized: bool,
 }
@@ -402,18 +403,33 @@ impl Stm32Adc1 {
         Self { initialized: false }
     }
 
-    unsafe fn ensure_init(&mut self) {
+    fn millivolts(raw: u16) -> u16 {
+        ((u32::from(raw) * 3_300) / 4095) as u16
+    }
+
+    unsafe fn ensure_init(&mut self) -> Result<(), HalError> {
         if self.initialized {
-            return;
+            return Ok(());
         }
         // Enable ADC1 clock on APB2 (bit 9) and wake ADC from power-down (ADON bit 0)
         reg_write(RCC_APB2ENR, reg_read(RCC_APB2ENR) | (1 << 9));
+        let _ = reg_read(RCC_APB2ENR);
         reg_write(ADC1_CR2, 1);
         for _ in 0..200 {
             core::hint::spin_loop();
         }
+        // Reset the calibration register, then start calibration. The ADC
+        // clears RSTCAL and CAL on completion. Bound both waits.
+        for bit in [1 << 3, 1 << 2] {
+            reg_write(ADC1_CR2, 1 | bit);
+            if !(0..10_000).any(|_| reg_read(ADC1_CR2) & bit == 0) {
+                reg_write(ADC1_CR2, 0);
+                return Err(HalError::Timeout);
+            }
+        }
         reg_write(ADC1_SMPR2, 0x3FFF_FFFF); // 239.5 cycles sample time on ch 0..9
         self.initialized = true;
+        Ok(())
     }
 }
 
@@ -435,8 +451,11 @@ impl AdcController for Stm32Adc1 {
         if channel > 9 {
             return Err(HalError::InvalidChannel);
         }
+        if cfg!(feature = "qemu") {
+            return Ok(2048);
+        }
         unsafe {
-            self.ensure_init();
+            self.ensure_init()?;
             if channel < 8 {
                 config_crl_crh(GpioPort::A, channel, 0b0000); // Analog input mode
             } else {
@@ -457,8 +476,33 @@ impl AdcController for Stm32Adc1 {
     }
 
     fn read_millivolts(&mut self, channel: u8) -> Result<u16, HalError> {
-        let raw = self.read_raw(channel)? as u32;
-        Ok(((raw * 3_300) / 4095) as u16)
+        self.read_sample(channel).map(|(_, millivolts)| millivolts)
+    }
+
+    fn read_sample(&mut self, channel: u8) -> Result<(u16, u16), HalError> {
+        let raw = self.read_raw(channel)?;
+        Ok((raw, Self::millivolts(raw)))
+    }
+}
+
+#[cfg(test)]
+mod adc_tests {
+    use super::*;
+
+    #[test]
+    fn adc_millivolts_preserve_nominal_3v3_scale() {
+        assert_eq!(Stm32Adc1::millivolts(0), 0);
+        assert_eq!(Stm32Adc1::millivolts(2048), 1650);
+        assert_eq!(Stm32Adc1::millivolts(4095), 3300);
+    }
+
+    #[cfg(feature = "qemu")]
+    #[test]
+    fn adc_sample_contains_matching_raw_and_millivolts() {
+        let mut adc = Stm32Adc1::new();
+        assert_eq!(adc.read_sample(1), Ok((2048, 1650)));
+        assert_eq!(adc.read_sample(10), Err(HalError::InvalidChannel));
+        assert_eq!(adc.read_millivolts(1), Ok(1650));
     }
 }
 

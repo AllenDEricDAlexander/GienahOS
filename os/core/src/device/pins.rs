@@ -91,6 +91,11 @@ impl AdcController for Adc<'_> {
         let _lease = claim_pin(self.driver.gpio_pin(channel), self.owner)?;
         self.driver.read_millivolts(channel)
     }
+
+    fn read_sample(&mut self, channel: u8) -> Result<(u16, u16), HalError> {
+        let _lease = claim_pin(self.driver.gpio_pin(channel), self.owner)?;
+        self.driver.read_sample(channel)
+    }
 }
 
 // PWM changes a pin continuously after set_pwm returns. Keep its pin lease

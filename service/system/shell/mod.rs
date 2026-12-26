@@ -123,6 +123,14 @@ impl fmt::Write for ConsoleWriter {
         console::write_fmt(format_args!("{}", s));
         Ok(())
     }
+
+    fn write_fmt(&mut self, args: fmt::Arguments<'_>) -> fmt::Result {
+        // Keep one UART lease for the whole write! / writeln! call. The
+        // default implementation releases it between each formatted field,
+        // allowing periodic telemetry to split a reading in two.
+        console::write_fmt(args);
+        Ok(())
+    }
 }
 
 pub fn execute_line(line: &str) {
@@ -594,8 +602,7 @@ fn cmd_adc(args: &str, out: &mut dyn Write) {
 
     match device::with_adc(|a| {
         let bits = a.resolution_bits();
-        let raw = a.read_raw(ch)?;
-        let mv = a.read_millivolts(ch)?;
+        let (raw, mv) = a.read_sample(ch)?;
         Ok((bits, raw, mv))
     }) {
         Ok((bits, raw, mv)) => {
@@ -803,7 +810,7 @@ fn secret_follows(prefix: &[u8]) -> bool {
 struct Input {
     buf: [u8; LINE_BUF_CAP],
     len: usize,
-    overflow: bool,
+    discard: Option<&'static str>,
     previous_cr: bool,
 }
 
@@ -812,7 +819,7 @@ impl Input {
         Self {
             buf: [0; LINE_BUF_CAP],
             len: 0,
-            overflow: false,
+            discard: None,
             previous_cr: false,
         }
     }
@@ -826,17 +833,17 @@ impl Input {
         match b {
             b'\r' | b'\n' => {
                 console::write_fmt(format_args!("\n"));
-                if self.overflow {
-                    console::write_fmt(format_args!("Line too long, command discarded\n"));
+                if let Some(reason) = self.discard.take() {
+                    console::write_fmt(format_args!("{}, command discarded\n", reason));
                 } else if let Ok(line) = core::str::from_utf8(&self.buf[..self.len]) {
                     execute_line(line);
                 }
                 self.buf[..self.len].fill(0);
                 self.len = 0;
-                self.overflow = false;
                 console::write_fmt(format_args!("gienah> "));
             }
-            0x08 | 0x7F if self.len != 0 && !self.overflow => {
+            _ if self.discard.is_some() => {}
+            0x08 | 0x7F if self.len != 0 => {
                 self.len -= 1;
                 self.buf[self.len] = 0;
                 console::write_fmt(format_args!("\x08 \x08"));
@@ -851,18 +858,26 @@ impl Input {
                 self.len += 1;
                 console::write_byte(echo);
             }
-            0x20..=0x7E => self.overflow = true,
+            0x20..=0x7E => self.discard = Some("Line too long"),
             _ => {}
         }
     }
 
     fn poll(&mut self) -> bool {
+        self.poll_from(console::try_read_byte_checked)
+    }
+
+    fn poll_from(&mut self, mut read: impl FnMut() -> Result<Option<u8>, HalError>) -> bool {
         // The SDK must regain control even when RX is continually ready.
         for index in 0..64 {
-            let Some(b) = console::try_read_byte() else {
-                return index != 0;
-            };
-            self.consume(b);
+            match read() {
+                Ok(Some(b)) => self.consume(b),
+                Err(HalError::ProtocolError) => {
+                    self.previous_cr = false;
+                    self.discard = Some("UART RX error");
+                }
+                _ => return index != 0,
+            }
         }
         true
     }
@@ -934,6 +949,29 @@ pub fn reset_for_test() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rx_loss_discards_the_entire_command_and_recovers_after_crlf() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        static EXECUTED: AtomicUsize = AtomicUsize::new(0);
+        register_command("rx-check", "", |_, _| {
+            EXECUTED.fetch_add(1, Ordering::Relaxed);
+        })
+        .unwrap();
+        let mut input = Input::new();
+        let mut bytes = b"rx-"
+            .iter()
+            .copied()
+            .map(Ok)
+            .chain([Err(HalError::ProtocolError)])
+            .chain(b"check\r\n".iter().copied().map(Ok));
+        input.poll_from(|| bytes.next().transpose());
+        assert_eq!(EXECUTED.load(Ordering::Relaxed), 0);
+        let mut valid = b"rx-check\r\n".iter().copied();
+        input.poll_from(|| Ok(valid.next()));
+        assert_eq!(EXECUTED.load(Ordering::Relaxed), 1);
+    }
+
     #[test]
     fn serial_echo_hides_credentials_and_tracks_backspace() {
         let handler: ShellCmdFn = |_, _| {};

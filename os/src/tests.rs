@@ -143,10 +143,10 @@ impl AdcController for MockBoardIo {
         Ok(512)
     }
     fn read_millivolts(&mut self, ch: u8) -> Result<u16, HalError> {
-        if ch > 1 {
-            return Err(HalError::InvalidChannel);
-        }
-        Ok(1600)
+        self.read_sample(ch).map(|(_, millivolts)| millivolts)
+    }
+    fn read_sample(&mut self, ch: u8) -> Result<(u16, u16), HalError> {
+        Ok((self.read_raw(ch)?, 1600))
     }
 }
 

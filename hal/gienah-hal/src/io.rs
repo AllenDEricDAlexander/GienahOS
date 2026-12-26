@@ -73,4 +73,50 @@ pub trait AdcController {
 
     /// Sample calibrated/approximated voltage in millivolts (`mV`) on `channel`.
     fn read_millivolts(&mut self, channel: u8) -> Result<u16, HalError>;
+
+    /// Return `(raw, millivolts)` from the same ADC conversion.
+    ///
+    /// Implement this when the raw sample can be converted to millivolts.
+    /// Legacy drivers can keep their separate read methods. The default
+    /// rejects paired readings instead of mixing two independent samples.
+    fn read_sample(&mut self, _channel: u8) -> Result<(u16, u16), HalError> {
+        Err(HalError::Unsupported)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct LegacyAdc {
+        reads: u8,
+    }
+
+    // Existing implementations of just the two independent methods still
+    // compile and work. A paired read must not silently sample twice.
+    impl AdcController for LegacyAdc {
+        fn resolution_bits(&self) -> u8 {
+            10
+        }
+
+        fn read_raw(&mut self, _: u8) -> Result<u16, HalError> {
+            self.reads += 1;
+            Ok(512)
+        }
+
+        fn read_millivolts(&mut self, _: u8) -> Result<u16, HalError> {
+            self.reads += 1;
+            Ok(500)
+        }
+    }
+
+    #[test]
+    fn legacy_adc_has_no_implicit_double_sample() {
+        let mut adc = LegacyAdc { reads: 0 };
+        assert_eq!(adc.read_sample(0), Err(HalError::Unsupported));
+        assert_eq!(adc.reads, 0);
+        assert_eq!(adc.read_raw(0), Ok(512));
+        assert_eq!(adc.read_millivolts(0), Ok(500));
+        assert_eq!(adc.reads, 2);
+    }
 }

@@ -108,7 +108,7 @@ impl PwmController for Pwm {
     }
 }
 
-struct Adc;
+struct Adc(Arc<AtomicUsize>);
 impl AdcController for Adc {
     fn resolution_bits(&self) -> u8 {
         12
@@ -117,10 +117,15 @@ impl AdcController for Adc {
         Some(ch)
     }
     fn read_raw(&mut self, _: u8) -> Result<u16, HalError> {
-        Ok(123)
+        let n = self.0.fetch_add(1, Ordering::Relaxed);
+        Ok([123, 2048][n % 2])
     }
-    fn read_millivolts(&mut self, _: u8) -> Result<u16, HalError> {
-        Ok(456)
+    fn read_millivolts(&mut self, channel: u8) -> Result<u16, HalError> {
+        self.read_sample(channel).map(|(_, millivolts)| millivolts)
+    }
+    fn read_sample(&mut self, channel: u8) -> Result<(u16, u16), HalError> {
+        let raw = self.read_raw(channel)?;
+        Ok((raw, ((u32::from(raw) * 3300) / 4095) as u16))
     }
 }
 
@@ -370,7 +375,8 @@ fn registry_ownership_io_and_lifecycle() {
     // Board reservations constrain both old typed accessors and new handles.
     device::register_gpio("test-gpio", Box::leak(Box::new(Gpio([false; 16]))));
     device::register_pwm("test-pwm", Box::leak(Box::new(Pwm([None; 16]))));
-    device::register_adc("test-adc", Box::leak(Box::new(Adc)));
+    let adc_reads = Arc::new(AtomicUsize::new(0));
+    device::register_adc("test-adc", Box::leak(Box::new(Adc(adc_reads.clone()))));
     resource::reserve_pin(4, Owner::I2C).unwrap();
     assert_eq!(
         device::with_gpio(|g| g.write_pin(4, true)),
@@ -388,10 +394,24 @@ fn registry_ownership_io_and_lifecycle() {
         Err(HalError::Busy)
     );
     assert_eq!(device::with_adc(|a| a.read_raw(6)), Err(HalError::Busy));
+    assert_eq!(device::with_adc(|a| a.read_sample(6)), Err(HalError::Busy));
+    assert_eq!(adc_reads.load(Ordering::Relaxed), 0);
     assert_eq!(device::detach_named("pwm0", POLL), Err(HalError::Busy));
     device::with_pwm(|p| p.disable_pwm(6)).unwrap();
     device::with_gpio(|g| g.write_pin(6, true)).unwrap();
+    // A varying analog signal exposes separate conversions for raw and mV.
+    // Verify one conversion and a coherent pair per Shell request.
+    let mut reading = String::new();
+    shell::execute_line_to("adc 6", &mut reading);
+    assert!(reading.contains("raw=123 | 99 mV"), "{}", reading);
+    assert_eq!(adc_reads.load(Ordering::Relaxed), 1);
+    reading.clear();
+    shell::execute_line_to("adc 6", &mut reading);
+    assert!(reading.contains("raw=2048 | 1650 mV"), "{}", reading);
+    assert_eq!(adc_reads.load(Ordering::Relaxed), 2);
     assert_eq!(device::with_adc(|a| a.read_raw(6)), Ok(123));
+    assert_eq!(device::with_adc(|a| a.read_millivolts(6)), Ok(1650));
+    assert_eq!(adc_reads.load(Ordering::Relaxed), 4);
     assert_eq!(
         device::with_pwm(|p| p.set_pwm(7, 777, 500)),
         Err(HalError::Unsupported)
@@ -442,6 +462,22 @@ fn registry_ownership_io_and_lifecycle() {
     console::write_emergency_fmt(format_args!("!"));
     assert_eq!(*output.lock().unwrap(), b"hello!");
     assert_eq!(device::detach(uart, POLL), Err(HalError::Busy));
+
+    // Force a second console access precisely between two formatted fields.
+    // An emergency writer skips a busy UART, so its marker must not appear.
+    struct Reading;
+    impl std::fmt::Display for Reading {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            console::write_emergency_fmt(format_args!("interleaved"));
+            f.write_str("4095")
+        }
+    }
+    shell::register_command("test-reading", "", |_, out| {
+        let _ = writeln!(out, "raw={} | 3300 mV", Reading);
+    })
+    .unwrap();
+    shell::execute_line("test-reading");
+    assert_eq!(*output.lock().unwrap(), b"hello!raw=4095 | 3300 mV\r\n");
 
     let mut extra = Vec::new();
     let names = [

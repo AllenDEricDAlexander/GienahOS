@@ -166,6 +166,12 @@ pub trait SerialWrite {
 pub trait SerialRead {
     fn try_read_byte(&mut self) -> Option<u8>;
 
+    /// Buffered ports signal loss before returning any bytes after an overrun.
+    /// Line-oriented consumers must discard the damaged line.
+    fn try_read_byte_checked(&mut self) -> Result<Option<u8>, HalError> {
+        Ok(self.try_read_byte())
+    }
+
     /// Free-running counter and ticks per millisecond, when available even
     /// before the scheduler starts. Compare elapsed ticks with wrapping_sub
     /// and bound the wait to less than one counter period.

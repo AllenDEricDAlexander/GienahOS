@@ -45,6 +45,7 @@ test-profile:
 test:
 	cargo test --locked --features gienah-os/iot,gienah-os/fs
 	cargo test --locked -p gienah-stm32f1-hal --features high
+	cargo test --locked --manifest-path bootloader/stm32/Cargo.toml -p gienah-bootloader-stm32 --features stm32f103ze
 	cargo test --locked -p gienah-node
 	@set -e; for features in web mqtt shell,ota web,mqtt,ota,shell web,mqtt,ota,sdk-hosted; do \
 		cargo test --locked -p gienah-node --features "$$features"; \

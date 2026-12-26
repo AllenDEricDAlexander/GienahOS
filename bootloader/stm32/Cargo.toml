@@ -12,9 +12,12 @@ members = ["firmware"]
 [features]
 default = []
 qemu = []
+stm32f103ze = []
 
 [dependencies]
 gienah-bootloader = { path = "../common" }
+
+[target.'cfg(target_arch = "arm")'.dependencies]
 cortex-m = "0.7"
 
 [profile.release]

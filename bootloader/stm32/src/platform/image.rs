@@ -1,13 +1,8 @@
-use crate::{SLOT_A, SLOT_B, SLOT_TRAILER_BYTES};
+use crate::{RAM_END, SLOT_A, SLOT_B, SLOT_TRAILER_BYTES};
 use core::ptr;
 use gienah_bootloader::{BootError, ImageHeader, Slot};
 
 const RAM_START: u32 = 0x2000_0000;
-
-#[cfg(feature = "qemu")]
-const RAM_END: u32 = 0x2000_F800;
-#[cfg(not(feature = "qemu"))]
-const RAM_END: u32 = 0x2000_5000;
 
 pub(super) fn slot_layout(slot: Slot) -> Option<(u32, usize)> {
     match slot {

@@ -8,6 +8,7 @@ description = "Independent STM32 bootloader and QEMU trial applications"
 [features]
 default = []
 qemu = ["gienah-bootloader-stm32/qemu"]
+stm32f103ze = ["gienah-bootloader-stm32/stm32f103ze"]
 sample-a = ["qemu"]
 sample-b = ["qemu"]
 sample-fail = ["sample-b"]

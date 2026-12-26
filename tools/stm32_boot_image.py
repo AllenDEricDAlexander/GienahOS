@@ -22,6 +22,7 @@ LAYOUTS = {
         "slot_b": (0x00020000, 0x1C000),
         "ram_end": 0x2000F800,
         "metadata": 0x0003F800,
+        "page_bytes": PAGE_BYTES,
     },
     "stm32f103c8": {
         "base": 0x08000000,
@@ -31,6 +32,17 @@ LAYOUTS = {
         "slot_b": None,
         "ram_end": 0x20005000,
         "metadata": 0x0800F800,
+        "page_bytes": PAGE_BYTES,
+    },
+    "stm32f103ze": {
+        "base": 0x08000000,
+        "size": 0x80000,
+        "loader_size": 0x4000,
+        "slot_a": (0x08004000, 0x7B000),
+        "slot_b": None,
+        "ram_end": 0x20010000,
+        "metadata": 0x0807F000,
+        "page_bytes": 2048,
     },
 }
 
@@ -144,6 +156,25 @@ def read_elf_image(path, base, size, ram_end):
     return bytes(image)
 
 
+def intel_hex(base: int, image: bytes) -> bytes:
+    """Address the entire factory image, including erased bytes and metadata."""
+    if not image or base < 0 or base % 16 or base + len(image) > 1 << 32:
+        raise ValueError("Expected a non-empty image at a 16-byte aligned 32-bit base")
+
+    def record(kind, address, payload):
+        body = struct.pack(">BHB", len(payload), address, kind) + payload
+        return f":{body.hex().upper()}{-sum(body) & 0xFF:02X}\r\n"
+
+    lines = []
+    for offset in range(0, len(image), 16):
+        address = base + offset
+        if offset == 0 or address & 0xFFFF == 0:
+            lines.append(record(4, 0, struct.pack(">H", address >> 16)))
+        lines.append(record(0, address & 0xFFFF, image[offset : offset + 16]))
+    lines.append(record(1, 0, b""))
+    return "".join(lines).encode("ascii")
+
+
 def image_trailer(base, image, version):
     if len(image) < 8:
         raise ValueError("Image is too small")
@@ -183,12 +214,17 @@ def build_image(platform, loader, slot_a, slot_b=None, trial_b=False, version_a=
     layout = LAYOUTS[platform]
     base = layout["base"]
     if slot_b and layout["slot_b"] is None:
-        raise ValueError("Physical STM32F103C8 layout has only one application slot")
+        raise ValueError(f"Physical {platform.upper()} layout has only one application slot")
     if trial_b and slot_b is None:
         raise ValueError("Trial requires an installed slot B image")
 
     output = bytearray(b"\xff" * layout["size"])
     boot = read_elf_image(loader, base, layout["loader_size"], layout["ram_end"])
+    # The C8 and ZE loaders start at the same Flash address. Detect an
+    # accidentally reused C8 loader by its vector table's initial MSP.
+    if platform != "qemu" and struct.unpack_from("<I", boot)[0] != layout["ram_end"]:
+        ram_kib = (layout["ram_end"] - 0x20000000) // 1024
+        raise ValueError(f"{platform.upper()} loader must use the {ram_kib} KiB SRAM layout")
     output[: len(boot)] = boot
     print(f"  bootloader: {len(boot)} B / {layout['loader_size']} B")
     active_crc = place_slot(output, base, slot_a, layout["slot_a"], layout["ram_end"], version_a)

@@ -46,6 +46,7 @@ fn main() -> ! {
             }
         }
     };
+    uart::flush();
     unsafe { jump(slot) }
 }
 

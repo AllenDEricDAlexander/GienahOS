@@ -2,6 +2,7 @@ use std::{env, fs, path::PathBuf};
 
 fn main() {
     let qemu = env::var_os("CARGO_FEATURE_QEMU").is_some();
+    let stm32f103ze = env::var_os("CARGO_FEATURE_STM32F103ZE").is_some();
     let sample_a = env::var_os("CARGO_FEATURE_SAMPLE_A").is_some();
     let sample_b = env::var_os("CARGO_FEATURE_SAMPLE_B").is_some();
     assert!(
@@ -22,6 +23,8 @@ fn main() {
             (0x0000_0000, 0x0000_4000)
         };
         (origin, size, 0xF800)
+    } else if stm32f103ze {
+        (0x0800_0000, 0x4000, 0x10000)
     } else {
         (0x0800_0000, 0x3000, 0x5000)
     };

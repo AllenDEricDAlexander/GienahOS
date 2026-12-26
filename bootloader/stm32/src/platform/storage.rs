@@ -1,13 +1,9 @@
-use crate::JOURNAL_PAGE_BYTES;
+use crate::{JOURNAL_BASE, JOURNAL_PAGE_BYTES};
 use core::ptr;
 use gienah_bootloader::{JournalStorage, JOURNAL_RECORD_BYTES};
 
 #[cfg(feature = "qemu")]
-const JOURNAL_BASE: u32 = 0x2000_F800;
-#[cfg(feature = "qemu")]
 const QEMU_FACTORY_SEED: u32 = 0x0003_F800;
-#[cfg(not(feature = "qemu"))]
-const JOURNAL_BASE: u32 = 0x0800_F800;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct JournalPageError;

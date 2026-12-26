@@ -35,6 +35,8 @@ class Profiles(unittest.TestCase):
                 self.assertEqual("bootloader" in plan.features, name != "diagnostics")
                 self.assertTrue({"24c02", "w25q128", "gd25q128"} <= set(plan.drivers))
                 self.assertEqual("tft-dcs" in plan.drivers, not qemu)
+                self.assertEqual("tft-display" in plan.services, not qemu)
+                self.assertEqual("tft-display" in plan.features, not qemu)
                 self.assertEqual(plan.task_stacks.get("tft_anim"), None if qemu else 2048)
                 self.assertIsNone(plan.app)
                 self.assertEqual(

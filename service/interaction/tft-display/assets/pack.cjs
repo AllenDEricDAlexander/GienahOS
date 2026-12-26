@@ -1,4 +1,4 @@
-// Optional artwork rebuild. See the board README for the pinned renderer.
+// Optional artwork rebuild. See boards/stm32f103-core/README.md for the pinned renderer.
 // The firmware build uses the checked-in RGB565 runs and needs neither Node nor fonts.
 const fs = require("node:fs");
 const path = require("node:path");

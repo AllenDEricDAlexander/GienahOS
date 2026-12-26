@@ -52,7 +52,7 @@ def check_stm32(plan, meta, body):
         )
     if plan.board == STM32_CORE:
         require(b"STM32F103ZET6" in body and b"LM3S" not in body, "Wrong board or simulated BSP")
-        logo = (ROOT / "boards/stm32f103-core/assets/gienah.rle").read_bytes()
+        logo = (ROOT / "service/interaction/tft-display/assets/gienah.rle").read_bytes()
         require(logo in body[app:], "Missing TFT banner in the hardware application")
         require(len(logo) % 3 == 0 and sum(logo[::3]) == 480 * 256, "Malformed logo runs")
         # Verify IRQ 37 is linked into the *application* interrupt table and

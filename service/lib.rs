@@ -29,6 +29,9 @@ pub mod ota;
 #[cfg(feature = "shell")]
 #[path = "system/shell/mod.rs"]
 pub mod shell;
+#[cfg(feature = "tft-display")]
+#[path = "interaction/tft-display/mod.rs"]
+pub mod tft;
 #[cfg(feature = "wifi-scan")]
 #[path = "net/wifi-scan/mod.rs"]
 pub mod wifi_probe;

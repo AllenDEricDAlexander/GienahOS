@@ -20,11 +20,11 @@
 
 ## 3.5 寸 TFT 开机画面
 
-![GienahOS 开机图标和字标](assets/gienah.svg)
+![GienahOS 开机图标和字标](../../service/interaction/tft-display/assets/gienah.svg)
 
 接入兼容的 320×480、16 位 8080 并口屏后，三个硬件配置都会自动探测屏幕，横屏显示 GienahOS、芯片型号、当前主频和固件版本。屏幕缺失或寄存器回读失败时打印 `TFT offline`，继续启动 Shell。可选的 `disp0` 仍然指外接 SSD1306，未接 OLED 时它离线不影响 TFT。
 
-72 MHz 下默认启用[欧泊流光与星尘](src/effects.rs)。彩光沿字形移动，68 颗粒子在背景中升起、闪烁和淡出。图标和底部信息保持静止。低优先级任务 `tft_anim` 以 25 帧/秒为目标，分批更新字标与粒子区域，每批结束后释放 FSMC，允许 `board sram` 在两批之间访问外部 SRAM。硬件固件为该任务预留 2 KiB 静态栈。未接屏时不启动动画任务，回退到 8 MHz 时显示静态画面。
+72 MHz 下默认启用[欧泊流光与星尘](../../service/interaction/tft-display/effects.rs)。彩光沿字形移动，68 颗粒子在背景中升起、闪烁和淡出。图标和底部信息保持静止。低优先级任务 `tft_anim` 以 25 帧/秒为目标，分批更新字标与粒子区域，每批结束后释放 FSMC，允许 `board sram` 在两批之间访问外部 SRAM。硬件固件为该任务预留 2 KiB 静态栈。未接屏时不启动动画任务，回退到 8 MHz 时显示静态画面。
 
 实测使用普中 3.5 寸 TFT。断电后按引脚定义核对接口及供电。核心板原理图中的 JP5 为 32 针，其他版本的插座针数和排列可能不同。数据总线 D0–D15 与外部 SRAM 共用，PG12 接 NE4，PG0 接 A10，PD4 接 RD，PD5 接 WR，PB0 为背光控制信号，复位与 NRST 共用。[FSMC 并口连接参考](https://www.st.com/resource/en/application_note/an2790-tft-lcd-interfacing-with-the-highdensity-stm32f10xxx-fsmc-stmicroelectronics.pdf)
 
@@ -38,11 +38,11 @@
 
 方向调整保存在 RAM，重启恢复默认值。实测模块的型号寄存器返回零，[驱动](../../hal/stm32f1-hal/src/tft.rs) 会检查原生窗口、扫描方向、像素格式和显示状态。该模块需要反色并交换红蓝通道，其他屏即使尺寸相同也可能需要不同的初始化序列。
 
-图标使用 [SVG 源文件](assets/gienah.svg) 和随代码提交的 RGB565 游程数据。[绘制代码](src/banner.rs) 直接写入屏幕显存，无需 300 KiB 整屏缓冲区。正常编译不依赖图形工具。修改 SVG 后，在仓库根目录执行以下命令。若移动了字标或图标，还需同步调整动画区域和粒子位置。主机测试会检查 256 个相位的局部更新、循环接缝和静态画面恢复。
+图标使用 [SVG 源文件](../../service/interaction/tft-display/assets/gienah.svg) 和随代码提交的 RGB565 游程数据。[绘制代码](../../service/interaction/tft-display/banner.rs) 直接写入屏幕显存，无需 300 KiB 整屏缓冲区。正常编译不依赖图形工具。修改 SVG 后，在仓库根目录执行以下命令。若移动了字标或图标，还需同步调整动画区域和粒子位置。主机测试会检查 256 个相位的局部更新、循环接缝和静态画面恢复。
 
 ```sh
 npm install --prefix target/tft-art --no-save --ignore-scripts @resvg/resvg-js@2.6.2
-NODE_PATH="$PWD/target/tft-art/node_modules" node boards/stm32f103-core/assets/pack.cjs
+NODE_PATH="$PWD/target/tft-art/node_modules" node service/interaction/tft-display/assets/pack.cjs
 python3 tools/test_stm32_tft.py
 ```
 

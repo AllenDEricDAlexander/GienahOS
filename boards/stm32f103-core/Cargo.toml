@@ -6,7 +6,8 @@ license = "MIT"
 description = "GienahOS on the ALIENTEK STM32F103ZET6 Core Board V1.3"
 
 [features]
-default = ["shell", "demo", "watchdog"]
+default = ["shell", "demo", "watchdog", "tft-display"]
+tft-display = ["gienah-service/tft-display"]
 shell = ["gienah-os/shell"]
 fs = ["gienah-os/fs"]
 flash-fs = ["fs", "gienah-os/flash-fs"]
@@ -17,6 +18,7 @@ qemu = ["gienah-os/qemu", "gienah-stm32f1-hal/qemu", "gienah-bootloader-stm32?/q
 bootloader = ["dep:gienah-bootloader-stm32"]
 
 [dependencies]
+gienah-service = { path = "../../service", optional = true }
 gienah-bootloader-stm32 = { path = "../../bootloader/stm32", optional = true, features = ["stm32f103ze"] }
 gienah-hal = { path = "../../hal/gienah-hal" }
 gienah-stm32f1-hal = { path = "../../hal/stm32f1-hal", features = ["high"] }

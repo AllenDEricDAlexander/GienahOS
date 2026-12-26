@@ -18,7 +18,7 @@ BOARDS = (ESP, SDK, *STM32)
 GIENAH_NODE = "gienah-node"
 IOT_BASE_SERVICES = {"led-effect", "wifi-scan"}
 IOT_SERVICES = IOT_BASE_SERVICES | {"http-server", "mqtt-client", "ota"}
-SERVICES = IOT_SERVICES | {"shell"}
+SERVICES = IOT_SERVICES | {"shell", "tft-display"}
 LEGACY_SERVICES = {"web": "http-server", "mqtt": "mqtt-client"}
 SCHEMA = {
     "board": {"name"},
@@ -176,10 +176,13 @@ def resolve(data, board, name, qemu=False):
         raise ValueError(f"{board} has no network backend for Gienah Node")
     if files == "flash" and board not in (ESP, STM32_CORE):
         raise ValueError(f"{board} has no file storage partition")
+    if "tft-display" in services and board != STM32_CORE:
+        raise ValueError("tft-display requires the 480x320 board adapter")
     if board == STM32_CORE:
         drivers.update(("24c02", "w25q128", "gd25q128"))
         if not qemu:
             drivers.add("tft-dcs")
+            services.add("tft-display")
     if not native and drivers & {"esp-at", "hspi"}:
         raise ValueError("This board does not route ESP-AT or HSPI")
     if native and net:
@@ -199,7 +202,13 @@ def resolve(data, board, name, qemu=False):
 
     features = {
         feature
-        for feature, enabled in (("shell", shell), ("web", web), ("mqtt", mqtt), ("ota", ota))
+        for feature, enabled in (
+            ("shell", shell),
+            ("tft-display", "tft-display" in services),
+            ("web", web),
+            ("mqtt", mqtt),
+            ("ota", ota),
+        )
         if enabled
     }
     if net and not (web or mqtt or ota):
@@ -230,7 +239,7 @@ def resolve(data, board, name, qemu=False):
             task_stacks["os_shell"] = 2304 if arm else 3328
         if demo:
             task_stacks.update(worker_rx=1152 if arm else 1408, sensor_tx=768, led_blinky=768)
-        if board == STM32_CORE and not qemu:
+        if "tft-display" in services:
             # Worst case: a detected TFT at 72 MHz starts the animation task.
             task_stacks["tft_anim"] = 2048
         if net:

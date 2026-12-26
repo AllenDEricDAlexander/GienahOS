@@ -2,8 +2,6 @@
 #![no_std]
 #![no_main]
 
-#[cfg(not(feature = "qemu"))]
-mod banner;
 #[cfg(feature = "bootloader")]
 #[path = "../../boot_check.rs"]
 mod boot;
@@ -64,9 +62,9 @@ fn main() -> ! {
     #[cfg(feature = "bootloader")]
     boot::init();
     // Reserve the mandatory task slots before the optional animation worker.
-    #[cfg(not(feature = "qemu"))]
-    match bsp::show_banner() {
-        Ok(()) => kinfo!("TFT 480x320 RGB565 | FSMC NE4 | GienahOS banner"),
+    #[cfg(feature = "tft-display")]
+    match bsp::show_banner(board.lcd, hz) {
+        Ok(()) => kinfo!("TFT 480x320 RGB565 | {} | GienahOS banner", bsp::TFT_BUS),
         Err(e) => kinfo!("TFT offline: {:?}", e),
     }
     #[cfg(feature = "watchdog")]

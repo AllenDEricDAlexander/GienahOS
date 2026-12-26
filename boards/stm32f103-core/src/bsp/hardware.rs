@@ -1,5 +1,4 @@
 use super::*;
-use crate::banner::effects;
 use cortex_m::singleton;
 use gienah_stm32f1_hal::stm32f1xx_hal::pac::{self, interrupt};
 use gienah_stm32f1_hal::{
@@ -10,155 +9,57 @@ pub type Pin = gienah_stm32f1_hal::Stm32GpioPin;
 #[cfg(feature = "watchdog")]
 pub type Watchdog = pac::IWDG;
 
-// The LCD refreshes from its own GRAM between short, exclusive bus leases.
-pub(super) struct Lcd {
-    pub(super) fsmc: pac::FSMC,
+#[cfg(feature = "tft-display")]
+pub const TFT_BUS: &str = "FSMC NE4";
+
+#[cfg(feature = "tft-display")]
+pub struct Lcd {
+    fsmc: pac::FSMC,
     backlight: Pin,
     hclk: u32,
-    mode: u8,
-    online: bool,
-    stack: Option<&'static mut [u8; 2048]>,
-    worker: bool,
-    animation: effects::Animation,
 }
 
-// JP5 mounted as on the tested 3.5" Puzhong module. Swap axes and reverse
-// both scan directions. The default puts the symbol above the wordmark.
-const LANDSCAPE: u8 = 0xe0; // MADCTL: MY | MX | MV
-
-impl Lcd {
-    pub(super) fn show(&mut self) -> Result<(), HalError> {
-        self.backlight.set_low();
-        self.online = false;
-        let hclk = self.hclk;
-        // SAFETY: CONTROLS exclusively owns both FSMC clients and the
-        // board pin filter excludes NE3, NE4, RS, WR, RD and all data pins.
-        unsafe {
-            gienah_stm32f1_hal::tft::show_ne4(&mut self.fsmc, hclk, self.mode, |emit| {
-                crate::banner::paint(env!("CARGO_PKG_VERSION"), hclk, emit)
-            })?;
-        }
-        self.online = true;
-        self.animation.reset();
-        self.backlight.set_high();
-        // Leave the banner static at the fallback clock. A missing panel
-        // consumes no task slot and a later successful reset can start it.
-        if hclk == 72_000_000 {
-            if let Some(stack) = self.stack.take() {
-                self.worker = gienah_kernel::spawn_static(
-                    "tft_anim",
-                    1,
-                    stack,
-                    animate,
-                    core::ptr::null_mut(),
-                )
-                .is_ok();
-                self.animation.enabled = self.worker;
-            }
-        }
-        Ok(())
+#[cfg(feature = "tft-display")]
+impl tft::Panel for Lcd {
+    fn show(
+        &mut self,
+        mode: u8,
+        draw: impl FnOnce(&mut dyn FnMut(u16, u16)),
+    ) -> Result<(), HalError> {
+        // SAFETY: the display owns both FSMC banks. Only the service can
+        // lease this adapter, and all bus pins are excluded by header_pin.
+        unsafe { gienah_stm32f1_hal::tft::show_ne4(&mut self.fsmc, self.hclk, mode, draw) }
     }
 
-    fn draw_batch(&mut self) -> Result<bool, HalError> {
-        if !self.online || !self.backlight.is_set_high() {
-            return Ok(false);
-        }
-        let Some((part, time, lit)) = self.animation.next() else {
-            return Ok(false);
-        };
-        // SAFETY: show_ne4 configured the panel. with_controls excludes
-        // the other FSMC user (SRAM) and all mode changes for this batch.
-        unsafe {
-            gienah_stm32f1_hal::tft::update_ne4(&mut self.fsmc, |blit| {
-                effects::batch(part, time, lit, blit);
-            })?;
-        }
-        Ok(self.animation.complete())
+    fn update(&mut self, draw: impl FnOnce(&mut tft::Blit<'_>)) -> Result<(), HalError> {
+        // SAFETY: the service only updates a successfully initialized panel
+        // and serializes access with the NE3 probe below.
+        unsafe { gienah_stm32f1_hal::tft::update_ne4(&mut self.fsmc, draw) }
+    }
+
+    fn backlight(&mut self, on: bool) {
+        self.backlight.set_level(on);
     }
 }
 
-fn animate(_: *mut ()) {
-    use gienah_kernel::{delay_ticks, tick_count};
-    const PERIOD: u32 = gienah_kernel::config::TICK_RATE_HZ / 25;
-    loop {
-        let start = tick_count();
-        for _ in 0..effects::BATCHES {
-            if !matches!(with_controls(|io| io.lcd.draw_batch()), Ok(true)) {
-                break;
-            }
-        }
-        // Never catch up with a busy loop. Idle needs time to service IWDG.
-        let elapsed = tick_count().wrapping_sub(start);
-        delay_ticks(PERIOD.saturating_sub(elapsed).max(2));
-    }
-}
+#[cfg(all(feature = "demo", not(feature = "tft-display")))]
+static SRAM: SyncCell<Option<pac::FSMC>> = SyncCell::new(None);
 
-#[cfg(feature = "shell")]
-pub(super) fn lcd_command(action: &str, out: &mut dyn core::fmt::Write) {
-    let result = with_controls(|io| {
-        let lcd = &mut io.lcd;
-        if !lcd.online && action != "reset" {
-            return Err(HalError::NotAttached);
-        }
-        match action {
-            "" => {}
-            "on" => lcd.backlight.set_high(),
-            "off" => lcd.backlight.set_low(),
-            "fx on" if !lcd.worker => return Err(HalError::Unsupported),
-            "fx on" => lcd.animation.enabled = true,
-            "fx off" => lcd.animation.enabled = false,
-            "mirror" | "flip" | "reset" => {
-                lcd.mode = match action {
-                    "mirror" => lcd.mode ^ 0x80, // MV swaps row and column
-                    "flip" => lcd.mode ^ 0xc0,
-                    _ => LANDSCAPE,
-                };
-                lcd.show()?;
-            }
-            _ => return Err(HalError::InvalidChannel),
-        }
-        Ok((
-            lcd.backlight.is_set_high(),
-            lcd.mode,
-            lcd.animation.enabled,
-            lcd.animation.frames,
-        ))
-    });
-    match result {
-        Ok((lit, mode, enabled, frames)) => {
-            let state = if lit { "on" } else { "off" };
-            let fx = if !enabled {
-                "off"
-            } else if lit {
-                "on"
-            } else {
-                "paused"
-            };
-            let _ = writeln!(
-                out,
-                "TFT 480x320 RGB565 backlight={} MADCTL={:#04x} fx={} frames={}",
-                state, mode, fx, frames
-            );
-        }
-        Err(HalError::InvalidChannel) => {
-            let _ = writeln!(
-                out,
-                "Usage: board lcd [on|off|fx on|fx off|mirror|flip|reset]"
-            );
-        }
-        Err(HalError::Busy) => {
-            let _ = writeln!(out, "TFT busy");
-        }
-        Err(HalError::Unsupported) if action == "fx on" => {
-            let _ = writeln!(
-                out,
-                "TFT effects unavailable (requires 72 MHz and a task slot)"
-            );
-        }
-        Err(e) => {
-            let _ = writeln!(out, "TFT offline: {:?}", e);
-        }
+#[cfg(feature = "demo")]
+pub(super) fn sample_sram() -> Result<(), HalError> {
+    fn check(fsmc: &mut pac::FSMC) -> Result<(), HalError> {
+        F.require_clock()?;
+        G.require_clock()?;
+        let _lcd_cs = Pin::into_push_pull_output(G, 12, true);
+        // SAFETY: the caller owns the FSMC, NE4 is inactive and SRAM is
+        // outside the allocator and application linker regions.
+        unsafe { gienah_stm32f1_hal::sram::check_sram_ne3(fsmc) }
     }
+    #[cfg(feature = "tft-display")]
+    return DISPLAY.with_panel(|panel| check(&mut panel.fsmc));
+    #[cfg(not(feature = "tft-display"))]
+    SRAM.try_with(|slot| check(slot.as_mut().ok_or(HalError::NotAttached)?))
+        .unwrap_or(Err(HalError::Busy))
 }
 
 #[interrupt]
@@ -202,19 +103,9 @@ pub(super) fn init() -> (Board, Controls) {
         led1: ActiveLowLed(Pin::into_push_pull_output(E, 5, true)),
         key0: Pin::into_pull_down_input(E, 4),
         key_up: Pin::into_pull_down_input(A, 0),
-        lcd: Lcd {
-            fsmc: dp.FSMC,
-            backlight: Pin::into_push_pull_output(B, 0, false),
-            hclk: clock.sysclk_hz,
-            mode: LANDSCAPE,
-            online: false,
-            // The default Cortex-M heap is 6 KiB, already shared by the
-            // shell and demo tasks. Keep this stack out of the allocator.
-            stack: singleton!(: [u8; 2048] = [0; 2048]),
-            worker: false,
-            animation: effects::Animation::default(),
-        },
     };
+    #[cfg(all(feature = "demo", not(feature = "tft-display")))]
+    SRAM.try_with(|slot| *slot = Some(dp.FSMC)).expect("SRAM");
 
     let gpio = singleton!(: Stm32GpioBank = Stm32GpioBank::with_filter(header_pin)).unwrap();
     let pwm = singleton!(: Stm32Tim2Pwm = Stm32Tim2Pwm::new(clock.tim2_hz())).unwrap();
@@ -239,6 +130,12 @@ pub(super) fn init() -> (Board, Controls) {
         reset,
         console,
         led0,
+        #[cfg(feature = "tft-display")]
+        lcd: Lcd {
+            fsmc: dp.FSMC,
+            backlight: Pin::into_push_pull_output(B, 0, false),
+            hclk: clock.sysclk_hz,
+        },
         flash: register_flash(nor),
         #[cfg(feature = "watchdog")]
         watchdog: dp.IWDG,

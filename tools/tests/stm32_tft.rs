@@ -1,13 +1,13 @@
 //! Model the retained GRAM in logical RGB565 coordinates. Use the production
 //! animation, including batch boundaries, pause, retry and wraparound.
-#[path = "../../boards/stm32f103-core/src/banner.rs"]
+#[path = "../../service/interaction/tft-display/banner.rs"]
 mod banner;
 
 use banner::effects::{self, Animation, BATCHES};
 
 fn base() -> Vec<u16> {
     let mut image = Vec::new();
-    banner::paint("0.3.0", 72_000_000, &mut |rgb, n| {
+    banner::paint("STM32F103ZET6", "72 MHz", "0.3.0", &mut |rgb, n| {
         image.extend(std::iter::repeat(rgb).take(n as usize));
     });
     assert_eq!(image.len(), 480 * 320);

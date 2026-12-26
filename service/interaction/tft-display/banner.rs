@@ -1,7 +1,7 @@
 //! Stream one landscape frame without allocating a framebuffer or a line buffer.
 #[path = "effects.rs"]
 pub mod effects;
-const ART: &[u8] = include_bytes!("../assets/gienah.rle");
+const ART: &[u8] = include_bytes!("assets/gienah.rle");
 const SKY: u16 = 0x0884;
 const LABEL: u16 = 0x9dba;
 const ACCENT: u16 = 0x571d;
@@ -48,17 +48,14 @@ fn glyph(c: u8) -> [u8; 5] {
 }
 
 /// Emit (color, count) pairs in top-to-bottom pixel order.
-pub fn paint(version: &str, hclk: u32, emit: &mut dyn FnMut(u16, u16)) {
+pub fn paint(board: &str, clock: &str, version: &str, emit: &mut dyn FnMut(u16, u16)) {
     for run in ART.chunks_exact(3) {
         emit(u16::from_le_bytes([run[1], run[2]]), run[0].into());
     }
 
-    let clock = match hclk {
-        72_000_000 => "72 MHz",
-        8_000_000 => "8 MHz",
-        _ => "-- MHz",
-    };
-    let board = "STM32F103ZET6";
+    // Bound all three fields so even a custom label fits the 480px footer.
+    let board = board.get(..board.len().min(15)).unwrap_or("");
+    let clock = clock.get(..clock.len().min(8)).unwrap_or("");
     let version = version.get(..version.len().min(10)).unwrap_or("");
     let width = (board.len() + clock.len() + 1 + version.len()) as u16 * 12 + 2 * 36;
     let margin = (480 - width) / 2;

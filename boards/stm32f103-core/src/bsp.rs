@@ -10,8 +10,14 @@ use gienah_os::drivers::SpiNor128;
 use gienah_os::prelude::*;
 use gienah_os::resource::{self, Owner, Resource};
 use gienah_os::{cell::SyncCell, device};
+#[cfg(feature = "tft-display")]
+use gienah_service::tft;
 use gienah_stm32f1_hal::{GpioPort::*, Stm32Clock};
 use platform::Pin;
+#[cfg(feature = "tft-display")]
+pub use platform::TFT_BUS;
+#[cfg(feature = "tft-display")]
+static DISPLAY: tft::Display<platform::Lcd> = tft::Display::new();
 
 pub const NAME: &str = "STM32F103ZET6 ALIENTEK Core Board V1.3";
 pub const EEPROM: u8 = 0x50; // U4 A0/A1/A2 tied low
@@ -23,6 +29,8 @@ pub struct Board {
     pub reset: &'static str,
     pub console: &'static mut (dyn SerialPort + Send),
     pub led0: ActiveLowLed<Pin>,
+    #[cfg(feature = "tft-display")]
+    pub lcd: platform::Lcd,
     pub flash: FlashStatus,
     #[cfg(feature = "watchdog")]
     pub watchdog: platform::Watchdog,
@@ -39,22 +47,12 @@ struct Controls {
     led1: ActiveLowLed<Pin>,
     key0: Pin,
     key_up: Pin,
-    #[cfg(not(feature = "qemu"))]
-    lcd: platform::Lcd,
 }
 
 static CONTROLS: SyncCell<Option<Controls>> = SyncCell::new(None);
 
-// Let a preempted TFT batch inherit the shell's priority and finish first.
-#[cfg(not(feature = "qemu"))]
-static CONTROL_LOCK: gienah_kernel::Mutex<()> = gienah_kernel::Mutex::new(());
-
-#[cfg(any(feature = "shell", not(feature = "qemu")))]
+#[cfg(feature = "shell")]
 fn with_controls<T>(f: impl FnOnce(&mut Controls) -> Result<T, HalError>) -> Result<T, HalError> {
-    #[cfg(not(feature = "qemu"))]
-    let _guard = CONTROL_LOCK
-        .lock(Timeout::from_ms(15))
-        .map_err(|_| HalError::Busy)?;
     CONTROLS
         .try_with(|io| f(io.as_mut().ok_or(HalError::NotAttached)?))
         .unwrap_or(Err(HalError::Busy))
@@ -151,34 +149,44 @@ pub fn init() -> Board {
 #[cfg(feature = "watchdog")]
 pub use platform::enable_watchdog;
 
-#[cfg(not(feature = "qemu"))]
-pub fn show_banner() -> Result<(), HalError> {
-    CONTROLS
-        .try_with(|io| io.as_mut().ok_or(HalError::NotAttached)?.lcd.show())
-        .unwrap_or(Err(HalError::Busy))
+#[cfg(feature = "tft-display")]
+pub fn show_banner(panel: platform::Lcd, hz: u32) -> Result<(), HalError> {
+    let clock = match hz {
+        72_000_000 => "72 MHz",
+        8_000_000 => "8 MHz",
+        #[cfg(feature = "qemu")]
+        12_500_000 => "12.5 MHz",
+        _ => "-- MHz",
+    };
+    let config = tft::Config {
+        chip: "STM32F103ZET6",
+        clock,
+        version: env!("CARGO_PKG_VERSION"),
+        landscape: 0xe0,
+    };
+    let stack = if hz == 72_000_000 || cfg!(feature = "qemu") {
+        cortex_m::singleton!(: [u8; 2048] = [0; 2048]).map(|storage| &mut storage[..])
+    } else {
+        None
+    };
+    DISPLAY.attach(panel, config, stack)
 }
 
 #[cfg(feature = "shell")]
 fn command(args: &str, out: &mut dyn core::fmt::Write) {
     if args == "lcd" || args.starts_with("lcd ") {
-        #[cfg(feature = "qemu")]
+        #[cfg(feature = "tft-display")]
+        DISPLAY.command(args[3..].trim(), out);
+        #[cfg(all(not(feature = "tft-display"), feature = "qemu"))]
         let _ = writeln!(out, "TFT unavailable in QEMU");
-        #[cfg(not(feature = "qemu"))]
-        platform::lcd_command(args[3..].trim(), out);
+        #[cfg(all(not(feature = "tft-display"), not(feature = "qemu")))]
+        let _ = writeln!(out, "TFT service disabled");
         return;
     }
     #[cfg(feature = "demo")]
     if args == "sram" {
         #[cfg(not(feature = "qemu"))]
-        let result = with_controls(|panel| {
-            // U2 and the JP5 LCD connector share the bus. Keep NE4 high.
-            F.require_clock()?;
-            G.require_clock()?;
-            let _lcd_cs = Pin::into_push_pull_output(G, 12, true);
-            // All FSMC pins are excluded by header_pin and the memory is
-            // outside the allocator and application linker regions.
-            unsafe { gienah_stm32f1_hal::sram::check_sram_ne3(&mut panel.lcd.fsmc) }
-        });
+        let result = platform::sample_sram();
         #[cfg(feature = "qemu")]
         let result = Err::<(), _>(HalError::Unsupported);
         match result {

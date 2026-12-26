@@ -192,6 +192,7 @@ dependencies = [
  "gienah-hal",
  "gienah-kernel",
  "gienah-os",
+ "gienah-service",
  "gienah-stm32f1-hal",
 ]
 

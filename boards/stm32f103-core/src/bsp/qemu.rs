@@ -27,6 +27,38 @@ impl InputPin for Pin {
     }
 }
 
+#[cfg(feature = "tft-display")]
+pub const TFT_BUS: &str = "simulated GRAM";
+
+#[cfg(feature = "tft-display")]
+pub struct Lcd;
+
+#[cfg(feature = "tft-display")]
+impl tft::Panel for Lcd {
+    fn show(&mut self, _: u8, draw: impl FnOnce(&mut dyn FnMut(u16, u16))) -> Result<(), HalError> {
+        let mut pixels = 0usize;
+        draw(&mut |_, n| pixels += usize::from(n));
+        if pixels != 480 * 320 {
+            return Err(HalError::InvalidChannel);
+        }
+        Ok(())
+    }
+
+    fn update(&mut self, draw: impl FnOnce(&mut tft::Blit<'_>)) -> Result<(), HalError> {
+        let mut pixels = 0usize;
+        draw(&mut |x, y, w, data| {
+            assert!(w != 0 && x < 480 && w <= 480 - x && y < 320);
+            assert!(data.len() % w as usize == 0 && data.len() / w as usize <= (320 - y) as usize);
+            core::hint::black_box(data);
+            pixels += data.len();
+        });
+        assert!((1..=2304).contains(&pixels));
+        Ok(())
+    }
+
+    fn backlight(&mut self, _: bool) {}
+}
+
 pub(super) fn init() -> (Board, Controls) {
     let clock = Stm32Clock::LM3S;
     let console = singleton!(: Stm32Uart1 = Stm32Uart1::init(clock.pclk2_hz, BAUD)).unwrap();
@@ -56,6 +88,8 @@ pub(super) fn init() -> (Board, Controls) {
         reset: "QEMU",
         console,
         led0: ActiveLowLed(Pin(true)),
+        #[cfg(feature = "tft-display")]
+        lcd: Lcd,
         flash: register_flash(nor),
         #[cfg(feature = "watchdog")]
         watchdog: Watchdog,

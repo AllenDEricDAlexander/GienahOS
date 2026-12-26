@@ -10,6 +10,7 @@ default = []
 sdk-hosted = ["gienah-kernel/sdk-hosted"]
 alloc = ["gienah-kernel/alloc"]
 fs = ["dep:gienah-bootloader"]
+flash-fs = ["fs"]
 test-hooks = ["gienah-kernel/std-mock"]
 
 [dependencies]

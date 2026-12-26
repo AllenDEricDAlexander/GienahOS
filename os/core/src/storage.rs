@@ -12,10 +12,11 @@ pub struct Region {
 
 impl Region {
     fn contains(self, start: u32, len: u32) -> bool {
-        start
-            .checked_sub(self.start)
-            .and_then(|within| within.checked_add(len))
-            .is_some_and(|end| end <= self.len)
+        self.len != 0
+            && start
+                .checked_sub(self.start)
+                .and_then(|within| within.checked_add(len))
+                .is_some_and(|end| end <= self.len)
     }
 }
 
@@ -29,6 +30,11 @@ pub struct Layout {
 }
 
 impl Layout {
+    /// An external data chip need not hold firmware or provisioning records.
+    pub fn data_only(&self) -> bool {
+        self.ota.len == 0
+    }
+
     pub fn inspect(flash: &dyn FlashStorage) -> Result<Self, HalError> {
         let sector = flash.sector_size();
         let capacity = flash.flash_capacity_bytes();
@@ -45,20 +51,27 @@ impl Layout {
             ]
         };
         let (start, len) = flash.ota_region();
+        let offsets = flash.config_sector_offsets();
+        let data_only = offsets == (0, 0) && (start, len) == (0, 0);
         let map = Self {
             capacity,
             sector,
-            config: pair(flash.config_sector_offsets()),
+            config: if data_only {
+                [Region { start: 0, len: 0 }; 2]
+            } else {
+                pair(offsets)
+            },
             ota: Region { start, len },
             files: flash.file_sectors().map(pair),
         };
-        if sector == 0 || capacity % sector != 0 {
+        if capacity == 0 || sector == 0 || capacity % sector != 0 {
             return Err(HalError::InvalidChannel);
         }
         let areas = || {
             map.config
                 .iter()
                 .chain(core::iter::once(&map.ota))
+                .filter(|_| !data_only)
                 .chain(map.files.iter().flatten())
         };
         for (i, p) in areas().enumerate() {
@@ -154,6 +167,9 @@ fn access<T>(
 ) -> Result<T, HalError> {
     device::with_flash(|raw| {
         let map = Layout::inspect(raw)?;
+        if map.data_only() && matches!(area, Area::Config | Area::Ota) {
+            return Err(HalError::Unsupported);
+        }
         f(&mut ScopedFlash { raw, map, area })
     })
 }
@@ -182,6 +198,7 @@ mod tests {
     use super::*;
 
     struct Flash {
+        config: (u32, u32),
         ota: (u32, u32),
         touched: usize,
     }
@@ -194,7 +211,7 @@ mod tests {
             0x8000
         }
         fn config_sector_offsets(&self) -> (u32, u32) {
-            (0x1000, 0x2000)
+            self.config
         }
         fn ota_region(&self) -> (u32, u32) {
             self.ota
@@ -216,6 +233,45 @@ mod tests {
     }
 
     #[test]
+    fn data_only_nor_exposes_no_config_or_ota_bytes() {
+        let mut flash = Flash {
+            config: (0, 0),
+            ota: (0, 0),
+            touched: 0,
+        };
+        let map = Layout::inspect(&flash).unwrap();
+        assert!(map.data_only());
+        for area in [Area::Config, Area::Ota] {
+            let mut scoped = ScopedFlash {
+                raw: &mut flash,
+                map,
+                area,
+            };
+            assert!(scoped.erase_sector(0).is_err());
+            assert!(scoped.write(0, &[]).is_err());
+            assert!(scoped.write(0x6000, &[1]).is_err());
+        }
+        assert_eq!(flash.touched, 0);
+        #[cfg(feature = "fs")]
+        {
+            let mut files = ScopedFlash {
+                raw: &mut flash,
+                map,
+                area: Area::Files,
+            };
+            assert!(files.write(0x5fff, &[0, 1]).is_err());
+            files.erase_sector(0x6000).unwrap();
+            files.write(0x7fff, &[2]).unwrap();
+            assert_eq!(flash.touched, 2);
+        }
+        flash.ota = (0x3000, 0x3000);
+        assert!(Layout::inspect(&flash).is_err());
+        flash.config = (0x1000, 0x2000);
+        flash.ota = (0, 0);
+        assert!(Layout::inspect(&flash).is_err());
+    }
+
+    #[test]
     fn layout_rejects_overlap_unaligned_and_wrapped_offsets() {
         for ota in [
             (0x2000, 0x1000),
@@ -225,13 +281,19 @@ mod tests {
             (0xffff_f000, 0x1000),
             (0x8000, 0x1000),
         ] {
-            assert!(Layout::inspect(&Flash { ota, touched: 0 }).is_err());
+            assert!(Layout::inspect(&Flash {
+                config: (0x1000, 0x2000),
+                ota,
+                touched: 0
+            })
+            .is_err());
         }
     }
 
     #[test]
     fn partitions_do_not_cross_or_reach_boot_and_reserved_sectors() {
         let mut flash = Flash {
+            config: (0x1000, 0x2000),
             ota: (0x3000, 0x3000),
             touched: 0,
         };

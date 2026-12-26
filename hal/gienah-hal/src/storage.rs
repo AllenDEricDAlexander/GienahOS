@@ -15,9 +15,11 @@ pub trait FlashStorage {
     fn flash_capacity_bytes(&self) -> u32;
 
     /// Byte offsets `(slot_a, slot_b)` of the two 4 KiB ping-pong persistent config sectors.
+    /// For a separate data-only chip both this and `ota_region()` return (0, 0).
     fn config_sector_offsets(&self) -> (u32, u32);
 
     /// Byte `(start_offset, capacity_bytes)` of the inactive OTA firmware download partition.
+    /// Return (0, 0) together with zero config offsets on a data-only device.
     fn ota_region(&self) -> (u32, u32);
 
     /// Two dedicated, independently erasable sectors for optional file snapshots.

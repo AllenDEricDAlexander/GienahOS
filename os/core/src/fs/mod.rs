@@ -309,6 +309,11 @@ impl Volume {
     }
 
     pub fn mount_default(&mut self) -> Result<(), Error> {
+        // A missing or unrecognized external chip must not silently turn a
+        // persistent volume into RAM. Explicit RAM builds keep their policy.
+        if cfg!(feature = "flash-fs") {
+            return on_flash(|media| self.mount_flash(media));
+        }
         match storage::layout() {
             Ok(map) if map.files.is_some() => on_flash(|media| self.mount_flash(media)),
             Ok(_) | Err(gienah_hal::HalError::NotAttached) => self.mount_ram(),

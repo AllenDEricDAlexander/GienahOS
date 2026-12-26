@@ -99,11 +99,16 @@ fn system(_args: &str, out: &mut dyn Write) {
 fn partitions(_: &str, out: &mut dyn Write) {
     match storage::layout() {
         Ok(m) => {
-            let _ = writeln!(
-                out,
-                "NOR {}B sector={}B config={:#x},{:#x} ota={:#x}+{}",
-                m.capacity, m.sector, m.config[0].start, m.config[1].start, m.ota.start, m.ota.len
-            );
+            let _ = write!(out, "NOR {}B sector={}B ", m.capacity, m.sector);
+            if m.data_only() {
+                let _ = writeln!(out, "config=off ota=off");
+            } else {
+                let _ = writeln!(
+                    out,
+                    "config={:#x},{:#x} ota={:#x}+{}",
+                    m.config[0].start, m.config[1].start, m.ota.start, m.ota.len
+                );
+            }
             if let Some([a, b]) = m.files {
                 let _ = writeln!(out, "files={:#x},{:#x}", a.start, b.start);
             }

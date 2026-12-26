@@ -239,3 +239,30 @@ fn output_callback_can_read_panel_status_without_holding_a_state_lock() {
     });
     assert!(command(&panel, "status").starts_with("mode=SLOW led=on beep=off"));
 }
+
+#[test]
+fn daily_alarm_times_out_across_wrap_and_dismissal_restores_the_prior_mode() {
+    let p = Panel::new();
+    let mut output = (false, false);
+    p.with_state(|s| s.select(Mode::On));
+    let start = u32::MAX - 60;
+    p.ring(start);
+    for (delta, expected) in [
+        (0, (true, true)),
+        (110, (false, false)),
+        (235, (true, true)),
+        (20_000, (true, false)),
+    ] {
+        p.drive(start.wrapping_add(delta), |a, b| output = (a, b));
+        assert_eq!(output, expected);
+    }
+    assert!(!p.signals().1);
+    p.ring(22000);
+    p.sample(22001, 0);
+    p.sample(22027, 0);
+    p.sample(22030, KEY_UP);
+    p.sample(22060, KEY_UP);
+    p.drive(22061, |a, b| output = (a, b));
+    assert_eq!(output, (true, false));
+    assert!(!p.signals().1);
+}

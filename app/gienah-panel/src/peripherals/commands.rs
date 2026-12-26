@@ -1,0 +1,275 @@
+//! Shell control uses the same application state as touch and IR. Never
+//! keep a device reservation while printing a reply to a slow console.
+use super::{lights::Bar, *};
+use core::fmt::Write;
+use gienah_os_core::kernel::tick_count;
+
+#[derive(Clone, Copy)]
+struct Report {
+    view: Controls,
+    cpu: Option<CpuTemperature>,
+    pot: Option<u16>,
+    pa1: Pa1Mode,
+    pa1_error: Option<HalError>,
+    cap: Option<(u32, u32)>,
+    cap_events: u32,
+    ir: bool,
+    frames: u32,
+    ir_frames: u32,
+    learn: Option<Key>,
+    matrix_error: Option<HalError>,
+    serpentine: bool,
+    bar: Bar,
+    raw: Option<(u16, u16)>,
+    point: Option<(u16, u16)>,
+    taps: u32,
+    source: &'static str,
+}
+
+impl Report {
+    fn write(&self, out: &mut dyn Write) -> core::fmt::Result {
+        let v = &self.view;
+        let page = match v.page {
+            Page::Overview => "overview",
+            Page::Lights => "lights",
+            Page::Clock => "clock",
+            Page::EditClock => "edit",
+        };
+        let mode = match v.mode {
+            0 => "off",
+            1 => "on",
+            2 => "chase",
+            3 => "breathe",
+            _ => "pattern",
+        };
+        writeln!(
+            out,
+            "page={page} mode={mode} brightness={} running={} knob={} alarm_ringing={}",
+            v.brightness, v.running, v.knob_linked, v.pending_alarm
+        )?;
+        writeln!(
+            out,
+            "matrix_frames={} matrix_error={:?} layout={} bar=0x{:02X} policy={:?} polarity=low",
+            self.frames,
+            self.matrix_error,
+            if self.serpentine { "snake" } else { "rows" },
+            v.lights,
+            self.bar,
+        )?;
+        writeln!(
+            out,
+            "pa1={} raw={:?} pct={:?} cap={} cycles={:?} cap_events={} error={:?}",
+            self.pa1.name(),
+            self.pot,
+            v.potentiometer,
+            v.touch_pressed,
+            self.cap,
+            self.cap_events,
+            self.pa1_error
+        )?;
+        if let Some(cpu) = self.cpu {
+            writeln!(out, "mcu_centi_c={} vdda_mv={}", cpu.centi_c, cpu.vdda_mv)?;
+        } else {
+            writeln!(out, "mcu_centi_c=-- vdda_mv=--")?;
+        }
+        write!(out, "ir={} frames={} code=", self.ir, self.ir_frames)?;
+        match v.ir_code {
+            Some(code) => write!(out, "0x{code:06X}")?,
+            None => write!(out, "--")?,
+        }
+        writeln!(out, " learning={:?}", self.learn)?;
+        writeln!(
+            out,
+            "touch={} taps={} raw={:?} point={:?} cal={:?}",
+            self.source, self.taps, self.raw, self.point, v.calibration
+        )
+    }
+}
+
+const HELP:&str="Usage: io [status|page overview/lights/clock|mode off/on/chase/breathe/pattern|brightness 0..100|pause|run|knob on/off|bar follow/chase/level/0xNN|layout snake/rows|pa1 pot/touch/off|touch cal/cancel/save|ir learn next/prev/play/up/down/mute|ir reset]";
+
+impl<B: ClockBackend, I: ExtraInputs, T: TouchScreen, L: LightOutputs> Runtime<B, I, T, L> {
+    fn report(&self) -> Report {
+        Report {
+            view: self.view,
+            cpu: self.cpu,
+            pot: self.pot_raw,
+            pa1: self.inputs.pa1_mode(),
+            pa1_error: self.pa1_error,
+            cap: self.inputs.touch_diagnostics(),
+            cap_events: self.cap_events,
+            ir: self.inputs.ir_online(),
+            frames: self.lights.frames,
+            ir_frames: self.remote.received,
+            learn: self.remote.learning,
+            matrix_error: self.lights.error,
+            serpentine: self.lights.serpentine,
+            bar: self.lights.bar,
+            raw: self.last_raw,
+            point: self.last_pixel,
+            taps: self.taps,
+            source: self.calibration_source,
+        }
+    }
+
+    fn change(
+        &mut self,
+        args: &str,
+        now: u32,
+        panel: &Panel,
+        sensors: &Sensors,
+    ) -> Result<(), HalError> {
+        let action = match args {
+            "page overview" => Action::Page(Page::Overview),
+            "page lights" => Action::Page(Page::Lights),
+            "page clock" => Action::Page(Page::Clock),
+            "mode off" => Action::SetMode(0),
+            "mode on" => Action::SetMode(1),
+            "mode chase" => Action::SetMode(2),
+            "mode breathe" => Action::SetMode(3),
+            "mode pattern" => Action::SetMode(4),
+            "touch cal" => Action::StartCalibration,
+            "knob on" | "knob off" => {
+                let enabled = args == "knob on";
+                if enabled && self.inputs.pa1_mode() != Pa1Mode::Potentiometer {
+                    return Err(HalError::Unsupported);
+                }
+                if enabled == self.view.knob_linked {
+                    return Ok(());
+                }
+                Action::ToggleKnob
+            }
+            _ => {
+                match args {
+                    "" | "status" => {}
+                    "run" | "pause" => self.view.running = args == "run",
+                    "touch cancel" => {
+                        self.calibration = None;
+                        self.press.inhibit();
+                    }
+                    "ir reset" => self.remote = Remote::default(),
+                    "bar follow" => self.lights.bar = Bar::Follow,
+                    "bar chase" => self.lights.bar = Bar::Chase,
+                    "bar level" => self.lights.bar = Bar::Level,
+                    "layout snake" | "layout rows" => {
+                        self.lights.serpentine = args == "layout snake"
+                    }
+                    "pa1 touch" | "pa1 off" | "pa1 pot" => {
+                        let mode = match args {
+                            "pa1 touch" => Pa1Mode::Touch,
+                            "pa1 pot" => Pa1Mode::Potentiometer,
+                            _ => Pa1Mode::Off,
+                        };
+                        self.inputs.set_pa1_mode(mode)?;
+                        self.pot_raw = None;
+                        self.last_pot = None;
+                        self.pa1_error = None;
+                        self.view.knob_linked = false;
+                        self.view.potentiometer = None;
+                        self.view.touch_pressed = false;
+                        self.cap_run = 0;
+                    }
+                    _ => {
+                        if let Some(value) = args.strip_prefix("brightness ") {
+                            self.view.brightness = value
+                                .parse::<u8>()
+                                .ok()
+                                .filter(|&p| p <= 100)
+                                .ok_or(HalError::InvalidChannel)?;
+                            self.view.knob_linked = false;
+                        } else if let Some(mask) =
+                            args.strip_prefix("bar 0x").filter(|m| m.len() == 2)
+                        {
+                            self.lights.bar = Bar::Fixed(
+                                u8::from_str_radix(mask, 16)
+                                    .map_err(|_| HalError::InvalidChannel)?,
+                            );
+                        } else if let Some(key) = args.strip_prefix("ir learn ") {
+                            self.remote.learning =
+                                Some(Key::parse(key).ok_or(HalError::InvalidChannel)?);
+                        } else {
+                            return Err(HalError::InvalidChannel);
+                        }
+                    }
+                }
+                return Ok(());
+            }
+        };
+        self.apply(action, now, panel, sensors);
+        self.view.calibration = self.calibration.map(|c| c.index);
+        Ok(())
+    }
+}
+
+impl<B: ClockBackend, I: ExtraInputs, T: TouchScreen, L: LightOutputs> PeripheralTask<B, I, T, L> {
+    pub fn rtc_command(&self, args: &str, out: &mut dyn Write) {
+        let reply = self
+            .runtime
+            .try_with(|slot| {
+                let rt = slot.as_mut()?;
+                let reply = rt.clock.command(
+                    tick_count(),
+                    if args == "silence" { "status" } else { args },
+                );
+                rt.refresh_clock();
+                if !rt.view.alarm_enabled || args == "silence" {
+                    self.panel.dismiss_alarm();
+                }
+                Some(reply)
+            })
+            .flatten();
+        if let Some(value) = reply {
+            let _ = writeln!(out, "{value}");
+        } else {
+            let _ = writeln!(out, "rtc busy");
+        }
+    }
+
+    pub fn command(&self, args: &str, out: &mut dyn Write) {
+        let args = args.trim();
+        if args == "touch save" {
+            let save = self
+                .runtime
+                .try_with(|slot| {
+                    slot.as_ref()
+                        .filter(|rt| rt.calibration.is_none())
+                        .map(|rt| (rt.bus, rt.mapping.points))
+                })
+                .flatten();
+            let Some((bus, points)) = save else {
+                let _ = writeln!(out, "io busy");
+                return;
+            };
+            if let Err(e) = storage::save_touch(bus, points) {
+                let _ = writeln!(out, "touch save error={e:?}");
+                return;
+            }
+            self.runtime.try_with(|slot| {
+                if let Some(rt) = slot.as_mut().filter(|rt| rt.mapping.points == points) {
+                    rt.calibration_source = "eeprom";
+                }
+            });
+        }
+        let result = self
+            .runtime
+            .try_with(|slot| {
+                let rt = slot.as_mut().ok_or(HalError::NotAttached)?;
+                if args != "touch save" {
+                    rt.change(args, tick_count(), self.panel, self.sensors)?;
+                }
+                Ok(rt.report())
+            })
+            .unwrap_or(Err(HalError::Busy));
+        match result {
+            Ok(report) => {
+                let _ = report.write(out);
+            }
+            Err(HalError::InvalidChannel) => {
+                let _ = writeln!(out, "{HELP}");
+            }
+            Err(e) => {
+                let _ = writeln!(out, "io error={e:?}");
+            }
+        }
+    }
+}

@@ -1,7 +1,8 @@
-//! Persistent MPU6050 calibration on the panel's 24C02. A versioned,
-//! checksummed record occupies each of two 32-byte slots; the commit byte
-//! is written only after the complete staging record has been read back.
+//! Persistent MPU6050 and touchscreen calibration on the panel's 24C02.
+//! Each format owns two disjoint 32-byte slots. The commit byte is written
+//! only after the complete versioned, checksummed record has been read back.
 
+use core::sync::atomic::{AtomicBool, Ordering};
 use gienah_os_core::{
     device::{self, DeviceHandle},
     hal::HalError,
@@ -11,9 +12,7 @@ use gienah_os_core::{
 };
 
 const EEPROM: u8 = 0x50;
-const SLOT_BASES: [u8; 2] = [0x80, 0xa0];
 const SLOT_BYTES: usize = 32;
-const MAGIC: [u8; 4] = *b"MPC1";
 const CRC_OFFSET: usize = 26;
 const RESERVED_OFFSET: usize = 30;
 const COMMIT_OFFSET: usize = 31;
@@ -21,6 +20,39 @@ const COMMITTED: u8 = 0xa5;
 const ERASED: u8 = 0xff;
 
 type Bytes = [u8; SLOT_BYTES];
+type Payload = [u8; CRC_OFFSET - 8];
+type TouchPoints = [(u16, u16); 4];
+
+#[derive(Clone, Copy)]
+enum Format {
+    Motion,
+    Touch,
+}
+
+impl Format {
+    fn bases(self) -> [u8; 2] {
+        match self {
+            Self::Motion => [0x80, 0xa0],
+            Self::Touch => [0x40, 0x60],
+        }
+    }
+
+    fn magic(self) -> [u8; 4] {
+        match self {
+            Self::Motion => *b"MPC1",
+            Self::Touch => *b"TPC1",
+        }
+    }
+
+    fn valid(self, payload: &Payload) -> bool {
+        match self {
+            Self::Motion => Record::decode(payload).valid(),
+            Self::Touch => decode_points(payload)
+                .iter()
+                .all(|(x, y)| (16..=4080).contains(x) && (16..=4080).contains(y)),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Record {
@@ -44,12 +76,63 @@ impl Record {
                 && i32::from(self.gyro[i]).abs() <= 20_000
         })
     }
+
+    fn encode(self) -> Payload {
+        let mut payload = [ERASED; CRC_OFFSET - 8];
+        for (pair, value) in payload.chunks_exact_mut(2).zip(
+            self.negative
+                .into_iter()
+                .chain(self.positive)
+                .chain(self.gyro),
+        ) {
+            pair.copy_from_slice(&value.to_le_bytes());
+        }
+        payload
+    }
+
+    fn decode(payload: &Payload) -> Self {
+        let mut record = Self {
+            negative: [0; 3],
+            positive: [0; 3],
+            gyro: [0; 3],
+        };
+        for (value, pair) in record
+            .negative
+            .iter_mut()
+            .chain(&mut record.positive)
+            .chain(&mut record.gyro)
+            .zip(payload.chunks_exact(2))
+        {
+            *value = i16::from_le_bytes([pair[0], pair[1]]);
+        }
+        record
+    }
+}
+
+fn encode_points(points: TouchPoints) -> Payload {
+    let mut payload = [ERASED; CRC_OFFSET - 8];
+    for (pair, (x, y)) in payload.chunks_exact_mut(4).zip(points) {
+        pair[..2].copy_from_slice(&x.to_le_bytes());
+        pair[2..].copy_from_slice(&y.to_le_bytes());
+    }
+    payload
+}
+
+fn decode_points(payload: &Payload) -> TouchPoints {
+    let mut points = [(0, 0); 4];
+    for (point, pair) in points.iter_mut().zip(payload.chunks_exact(4)) {
+        *point = (
+            u16::from_le_bytes([pair[0], pair[1]]),
+            u16::from_le_bytes([pair[2], pair[3]]),
+        );
+    }
+    points
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Entry {
     sequence: u32,
-    record: Record,
+    payload: Payload,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,35 +169,25 @@ fn word(bytes: &Bytes, offset: usize) -> u32 {
     ])
 }
 
-fn encode(entry: Entry) -> Bytes {
+fn encode(format: Format, entry: Entry) -> Bytes {
     let mut bytes = [ERASED; SLOT_BYTES];
-    bytes[..4].copy_from_slice(&MAGIC);
+    bytes[..4].copy_from_slice(&format.magic());
     bytes[4..8].copy_from_slice(&entry.sequence.to_le_bytes());
-    let mut offset = 8;
-    for value in entry
-        .record
-        .negative
-        .iter()
-        .chain(&entry.record.positive)
-        .chain(&entry.record.gyro)
-    {
-        bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
-        offset += 2;
-    }
+    bytes[8..CRC_OFFSET].copy_from_slice(&entry.payload);
     let crc = crc32(&bytes[..CRC_OFFSET]);
     bytes[CRC_OFFSET..RESERVED_OFFSET].copy_from_slice(&crc.to_le_bytes());
     bytes
 }
 
-fn inspect(bytes: &Bytes) -> Slot {
+fn inspect(format: Format, bytes: &Bytes) -> Slot {
     if erased(bytes) {
         return Slot::Blank;
     }
-    if bytes[..4] != MAGIC {
-        // On first use, ownership is established one magic byte at a time
-        // before writing any other data. A matching prefix with an untouched
-        // suffix is recoverable. Preserve all other unrecognized content.
-        return if (1..MAGIC.len()).any(|len| bytes[..len] == MAGIC[..len] && erased(&bytes[len..]))
+    let magic = format.magic();
+    if bytes[..4] != magic {
+        // Ownership is established one magic byte at a time before any
+        // payload is written. Preserve all other unrecognized content.
+        return if (1..magic.len()).any(|len| bytes[..len] == magic[..len] && erased(&bytes[len..]))
         {
             Slot::Incomplete
         } else {
@@ -130,22 +203,12 @@ fn inspect(bytes: &Bytes) -> Slot {
     if word(bytes, CRC_OFFSET) != crc32(&bytes[..CRC_OFFSET]) {
         return Slot::Invalid;
     }
-    let mut record = Record {
-        negative: [0; 3],
-        positive: [0; 3],
-        gyro: [0; 3],
-    };
-    let mut offset = 8;
-    for axes in [&mut record.negative, &mut record.positive, &mut record.gyro] {
-        for axis in axes {
-            *axis = i16::from_le_bytes([bytes[offset], bytes[offset + 1]]);
-            offset += 2;
-        }
-    }
-    if record.valid() {
+    let mut payload = [ERASED; CRC_OFFSET - 8];
+    payload.copy_from_slice(&bytes[8..CRC_OFFSET]);
+    if format.valid(&payload) {
         Slot::Valid(Entry {
             sequence: word(bytes, 4),
-            record,
+            payload,
         })
     } else {
         Slot::Invalid
@@ -155,6 +218,7 @@ fn inspect(bytes: &Bytes) -> Slot {
 trait Media {
     fn read(&mut self, offset: u8, bytes: &mut [u8]) -> Result<(), HalError>;
     fn write_byte(&mut self, offset: u8, value: u8) -> Result<(), HalError>;
+    fn wait_ready(&mut self) {}
 }
 
 struct Eeprom(DeviceHandle);
@@ -169,25 +233,26 @@ impl Media for Eeprom {
 
     fn write_byte(&mut self, offset: u8, value: u8) -> Result<(), HalError> {
         let options = IoOptions::new(Owner::BOARD, Timeout::from_ms(100));
-        device::with_i2c_request(self.0, options, |bus| bus.write(EEPROM, &[offset, value]))?;
+        device::with_i2c_request(self.0, options, |bus| bus.write(EEPROM, &[offset, value]))
+    }
+    fn wait_ready(&mut self) {
         // The board uses 10 ms for the EEPROM's internal write cycle. A
         // byte write avoids dependencies on manufacturer-specific page
         // sizes. The lease is already released, so sensing can continue.
         delay_ms(10);
-        Ok(())
     }
 }
 
-fn read_slot(media: &mut impl Media, index: usize) -> Result<Bytes, HalError> {
+fn read_slot(media: &mut impl Media, format: Format, index: usize) -> Result<Bytes, HalError> {
     let mut bytes = [0; SLOT_BYTES];
-    media.read(SLOT_BASES[index], &mut bytes)?;
+    media.read(format.bases()[index], &mut bytes)?;
     Ok(bytes)
 }
 
-fn slots(media: &mut impl Media) -> Result<[Slot; 2], HalError> {
+fn slots(media: &mut impl Media, format: Format) -> Result<[Slot; 2], HalError> {
     Ok([
-        inspect(&read_slot(media, 0)?),
-        inspect(&read_slot(media, 1)?),
+        inspect(format, &read_slot(media, format, 0)?),
+        inspect(format, &read_slot(media, format, 1)?),
     ])
 }
 
@@ -206,10 +271,10 @@ fn latest(slots: [Slot; 2]) -> Option<(usize, Entry)> {
     }
 }
 
-fn load_from(media: &mut impl Media) -> Result<Option<Record>, HalError> {
-    let slots = slots(media)?;
+fn load_payload(media: &mut impl Media, format: Format) -> Result<Option<Payload>, HalError> {
+    let slots = slots(media, format)?;
     if let Some((_, entry)) = latest(slots) {
-        return Ok(Some(entry.record));
+        return Ok(Some(entry.payload));
     }
     if slots
         .iter()
@@ -220,73 +285,171 @@ fn load_from(media: &mut impl Media) -> Result<Option<Record>, HalError> {
     Ok(None)
 }
 
-fn write_checked(
-    media: &mut impl Media,
-    offset: u8,
-    before: u8,
-    value: u8,
-) -> Result<(), HalError> {
-    if before == value {
-        return Ok(());
+// This application has one physical EEPROM. Only one multi-transaction
+// writer at a time may run, without holding the I2C bus between writes.
+static WRITING: AtomicBool = AtomicBool::new(false);
+struct Writer;
+impl Writer {
+    fn acquire() -> Result<Self, HalError> {
+        WRITING
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .map(|_| Self)
+            .map_err(|_| HalError::Busy)
     }
-    media.write_byte(offset, value)?;
-    let mut check = [0];
-    media.read(offset, &mut check)?;
-    if check[0] == value {
-        Ok(())
-    } else {
-        Err(HalError::ProtocolError)
+}
+impl Drop for Writer {
+    fn drop(&mut self) {
+        WRITING.store(false, Ordering::Release);
     }
 }
 
-fn save_to(media: &mut impl Media, record: Record) -> Result<(), HalError> {
-    if !record.valid() {
-        return Err(HalError::InvalidChannel);
-    }
-    let slots = slots(media)?;
-    let (target, sequence) = if let Some((index, entry)) = latest(slots) {
-        if entry.record == record {
-            return Ok(()); // No extra EEPROM wear for an unchanged record.
-        }
-        (1 - index, entry.sequence.wrapping_add(1))
-    } else {
-        // A blank or previously claimed slot can be initialized. Prior
-        // firmware or user data at the other slot stays untouched.
-        (
-            slots
-                .iter()
-                .position(|slot| !matches!(slot, Slot::Foreign))
-                .ok_or(HalError::ProtocolError)?,
-            0,
-        )
-    };
-    if slots[target] == Slot::Foreign {
-        return Err(HalError::ProtocolError);
-    }
-    let entry = Entry { sequence, record };
-    let mut staged = encode(entry);
-    let before = read_slot(media, target)?;
-    if inspect(&before) != slots[target] {
-        return Err(HalError::ProtocolError);
-    }
-    let base = SLOT_BASES[target];
-    let commit = base + COMMIT_OFFSET as u8;
+struct WritePlan {
+    format: Format,
+    target: usize,
+    before: Bytes,
+    staged: Bytes,
+    next: usize,
+    check: Option<(u8, u8)>,
+}
 
-    // Invalidate the old target's commit byte before touching its contents.
-    // Readback detects write protection or an unsuccessful invalidation.
-    write_checked(media, commit, before[COMMIT_OFFSET], ERASED)?;
-    for (offset, &value) in staged[..COMMIT_OFFSET].iter().enumerate() {
-        write_checked(media, base + offset as u8, before[offset], value)?;
+impl WritePlan {
+    fn prepare(
+        media: &mut impl Media,
+        format: Format,
+        payload: Payload,
+    ) -> Result<Option<Self>, HalError> {
+        if !format.valid(&payload) {
+            return Err(HalError::InvalidChannel);
+        }
+        let slots = slots(media, format)?;
+        let (target, sequence) = if let Some((index, entry)) = latest(slots) {
+            if entry.payload == payload {
+                return Ok(None); // No extra EEPROM wear for an unchanged record.
+            }
+            (1 - index, entry.sequence.wrapping_add(1))
+        } else {
+            // A blank or previously claimed slot can be initialized. Prior
+            // firmware or user data at the other slot stays untouched.
+            (
+                slots
+                    .iter()
+                    .position(|slot| !matches!(slot, Slot::Foreign))
+                    .ok_or(HalError::ProtocolError)?,
+                0,
+            )
+        };
+        if slots[target] == Slot::Foreign {
+            return Err(HalError::ProtocolError);
+        }
+        let entry = Entry { sequence, payload };
+        let staged = encode(format, entry);
+        let before = read_slot(media, format, target)?;
+        if inspect(format, &before) != slots[target] {
+            return Err(HalError::ProtocolError);
+        }
+
+        Ok(Some(Self {
+            format,
+            target,
+            before,
+            staged,
+            next: 0,
+            check: None,
+        }))
     }
-    if read_slot(media, target)? != staged {
-        return Err(HalError::ProtocolError);
+
+    /// Invocations must be separated by one write cycle. First invalidate
+    /// the target, then stage it, read the entire slot, and commit last.
+    /// At most one EEPROM byte is programmed per call.
+    fn step(&mut self, media: &mut impl Media) -> Result<bool, HalError> {
+        if let Some((address, expected)) = self.check.take() {
+            let mut value = [0];
+            media.read(address, &mut value)?;
+            if value[0] != expected {
+                return Err(HalError::ProtocolError);
+            }
+        }
+        let base = self.format.bases()[self.target];
+        while self.next <= COMMIT_OFFSET {
+            let i = self.next;
+            self.next += 1;
+            let index = if i == 0 { COMMIT_OFFSET } else { i - 1 };
+            let value = self.staged[index];
+            if self.before[index] != value {
+                let address = base + index as u8;
+                media.write_byte(address, value)?;
+                self.check = Some((address, value));
+                return Ok(false);
+            }
+        }
+        if read_slot(media, self.format, self.target)? != self.staged {
+            return Err(HalError::ProtocolError);
+        }
+        if self.staged[COMMIT_OFFSET] == COMMITTED {
+            return Ok(true);
+        }
+        media.write_byte(base + COMMIT_OFFSET as u8, COMMITTED)?;
+        self.staged[COMMIT_OFFSET] = COMMITTED;
+        Ok(false)
     }
-    write_checked(media, commit, ERASED, COMMITTED)?;
-    staged[COMMIT_OFFSET] = COMMITTED;
-    if read_slot(media, target)? != staged {
-        return Err(HalError::ProtocolError);
+}
+
+fn save_payload(media: &mut impl Media, format: Format, payload: Payload) -> Result<(), HalError> {
+    if let Some(mut plan) = WritePlan::prepare(media, format, payload)? {
+        while !plan.step(media)? {
+            media.wait_ready();
+        }
     }
     Ok(())
+}
+
+/// Step the automatic touch save from panel_io; no sleeps on that path.
+pub(crate) struct TouchSave {
+    _writer: Writer,
+    plan: WritePlan,
+    last_write: Option<u32>,
+}
+impl TouchSave {
+    pub(crate) fn start(bus: DeviceHandle, points: TouchPoints) -> Result<Option<Self>, HalError> {
+        let writer = Writer::acquire()?;
+        let plan = WritePlan::prepare(&mut Eeprom(bus), Format::Touch, encode_points(points))?;
+        Ok(plan.map(|plan| Self {
+            _writer: writer,
+            plan,
+            last_write: None,
+        }))
+    }
+    pub(crate) fn poll(&mut self, bus: DeviceHandle, now: u32) -> Result<bool, HalError> {
+        if self
+            .last_write
+            .is_some_and(|last| now.wrapping_sub(last) < 10)
+        {
+            return Ok(false);
+        }
+        let done = self.plan.step(&mut Eeprom(bus))?;
+        self.last_write = Some(gienah_os_core::kernel::tick_count());
+        Ok(done)
+    }
+}
+
+fn load_from(media: &mut impl Media) -> Result<Option<Record>, HalError> {
+    Ok(load_payload(media, Format::Motion)?
+        .as_ref()
+        .map(Record::decode))
+}
+
+fn save_to(media: &mut impl Media, record: Record) -> Result<(), HalError> {
+    save_payload(media, Format::Motion, record.encode())
+}
+
+fn load_touch_from(media: &mut impl Media) -> Result<Option<TouchPoints>, HalError> {
+    Ok(load_payload(media, Format::Touch)?
+        .as_ref()
+        .map(decode_points))
+}
+
+fn save_touch_to(media: &mut impl Media, points: TouchPoints) -> Result<(), HalError> {
+    save_payload(media, Format::Touch, encode_points(points))
 }
 
 /// Read either committed slot without writing any EEPROM bytes.
@@ -298,7 +461,20 @@ pub(super) fn load(bus: DeviceHandle) -> Result<Option<Record>, HalError> {
 /// cycles, but never holds an I²C lease while waiting.
 #[inline(never)]
 pub(super) fn save(bus: DeviceHandle, record: Record) -> Result<(), HalError> {
+    let _writer = Writer::acquire()?;
     save_to(&mut Eeprom(bus), record)
+}
+
+/// Read the touchscreen's four raw calibration samples from either committed slot.
+pub(crate) fn load_touch(bus: DeviceHandle) -> Result<Option<[(u16, u16); 4]>, HalError> {
+    load_touch_from(&mut Eeprom(bus))
+}
+
+/// Save a validated touch sample set using the same readback/commit protocol.
+#[inline(never)]
+pub(crate) fn save_touch(bus: DeviceHandle, points: [(u16, u16); 4]) -> Result<(), HalError> {
+    let _writer = Writer::acquire()?;
+    save_touch_to(&mut Eeprom(bus), points)
 }
 
 #[cfg(test)]
@@ -336,10 +512,17 @@ mod tests {
             }
         }
 
-        fn populate(&mut self, index: usize, entry: Entry) {
-            let mut bytes = encode(entry);
+        fn populate(&mut self, index: usize, sequence: u32, record: Record) {
+            let format = Format::Motion;
+            let mut bytes = encode(
+                format,
+                Entry {
+                    sequence,
+                    payload: record.encode(),
+                },
+            );
             bytes[COMMIT_OFFSET] = COMMITTED;
-            let offset = usize::from(SLOT_BASES[index]);
+            let offset = usize::from(format.bases()[index]);
             self.bytes[offset..offset + SLOT_BYTES].copy_from_slice(&bytes);
         }
     }
@@ -359,13 +542,29 @@ mod tests {
                 return Err(HalError::Timeout);
             }
             let offset = usize::from(offset);
-            assert!((0x80..0xc0).contains(&offset));
+            assert!((0x40..0xc0).contains(&offset));
             self.writes += 1;
             if !self.write_protected {
                 self.bytes[offset] = value;
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn legacy_motion_bytes_are_unchanged() {
+        const MPC1: [u8; SLOT_BYTES] = [
+            0x4d, 0x50, 0x43, 0x31, 0x00, 0x00, 0x00, 0x00, 0x18, 0xfc, 0x22, 0xfc, 0xe0, 0xfc,
+            0xe8, 0x03, 0xf2, 0x03, 0x84, 0x03, 0xfa, 0xf6, 0x56, 0xfe, 0x58, 0xfb, 0x5b, 0x06,
+            0xf9, 0xf0, 0xff, 0xa5,
+        ];
+        let mut media = Mock::new();
+        media.bytes[0x80..0xa0].copy_from_slice(&MPC1);
+        assert_eq!(load_from(&mut media), Ok(Some(FIRST)));
+        assert_eq!(load_touch_from(&mut media), Ok(None));
+        let mut blank = Mock::new();
+        save_to(&mut blank, FIRST).unwrap();
+        assert_eq!(blank.bytes[0x80..0xa0], MPC1);
     }
 
     #[test]
@@ -424,13 +623,7 @@ mod tests {
             let mut media = Mock::new();
             assert_eq!(save_to(&mut media, invalid), Err(HalError::InvalidChannel));
             assert_eq!(media.writes, 0);
-            media.populate(
-                0,
-                Entry {
-                    sequence: 0,
-                    record: invalid,
-                },
-            );
+            media.populate(0, 0, invalid);
             assert_eq!(load_from(&mut media), Err(HalError::ProtocolError));
         }
     }
@@ -460,13 +653,7 @@ mod tests {
     #[test]
     fn corrupted_latest_falls_back_and_sequence_wraps() {
         let mut media = Mock::new();
-        media.populate(
-            0,
-            Entry {
-                sequence: u32::MAX,
-                record: FIRST,
-            },
-        );
+        media.populate(0, u32::MAX, FIRST);
         save_to(&mut media, SECOND).unwrap();
         assert_eq!(load_from(&mut media), Ok(Some(SECOND)));
         media.bytes[0xa0 + 10] ^= 1;
@@ -511,6 +698,112 @@ mod tests {
                 torn.fail_after = None;
                 save_to(&mut torn, new).unwrap();
                 assert_eq!(load_from(&mut torn), Ok(Some(new)));
+            }
+        }
+    }
+    const TOUCH_FIRST: TouchPoints = [(240, 360), (3810, 390), (3770, 3700), (250, 3670)];
+    const TOUCH_SECOND: TouchPoints = [(16, 4080), (2000, 2000), (4000, 18), (3500, 300)];
+
+    #[test]
+    fn touchscreen_and_motion_records_rotate_independently() {
+        let mut media = Mock::new();
+        media.bytes[3] = 0x12;
+        media.bytes[0xcf] = 0x34;
+        save_to(&mut media, FIRST).unwrap();
+        let before = media.bytes;
+        assert_eq!(load_touch_from(&mut media), Ok(None));
+        save_touch_to(&mut media, TOUCH_FIRST).unwrap();
+        assert_eq!(load_touch_from(&mut media), Ok(Some(TOUCH_FIRST)));
+        let writes = media.writes;
+        save_touch_to(&mut media, TOUCH_FIRST).unwrap();
+        assert_eq!(media.writes, writes);
+        save_touch_to(&mut media, TOUCH_SECOND).unwrap();
+        assert_eq!(load_touch_from(&mut media), Ok(Some(TOUCH_SECOND)));
+        assert_eq!(load_from(&mut media), Ok(Some(FIRST)));
+        assert_eq!(&media.bytes[..0x40], &before[..0x40]);
+        assert_eq!(&media.bytes[0x80..], &before[0x80..]);
+        let before = media.bytes;
+        save_to(&mut media, SECOND).unwrap();
+        assert_eq!(&media.bytes[..0x80], &before[..0x80]);
+        assert_eq!(&media.bytes[0xc0..], &before[0xc0..]);
+        assert_eq!(load_from(&mut media), Ok(Some(SECOND)));
+        assert_eq!(load_touch_from(&mut media), Ok(Some(TOUCH_SECOND)));
+        media.bytes[0x60 + 14] ^= 1;
+        assert_eq!(load_touch_from(&mut media), Ok(Some(TOUCH_FIRST)));
+        assert_eq!(load_from(&mut media), Ok(Some(SECOND)));
+    }
+
+    #[test]
+    fn touchscreen_rejects_out_of_range_and_protects_foreign_slots() {
+        let mut media = Mock::new();
+        for invalid in [
+            [(15, 240), (100, 200), (1010, 2700), (3900, 3600)],
+            [(240, 4081), (100, 200), (1010, 2700), (3900, 3600)],
+        ] {
+            assert_eq!(
+                save_touch_to(&mut media, invalid),
+                Err(HalError::InvalidChannel)
+            );
+            assert_eq!(media.writes, 0);
+            let mut corrupt = encode(
+                Format::Touch,
+                Entry {
+                    sequence: 0,
+                    payload: encode_points(invalid),
+                },
+            );
+            corrupt[COMMIT_OFFSET] = COMMITTED;
+            media.bytes[0x40..0x60].copy_from_slice(&corrupt);
+            assert_eq!(load_touch_from(&mut media), Err(HalError::ProtocolError));
+        }
+        media = Mock::new();
+        media.bytes[0x40..0x44].copy_from_slice(b"MPC1");
+        let foreign = media.bytes;
+        assert_eq!(load_touch_from(&mut media), Err(HalError::ProtocolError));
+        save_touch_to(&mut media, TOUCH_FIRST).unwrap();
+        assert_eq!(&media.bytes[0x40..0x60], &foreign[0x40..0x60]);
+        let before = media.bytes;
+        assert_eq!(
+            save_touch_to(&mut media, TOUCH_SECOND),
+            Err(HalError::ProtocolError)
+        );
+        assert_eq!(media.bytes, before);
+    }
+
+    #[test]
+    fn touchscreen_survives_interruption_at_every_byte_without_affecting_motion() {
+        for existing in [0, 1, 2] {
+            let mut original = Mock::new();
+            save_to(&mut original, FIRST).unwrap();
+            if existing >= 1 {
+                save_touch_to(&mut original, TOUCH_FIRST).unwrap();
+            }
+            if existing >= 2 {
+                save_touch_to(&mut original, TOUCH_SECOND).unwrap();
+            }
+            let previous = load_touch_from(&mut original).unwrap();
+            let new = if existing == 2 {
+                TOUCH_FIRST
+            } else {
+                TOUCH_SECOND
+            };
+            let mut completed = original.clone();
+            save_touch_to(&mut completed, new).unwrap();
+            for fail in original.writes..completed.writes {
+                let mut torn = original.clone();
+                torn.fail_after = Some(fail);
+                assert_eq!(save_touch_to(&mut torn, new), Err(HalError::Timeout));
+                assert_eq!(
+                    load_touch_from(&mut torn),
+                    Ok(previous),
+                    "cut after {fail} bytes"
+                );
+                assert_eq!(load_from(&mut torn), Ok(Some(FIRST)));
+                assert_eq!(&torn.bytes[0x80..], &original.bytes[0x80..]);
+                torn.fail_after = None;
+                save_touch_to(&mut torn, new).unwrap();
+                assert_eq!(load_touch_from(&mut torn), Ok(Some(new)));
+                assert_eq!(&torn.bytes[0x80..], &original.bytes[0x80..]);
             }
         }
     }

@@ -5,7 +5,7 @@
 
 mod kalman;
 mod motion;
-mod storage;
+pub(crate) mod storage;
 
 use core::{cell::UnsafeCell, fmt::Write};
 use gienah_drivers::{MotionSample, Mpu6050};
@@ -345,6 +345,19 @@ impl Sensors {
         writeln!(out, " temp_centi_c={}", raw.temp_centi_c)
     }
 
+    pub(crate) fn set_theme(&self, forced_dark: Option<bool>) -> Readings {
+        self.with_state(|state| {
+            let automatic = forced_dark.is_none();
+            let dark = forced_dark.unwrap_or(state.readings.dark);
+            if state.readings.automatic != automatic || state.readings.dark != dark {
+                state.filter.candidate_since = None;
+            }
+            state.readings.automatic = automatic;
+            state.readings.dark = dark;
+            state.readings
+        })
+    }
+
     pub fn command(&self, args: &str, out: &mut dyn Write) {
         let readings = match args.trim() {
             "" | "status" => self.snapshot(),
@@ -356,20 +369,9 @@ impl Sensors {
                 let _ = self.calibration(arg, out);
                 return;
             }
-            mode @ ("auto" | "dark" | "light") => self.with_state(|state| {
-                let automatic = mode == "auto";
-                let dark = if automatic {
-                    state.readings.dark
-                } else {
-                    mode == "dark"
-                };
-                if state.readings.automatic != automatic || state.readings.dark != dark {
-                    state.filter.candidate_since = None;
-                }
-                state.readings.automatic = automatic;
-                state.readings.dark = dark;
-                state.readings
-            }),
+            "auto" => self.set_theme(None),
+            "dark" => self.set_theme(Some(true)),
+            "light" => self.set_theme(Some(false)),
             _ => {
                 let _ = writeln!(
                     out,

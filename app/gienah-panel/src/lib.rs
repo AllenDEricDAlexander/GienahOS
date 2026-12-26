@@ -2,6 +2,9 @@
 //! the board samples logical button levels and drives the two logical outputs.
 #![no_std]
 
+pub mod inputs;
+pub mod peripherals;
+pub mod rtc;
 pub mod sensing;
 pub mod tasks;
 
@@ -147,6 +150,7 @@ struct State {
     restart: bool,
     last_drive: u32,
     phase_ms: u32,
+    alarm_since: Option<u32>,
     controls: gienah_service::tft::monitor::Controls,
 }
 
@@ -168,6 +172,7 @@ impl State {
             restart: true,
             last_drive: 0,
             phase_ms: 0,
+            alarm_since: None,
             controls: gienah_service::tft::monitor::Controls::EMPTY,
         }
     }
@@ -197,7 +202,12 @@ impl State {
         // Mute wins over every other simultaneous key. Mode selection
         // also wins over entering SOS; releasing from Off never restarts
         // an alarm that was previously silenced.
-        if events & KEY_UP != 0 {
+        if events & KEY_UP != 0 && self.alarm_since.take().is_some() {
+            // Dismiss a timed notification without changing the ordinary pattern.
+            if self.status.mode == Mode::Sos {
+                self.select(Mode::Off);
+            }
+        } else if events & KEY_UP != 0 {
             self.select(if self.status.mode == Mode::Off {
                 self.ordinary
             } else {
@@ -228,6 +238,15 @@ impl State {
             self.phase_ms = (self.phase_ms + elapsed) % period;
         }
         self.last_drive = now;
+        if let Some(start) = self.alarm_since {
+            let age = now.wrapping_sub(start);
+            if age >= 20_000 {
+                self.alarm_since = None;
+            } else if self.status.mode != Mode::Sos {
+                let pulse = matches!(age % 1500, 0..=99 | 200..=299);
+                return (pulse, pulse);
+            }
+        }
         self.status.mode.output(self.phase_ms)
     }
 
@@ -281,6 +300,32 @@ impl Panel {
         let outputs = self.with_state(|state| state.next_output(now_ms));
         write(outputs.0, outputs.1);
         self.with_state(|state| state.record_output(outputs));
+    }
+
+    pub(crate) fn ring(&self, now: u32) {
+        self.with_state(|s| s.alarm_since = Some(now));
+    }
+
+    pub(crate) fn dismiss_alarm(&self) {
+        self.with_state(|s| s.alarm_since = None);
+    }
+
+    // Snapshot of emergency mode, clock notification and physical DS0 level.
+    pub(crate) fn signals(&self) -> (bool, bool, bool) {
+        self.with_state(|s| {
+            (
+                s.status.mode == Mode::Sos,
+                s.alarm_since.is_some(),
+                s.status.outputs.0,
+            )
+        })
+    }
+
+    pub(crate) fn mute(&self) {
+        self.with_state(|s| {
+            s.alarm_since = None;
+            s.select(Mode::Off);
+        });
     }
 
     /// One screen sample. This never performs device I/O, and in particular
@@ -359,6 +404,9 @@ impl Panel {
                 "prev" => state.ordinary.advance(false),
                 _ => return None,
             };
+            if mode == Mode::Off {
+                state.alarm_since = None;
+            }
             state.select(mode);
             Some(mode)
         });

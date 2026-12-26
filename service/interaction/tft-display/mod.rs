@@ -209,6 +209,23 @@ impl<P: Panel, const PRIO: u8> Display<P, PRIO> {
             .unwrap_or(Err(HalError::Busy))
     }
 
+    /// Poll without waiting on a redraw. Ignore input on the splash, on a
+    /// blank screen or during diagnostic scan-direction experiments.
+    #[cfg(feature = "tft-monitor")]
+    pub fn accepts_touch(&self, page: monitor::Page, calibration: Option<u8>) -> Option<bool> {
+        self.state.try_with(|slot| {
+            slot.as_ref().is_some_and(|state| {
+                state.online
+                    && state.lit
+                    && state.mode == state.config.landscape
+                    && state
+                        .monitor
+                        .as_deref()
+                        .is_some_and(|m| m.accepts_touch(page, calibration))
+            })
+        })
+    }
+
     /// Borrow the transport for a short transaction such as an SRAM probe,
     /// even if the display itself was absent at boot.
     pub fn with_panel<T>(

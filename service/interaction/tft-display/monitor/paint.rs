@@ -1,10 +1,15 @@
 use super::{
     canvas::{
         rect, rgb, Canvas,
-        Font::{Brand, Label, Mono, Number},
-        Line,
+        Font::{Brand, Clock, Label, Mono, Number},
+        Line, Rect,
     },
-    BoardInfo, Config, Snapshot, LINES,
+    controls::{
+        self as layout, ALARM_H_MINUS, ALARM_H_PLUS, ALARM_M_MINUS, ALARM_M_PLUS, ALARM_TOGGLE,
+        BRIGHT_MINUS, BRIGHT_PLUS, CALIBRATE, CLOCK_CANCEL, CLOCK_CARD, CLOCK_SAVE, CLOCK_SET,
+        EDIT_FIELDS, KNOB, MODES, NAV, RUN, THEMES,
+    },
+    BoardInfo, Config, Controls, InputMode, Page, Snapshot, Theme, LINES,
 };
 use crate::tft::banner::effects;
 
@@ -252,27 +257,41 @@ fn header(c: &mut Canvas, p: Palette, s: &Snapshot, secs: u32) {
         );
     }
     if c.area.x + c.area.w > 345 {
-        c.dot(366, 22, 8, p.secondary);
-        c.dot(366, 22, 6, p.bg);
-        c.fill(rect(365, 18, 2, 5), p.secondary);
-        c.fill(rect(366, 22, 4, 2), p.secondary);
-        let elapsed = if secs < 360000 {
-            line!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
+        if let Some(t) = s.panel.datetime {
+            c.right(
+                465,
+                20,
+                Number,
+                p.text,
+                line!("{:02}:{:02}:{:02}", t.hour, t.minute, t.second).text(),
+            );
+            c.right(
+                465,
+                37,
+                Mono,
+                p.secondary,
+                line!("{:04}-{:02}-{:02}", t.year, t.month, t.day).text(),
+            );
         } else {
-            line!(
-                "{}d {:02}:{:02}",
-                secs / 86400,
-                secs / 3600 % 24,
-                secs / 60 % 60
-            )
-        };
-        c.right(
-            465,
-            28,
-            if secs < 360000 { Number } else { Mono },
-            p.text,
-            elapsed.text(),
-        );
+            let elapsed = if secs < 360000 {
+                line!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
+            } else {
+                line!(
+                    "{}d {:02}:{:02}",
+                    secs / 86400,
+                    secs / 3600 % 24,
+                    secs / 60 % 60
+                )
+            };
+            c.right(
+                465,
+                20,
+                if secs < 360000 { Number } else { Mono },
+                p.text,
+                elapsed.text(),
+            );
+            c.right(465, 37, Label, p.secondary, "运行时间");
+        }
     }
 }
 
@@ -429,10 +448,10 @@ fn resources(c: &mut Canvas, p: Palette, b: &BoardInfo, s: &Snapshot) {
     .enumerate()
     {
         let x = 16 + i as i16 * 155;
-        if !c.overlaps(rect(x, 197, 138, 81)) {
+        if !c.overlaps(rect(x, 197, 138, 51)) {
             continue;
         }
-        c.text(x, 220, Label, p.secondary, name);
+        c.text(x, 212, Label, p.secondary, name);
         let kib = (used.saturating_mul(10) + 512) / 1024;
         if total != 0 {
             let alert = if i == 1 && used >= total * 9 / 10 {
@@ -444,40 +463,56 @@ fn resources(c: &mut Canvas, p: Palette, b: &BoardInfo, s: &Snapshot) {
             };
             c.text(
                 x,
-                245,
+                233,
                 Mono,
                 alert.unwrap_or(p.text),
                 line!("{}.{}/{} KiB", kib / 10, kib % 10, total / 1024).text(),
             );
             let w = (used.min(total) * 137 / total) as i16;
-            c.round(rect(x, 258, 137, 6), 3, p.muted);
+            c.round(rect(x, 240, 137, 6), 3, p.muted);
             if w > 0 {
-                c.round(rect(x, 258, w, 6), 3, alert.unwrap_or(color));
+                c.round(rect(x, 240, w, 6), 3, alert.unwrap_or(color));
             }
         } else {
-            c.text(x, 245, Mono, p.secondary, "--");
+            c.text(x, 233, Mono, p.secondary, "--");
         }
     }
 }
-fn footer(c: &mut Canvas, p: Palette, b: &BoardInfo, cfg: Config, s: &Snapshot) {
+fn temperature(value: i32) -> Line {
+    let n = value.unsigned_abs();
+    line!(
+        "{}{}.{:01}°C",
+        if value < 0 { "-" } else { "" },
+        n / 100,
+        n / 10 % 10
+    )
+}
+
+fn status(c: &mut Canvas, p: Palette, b: &BoardInfo, cfg: Config, s: &Snapshot) {
+    let temp = s.panel.mcu_temp_centi_c.map_or_else(
+        || line!("MCU --"),
+        |value| line!("MCU {}", temperature(value).text()),
+    );
+    c.text(16, 268, Mono, p.secondary, temp.text());
+
+    c.text(
+        132,
+        268,
+        Label,
+        p.secondary,
+        line!("任务 {}/{}", s.tasks, s.task_limit).text(),
+    );
     let (status, col) = match s.watchdog {
         Some(true) => ("看门狗正常", p.accent),
         Some(false) => ("看门狗异常", p.alarm),
         None => ("看门狗关闭", p.secondary),
     };
-    c.dot(19, 300, 4, col);
-    c.text(32, 306, Label, p.text, status);
-    c.text(
-        137,
-        306,
-        Label,
-        p.secondary,
-        line!("任务 {}/{}", s.tasks, s.task_limit).text(),
-    );
-    c.text(241, 306, Mono, p.secondary, cfg.clock);
+    c.dot(207, 262, 3, col);
+    c.text(217, 268, Label, p.text, status);
+    c.text(307, 268, Mono, p.secondary, cfg.clock);
     c.right(
         465,
-        306,
+        268,
         Mono,
         if b.nor.is_some() { p.secondary } else { p.warn },
         if b.nor.is_some() {
@@ -487,6 +522,309 @@ fn footer(c: &mut Canvas, p: Palette, b: &BoardInfo, cfg: Config, s: &Snapshot) 
         },
     );
 }
+
+fn button(c: &mut Canvas, p: Palette, r: Rect, label: &str, selected: bool) {
+    if !c.overlaps(r) {
+        return;
+    }
+    c.round(r, 6, if selected { p.accent } else { p.line });
+    c.round(
+        rect(r.x + 1, r.y + 1, r.w - 2, r.h - 2),
+        5,
+        if selected { p.tint } else { p.bg },
+    );
+    c.center(
+        r.x + r.w / 2,
+        r.y + r.h / 2 + 5,
+        Label,
+        if selected { p.accent } else { p.text },
+        label,
+    );
+}
+
+fn navigation(c: &mut Canvas, p: Palette, page: Page) {
+    c.fill(rect(0, 278, 480, 42), p.surface);
+    c.fill(rect(0, 278, 480, 1), p.line);
+    for (r, target, text) in NAV {
+        let editing = page == Page::EditClock && target == Page::Clock;
+        button(
+            c,
+            p,
+            r,
+            if editing { "校时" } else { text },
+            page == target || editing,
+        );
+    }
+}
+
+fn lights(c: &mut Canvas, p: Palette, s: &Snapshot) {
+    let panel = &s.panel;
+
+    c.fill(rect(0, 44, 480, 179), p.surface);
+    c.fill(rect(178, 50, 1, 166), p.line);
+
+    c.text(16, 60, Label, p.text, "RGB 5x5");
+    if c.overlaps(rect(16, 65, 150, 125)) {
+        for (i, color) in panel.matrix.iter().copied().enumerate() {
+            let x = 34 + 27 * (i % 5) as i16;
+            let y = 77 + 25 * (i / 5) as i16;
+            c.round(rect(x - 10, y - 10, 21, 21), 5, p.line);
+            c.round(
+                rect(x - 9, y - 9, 19, 19),
+                4,
+                if color == 0 { p.bg } else { color },
+            );
+        }
+    }
+    c.text(16, 201, Label, p.secondary, "LED 8");
+    if c.overlaps(rect(16, 207, 158, 15)) {
+        for i in 0..8 {
+            let x = 22 + 20 * i;
+            c.dot(
+                x,
+                215,
+                5,
+                if panel.lights & (1 << i) != 0 {
+                    p.accent
+                } else {
+                    p.muted
+                },
+            );
+        }
+    }
+
+    c.text(188, 60, Label, p.text, "灯效模式");
+    for (i, (r, label)) in MODES.into_iter().enumerate() {
+        button(c, p, r, label, usize::from(panel.mode) == i);
+    }
+    button(
+        c,
+        p,
+        RUN,
+        if panel.running { "暂停" } else { "继续" },
+        !panel.running,
+    );
+
+    button(c, p, BRIGHT_MINUS, "-", false);
+    button(c, p, BRIGHT_PLUS, "+", false);
+    if c.overlaps(rect(238, 141, 180, 34)) {
+        let level = panel.brightness.min(100);
+        c.center(328, 158, Label, p.text, line!("亮度 {level}%").text());
+        c.round(rect(240, 166, 177, 6), 3, p.muted);
+        if level > 0 {
+            c.round(rect(240, 166, i16::from(level) * 177 / 100, 6), 3, p.accent);
+        }
+    }
+
+    let theme = if s.automatic {
+        Theme::Auto
+    } else if s.dark {
+        Theme::Dark
+    } else {
+        Theme::Light
+    };
+    for (r, option, label) in THEMES {
+        button(c, p, r, label, theme == option);
+    }
+
+    if c.overlaps(rect(0, 223, 480, 55)) {
+        c.text(
+            16,
+            245,
+            Label,
+            p.secondary,
+            match panel.input_mode {
+                InputMode::Off => "PA1 关闭",
+                InputMode::Potentiometer => "PA1 ADC",
+                InputMode::Touch => "PA1 触摸键",
+            },
+        );
+        let value = match panel.input_mode {
+            InputMode::Potentiometer => panel
+                .potentiometer
+                .map_or_else(|| line!("--"), |v| line!("电位器 {}%", v.min(100))),
+            InputMode::Touch if panel.touch_pressed => line!("已按下"),
+            InputMode::Touch => line!("空闲"),
+            InputMode::Off => line!(""),
+        };
+        c.text(
+            117,
+            245,
+            Label,
+            if panel.touch_pressed {
+                p.accent
+            } else {
+                p.text
+            },
+            value.text(),
+        );
+        c.text(16, 266, Label, p.secondary, "IR");
+        let code = panel
+            .ir_code
+            .map_or_else(|| line!("--"), |code| line!("0x{code:08X}"));
+        c.text(55, 266, Mono, p.text, code.text());
+        match panel.input_mode {
+            InputMode::Potentiometer => button(
+                c,
+                p,
+                KNOB,
+                if panel.knob_linked {
+                    "旋钮联动 开启"
+                } else {
+                    "旋钮联动 关闭"
+                },
+                panel.knob_linked,
+            ),
+            InputMode::Touch => c.center(387, 258, Label, p.secondary, "轻触板载键切换"),
+            InputMode::Off => {}
+        }
+    }
+}
+
+fn clock(c: &mut Canvas, p: Palette, panel: &Controls) {
+    if c.overlaps(CLOCK_CARD) {
+        c.round(CLOCK_CARD, 8, p.surface);
+        c.text(24, 70, Label, p.secondary, "RTC 本地时间");
+        button(c, p, CLOCK_SET, "校时", true);
+        if let Some(t) = panel.datetime {
+            let weekday = match t.weekday {
+                1 => "MON",
+                2 => "TUE",
+                3 => "WED",
+                4 => "THU",
+                5 => "FRI",
+                6 => "SAT",
+                7 => "SUN",
+                _ => "--",
+            };
+            c.right(
+                454,
+                70,
+                Mono,
+                p.secondary,
+                line!("{:04}-{:02}-{:02} {}", t.year, t.month, t.day, weekday).text(),
+            );
+            c.center(
+                240,
+                117,
+                Clock,
+                p.text,
+                line!("{:02}:{:02}:{:02}", t.hour, t.minute, t.second).text(),
+            );
+        } else {
+            c.right(454, 70, Label, p.warn, "RTC 未同步");
+            c.center(240, 117, Clock, p.secondary, "--:--:--");
+        }
+    }
+    if c.overlaps(rect(12, 140, 456, 130)) {
+        c.round(rect(12, 140, 456, 130), 8, p.surface);
+        c.text(24, 159, Label, p.text, "闹钟");
+        let (message, color) = if panel.pending_alarm {
+            ("正在响铃", p.alarm)
+        } else if panel.alarm_enabled {
+            ("开启", p.accent)
+        } else {
+            ("关闭", p.secondary)
+        };
+        c.right(454, 159, Label, color, message);
+        for (r, label) in [
+            (ALARM_H_MINUS, "-"),
+            (ALARM_H_PLUS, "+"),
+            (ALARM_M_MINUS, "-"),
+            (ALARM_M_PLUS, "+"),
+        ] {
+            button(c, p, r, label, false);
+        }
+        if let Some((h, m)) = panel.alarm {
+            c.center(107, 190, Number, p.text, line!("{h:02}").text());
+            c.center(372, 190, Number, p.text, line!("{m:02}").text());
+        } else {
+            c.center(107, 190, Number, p.secondary, "--");
+            c.center(372, 190, Number, p.secondary, "--");
+        }
+        c.center(240, 190, Number, p.secondary, ":");
+        button(
+            c,
+            p,
+            ALARM_TOGGLE,
+            if panel.pending_alarm {
+                "静音"
+            } else if panel.alarm_enabled {
+                "关闭闹钟"
+            } else {
+                "开启闹钟"
+            },
+            panel.alarm_enabled,
+        );
+        button(c, p, CALIBRATE, "触摸校准", false);
+    }
+}
+
+fn step_button(c: &mut Canvas, p: Palette, r: Rect, plus: bool) {
+    if !c.overlaps(r) {
+        return;
+    }
+    button(c, p, r, "", false);
+    let x = r.x + r.w / 2;
+    let y = r.y + r.h / 2;
+    c.fill(rect(x - 8, y - 1, 16, 2), p.text);
+    if plus {
+        c.fill(rect(x - 1, y - 8, 2, 16), p.text);
+    }
+}
+
+fn edit_clock(c: &mut Canvas, p: Palette, panel: &Controls) {
+    let values = panel.edit_time.map(|time| time.fields());
+    for (i, field) in EDIT_FIELDS.iter().enumerate() {
+        let r = field.card;
+        if !c.overlaps(r) {
+            continue;
+        }
+        c.round(r, 8, p.surface);
+        c.center(r.x + r.w / 2, r.y + 17, Label, p.secondary, field.label);
+        let value = match values {
+            Some(values) if i == 0 => line!("{:04}", values[i]),
+            Some(values) => line!("{:02}", values[i]),
+            None if i == 0 => line!("----"),
+            None => line!("--"),
+        };
+        c.center(
+            r.x + r.w / 2,
+            r.y + 47,
+            Clock,
+            if values.is_some() {
+                p.text
+            } else {
+                p.secondary
+            },
+            value.text(),
+        );
+        step_button(c, p, field.minus, false);
+        step_button(c, p, field.plus, true);
+    }
+    button(c, p, CLOCK_CANCEL, "取消", false);
+    button(c, p, CLOCK_SAVE, "保存时间", values.is_some());
+}
+
+fn calibration(c: &mut Canvas, p: Palette, index: u8) {
+    c.center(240, 144, Label, p.text, "触摸校准");
+    c.center(240, 180, Label, p.secondary, "请轻按十字中心");
+    c.center(
+        240,
+        205,
+        Number,
+        p.accent,
+        line!("{}/4", u16::from(index) + 1).text(),
+    );
+    if let Some((x, y)) = layout::calibration_target(index) {
+        let (x, y) = (x as i16, y as i16);
+        c.dot(x, y, 16, p.accent);
+        c.dot(x, y, 13, p.bg);
+        c.fill(rect(x - 20, y, 41, 1), p.accent);
+        c.fill(rect(x, y - 20, 1, 41), p.accent);
+    }
+}
+
 pub(super) fn live(
     c: &mut Canvas,
     b: &BoardInfo,
@@ -497,24 +835,39 @@ pub(super) fn live(
 ) {
     let p = if s.dark { NIGHT } else { DAY };
     c.pixels.fill(p.bg);
+    if let Some(index) = s.panel.calibration {
+        calibration(c, p, index);
+        return;
+    }
     if c.area.y < 44 {
         header(c, p, s, secs);
     }
-    if c.overlaps(rect(0, 44, 480, 151)) {
-        c.fill(rect(0, 44, 480, 151), p.surface);
-        if c.area.x < 227 {
-            controls(c, p, s, highlight);
-        }
-        c.fill(rect(226, 57, 1, 124), p.line);
-        if c.area.x + c.area.w > 228 {
-            motion(c, p, s);
+    if c.overlaps(rect(0, 44, 480, 234)) {
+        match s.panel.page {
+            Page::Overview => {
+                if c.overlaps(rect(0, 44, 480, 151)) {
+                    c.fill(rect(0, 44, 480, 151), p.surface);
+                    if c.area.x < 227 {
+                        controls(c, p, s, highlight);
+                    }
+                    c.fill(rect(226, 57, 1, 124), p.line);
+                    if c.area.x + c.area.w > 228 {
+                        motion(c, p, s);
+                    }
+                }
+                if c.overlaps(rect(0, 195, 480, 53)) {
+                    resources(c, p, b, s);
+                }
+                if c.overlaps(rect(0, 248, 480, 30)) {
+                    status(c, p, b, cfg, s);
+                }
+            }
+            Page::Lights => lights(c, p, s),
+            Page::Clock => clock(c, p, &s.panel),
+            Page::EditClock => edit_clock(c, p, &s.panel),
         }
     }
-    if c.overlaps(rect(0, 195, 480, 85)) {
-        resources(c, p, b, s);
-    }
-    if c.overlaps(rect(0, 280, 480, 40)) {
-        c.fill(rect(0, 280, 480, 40), p.surface);
-        footer(c, p, b, cfg, s);
+    if c.overlaps(rect(0, 278, 480, 42)) {
+        navigation(c, p, s.panel.page);
     }
 }

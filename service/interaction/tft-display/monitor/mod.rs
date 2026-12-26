@@ -1,9 +1,13 @@
 //! Timed power-on console, opal splash, and a live 480×320 status surface.
 //! All I/O happens in the caller's tasks. A snapshot never touches a sensor.
 mod canvas;
+mod controls;
 mod paint;
 use super::{effects, Config, Panel};
 use canvas::{rect, Canvas, Rect, FULL};
+pub use controls::{
+    calibration_target, hit_test, Action, Controls, DateTime, InputMode, Page, Theme,
+};
 use gienah_hal::HalError;
 
 pub const SPLASH_MS: u32 = 3000;
@@ -52,6 +56,7 @@ pub struct Snapshot {
     pub tasks: u8,
     pub task_limit: u8,
     pub watchdog: Option<bool>,
+    pub panel: Controls,
 }
 impl Snapshot {
     const EMPTY: Self = Self {
@@ -70,6 +75,7 @@ impl Snapshot {
         tasks: 0,
         task_limit: 0,
         watchdog: None,
+        panel: Controls::EMPTY,
     };
 }
 
@@ -152,6 +158,7 @@ pub struct Monitor {
     recent: [Option<u32>; 4],
     highlighted: u8,
     refresh: bool,
+    layout_ready: bool,
     busy: bool,
     animate: bool,
     areas: Areas,
@@ -176,6 +183,7 @@ impl Monitor {
             recent: [None; 4],
             highlighted: 0,
             refresh: true,
+            layout_ready: false,
             busy: false,
             animate: false,
             areas: Areas::new(),
@@ -184,6 +192,7 @@ impl Monitor {
     }
     pub(super) fn select(&mut self, view: View) {
         self.view = view;
+        self.layout_ready = false;
         self.stage_start = None;
         self.refresh = true;
         self.busy = false;
@@ -191,6 +200,14 @@ impl Monitor {
         self.progress = 0;
         self.areas.clear();
     }
+    /// Only a complete layout may receive a tap. Continue to accept input
+    /// during routine partial updates of numbers and LED previews.
+    pub(super) fn accepts_touch(&self, page: Page, calibration: Option<u8>) -> bool {
+        self.layout_ready
+            && self.view == View::Live
+            && (self.current.panel.page, self.current.panel.calibration) == (page, calibration)
+    }
+
     pub(super) fn theme(&self) -> &'static str {
         if self.view != View::Live || self.current.dark {
             "dark"
@@ -244,7 +261,10 @@ impl Monitor {
             }
             View::Live => {
                 let old = &self.current;
-                if next.dark != old.dark {
+                if next.dark != old.dark
+                    || next.panel.page != old.panel.page
+                    || next.panel.calibration != old.panel.calibration
+                {
                     self.refresh = true;
                 }
                 let mut mask = next.pressed;
@@ -258,76 +278,156 @@ impl Monitor {
                         *stamp = None;
                     }
                 }
-                if !self.refresh {
+                if !self.refresh && next.panel.calibration.is_none() {
                     let a = &mut self.areas;
-                    if previous_seconds != self.seconds {
-                        a.add(rect(356, 9, 119, 28));
+                    if next.panel.datetime != old.panel.datetime
+                        || (next.panel.datetime.is_none() && previous_seconds != self.seconds)
+                    {
+                        a.add(rect(345, 0, 135, 44));
                     }
                     if (next.light, next.automatic) != (old.light, old.automatic) {
                         a.add(rect(182, 6, 159, 33));
                     }
-                    if old.mode != next.mode {
-                        a.add(rect(118, 49, 101, 32));
-                    }
-                    if old.led0 != next.led0 || old.mode != next.mode {
-                        a.add(rect(12, 83, 24, 25));
-                    }
-                    if old.led1 != next.led1 {
-                        a.add(rect(77, 83, 24, 25));
-                    }
-                    if old.buzzer != next.buzzer {
-                        a.add(rect(142, 83, 24, 25));
-                    }
-                    for i in 0..4 {
-                        let x = 14 + 51 * i as i16;
-                        if (self.highlighted ^ mask) & (1 << i) != 0 {
-                            a.add(rect(x, 113, 48, 39));
-                        }
-                        if old.counts[i] != next.counts[i]
-                            || (self.highlighted ^ mask) & (1 << i) != 0
-                        {
-                            a.add(rect(x, 153, 48, 34));
-                        }
-                    }
-                    if old.motion.is_some() == next.motion.is_some()
-                        && now.wrapping_sub(self.motion_tick) < 160
-                    {
-                        next.motion = old.motion;
-                    } else {
-                        self.motion_tick = now;
-                        if old.motion.is_some() != next.motion.is_some() {
-                            a.add(rect(228, 45, 252, 150));
-                        } else if let (Some(a0), Some(a1)) = (old.motion, next.motion) {
-                            if a0.heading != a1.heading {
-                                a.add(rect(254, 50, 119, 27));
+                    match next.panel.page {
+                        Page::Overview => {
+                            if old.mode != next.mode {
+                                a.add(rect(118, 49, 101, 32));
                             }
-                            if a0.temp_centi_c / 10 != a1.temp_centi_c / 10 {
-                                a.add(rect(373, 50, 103, 27));
+                            if old.led0 != next.led0 || old.mode != next.mode {
+                                a.add(rect(12, 83, 24, 25));
                             }
-                            for i in 0..3 {
-                                let y = 104 + 28 * i as i16;
-                                if a0.accel_mg[i] != a1.accel_mg[i] {
-                                    a.add(rect(268, y, 92, 28));
+                            if old.led1 != next.led1 {
+                                a.add(rect(77, 83, 24, 25));
+                            }
+                            if old.buzzer != next.buzzer {
+                                a.add(rect(142, 83, 24, 25));
+                            }
+                            for i in 0..4 {
+                                let x = 14 + 51 * i as i16;
+                                if (self.highlighted ^ mask) & (1 << i) != 0 {
+                                    a.add(rect(x, 113, 48, 39));
                                 }
-                                if a0.gyro_mdps[i] / 100 != a1.gyro_mdps[i] / 100 {
-                                    a.add(rect(371, y, 103, 28));
+                                if old.counts[i] != next.counts[i]
+                                    || (self.highlighted ^ mask) & (1 << i) != 0
+                                {
+                                    a.add(rect(x, 153, 48, 34));
                                 }
                             }
+                            if old.motion.is_some() == next.motion.is_some()
+                                && now.wrapping_sub(self.motion_tick) < 160
+                            {
+                                next.motion = old.motion;
+                            } else {
+                                self.motion_tick = now;
+                                if old.motion.is_some() != next.motion.is_some() {
+                                    a.add(rect(228, 45, 252, 150));
+                                } else if let (Some(a0), Some(a1)) = (old.motion, next.motion) {
+                                    if a0.heading != a1.heading {
+                                        a.add(rect(254, 50, 119, 27));
+                                    }
+                                    if a0.temp_centi_c != a1.temp_centi_c {
+                                        a.add(rect(373, 50, 103, 27));
+                                    }
+                                    for i in 0..3 {
+                                        let y = 104 + 28 * i as i16;
+                                        if a0.accel_mg[i] != a1.accel_mg[i] {
+                                            a.add(rect(268, y, 92, 28));
+                                        }
+                                        if a0.gyro_mdps[i] / 100 != a1.gyro_mdps[i] / 100 {
+                                            a.add(rect(371, y, 103, 28));
+                                        }
+                                    }
+                                }
+                            }
+                            if (old.heap_used, old.heap_total) != (next.heap_used, next.heap_total)
+                            {
+                                a.add(rect(157, 195, 164, 53));
+                            }
+                            if (
+                                old.watchdog,
+                                old.tasks,
+                                old.task_limit,
+                                old.panel.mcu_temp_centi_c,
+                            ) != (
+                                next.watchdog,
+                                next.tasks,
+                                next.task_limit,
+                                next.panel.mcu_temp_centi_c,
+                            ) {
+                                a.add(rect(0, 248, 480, 30));
+                            }
                         }
-                    }
-                    if (old.heap_used, old.heap_total) != (next.heap_used, next.heap_total) {
-                        a.add(rect(157, 198, 164, 80));
-                    }
-                    if (old.watchdog, old.tasks, old.task_limit)
-                        != (next.watchdog, next.tasks, next.task_limit)
-                    {
-                        a.add(rect(0, 280, 260, 40));
+                        Page::Lights => {
+                            let (a0, a1) = (&old.panel, &next.panel);
+                            if a0.matrix != a1.matrix {
+                                a.add(rect(16, 65, 150, 125));
+                            }
+                            if a0.lights != a1.lights {
+                                a.add(rect(16, 207, 158, 15));
+                            }
+                            if a0.mode != a1.mode {
+                                for mode in [a0.mode, a1.mode] {
+                                    if let Some((region, _)) = controls::MODES.get(mode as usize) {
+                                        a.add(*region);
+                                    }
+                                }
+                            }
+                            if a0.running != a1.running {
+                                a.add(controls::RUN);
+                            }
+                            if a0.brightness != a1.brightness {
+                                a.add(rect(238, 141, 180, 34));
+                            }
+                            if old.automatic != next.automatic {
+                                a.add(rect(188, 181, 280, 35));
+                            }
+                            if (
+                                a0.input_mode,
+                                a0.potentiometer,
+                                a0.touch_pressed,
+                                a0.ir_code,
+                            ) != (
+                                a1.input_mode,
+                                a1.potentiometer,
+                                a1.touch_pressed,
+                                a1.ir_code,
+                            ) {
+                                a.add(rect(0, 223, 300, 55));
+                            }
+                            if a0.knob_linked != a1.knob_linked || a0.input_mode != a1.input_mode {
+                                a.add(controls::KNOB);
+                            }
+                        }
+                        Page::Clock => {
+                            let (a0, a1) = (&old.panel, &next.panel);
+                            if a0.datetime != a1.datetime {
+                                a.add(controls::CLOCK_CARD);
+                            }
+                            if (a0.alarm, a0.alarm_enabled, a0.pending_alarm)
+                                != (a1.alarm, a1.alarm_enabled, a1.pending_alarm)
+                            {
+                                a.add(rect(12, 140, 456, 130));
+                            }
+                        }
+                        Page::EditClock => {
+                            let before = old.panel.edit_time.map(DateTime::fields);
+                            let after = next.panel.edit_time.map(DateTime::fields);
+                            if before.is_some() != after.is_some() {
+                                a.add(controls::CLOCK_SAVE);
+                            }
+                            for (i, field) in controls::EDIT_FIELDS.iter().enumerate() {
+                                if before.map(|v| v[i]) != after.map(|v| v[i]) {
+                                    a.add(field.value);
+                                }
+                            }
+                        }
                     }
                 }
                 self.highlighted = mask;
             }
         }
         if self.refresh {
+            self.layout_ready = false;
             self.areas.clear();
             self.areas.add(FULL);
         }
@@ -382,6 +482,7 @@ impl Monitor {
         }
         self.busy = self.areas.pos < self.areas.len || self.animate;
         if !self.busy {
+            self.layout_ready = true;
             self.frames = self.frames.wrapping_add(1);
         }
         Ok(self.busy)

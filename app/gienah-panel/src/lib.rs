@@ -147,6 +147,7 @@ struct State {
     restart: bool,
     last_drive: u32,
     phase_ms: u32,
+    controls: gienah_service::tft::monitor::Controls,
 }
 
 impl State {
@@ -167,6 +168,7 @@ impl State {
             restart: true,
             last_drive: 0,
             phase_ms: 0,
+            controls: gienah_service::tft::monitor::Controls::EMPTY,
         }
     }
 
@@ -296,6 +298,7 @@ impl Panel {
         let tasks = kernel::task_resource_stats();
         let wd = watchdog::status();
         Snapshot {
+            panel: self.with_state(|state| state.controls),
             mode: status.mode.name(),
             led0: status.outputs.0,
             led1,

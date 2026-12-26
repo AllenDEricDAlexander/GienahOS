@@ -10,6 +10,7 @@ pub(super) enum Font {
     Number,
     Label,
     Brand,
+    Clock,
 }
 
 pub(super) struct Line {
@@ -188,8 +189,16 @@ impl Canvas<'_> {
             }
         }
     }
+    fn line_visible(&self, y: i16, font: Font) -> bool {
+        let ascent = match font {
+            Font::Clock => 35,
+            _ => 23,
+        };
+        self.area.y <= y + 6 && self.area.y + self.area.h > y - ascent
+    }
+
     pub fn text(&mut self, mut x: i16, y: i16, font: Font, color: u16, text: &str) {
-        if self.area.y > y + 6 || self.area.y + self.area.h <= y - 23 {
+        if !self.line_visible(y, font) {
             return;
         }
         for ch in text.chars() {
@@ -202,12 +211,12 @@ impl Canvas<'_> {
         }
     }
     pub fn right(&mut self, x: i16, y: i16, font: Font, color: u16, text: &str) {
-        if self.area.y <= y + 6 && self.area.y + self.area.h > y - 23 {
+        if self.line_visible(y, font) {
             self.text(x - font.width(text), y, font, color, text);
         }
     }
     pub fn center(&mut self, x: i16, y: i16, font: Font, color: u16, text: &str) {
-        if self.area.y <= y + 6 && self.area.y + self.area.h > y - 23 {
+        if self.line_visible(y, font) {
             self.text(x - font.width(text) / 2, y, font, color, text);
         }
     }

@@ -39,6 +39,7 @@ const FIXTURE: Snapshot = Snapshot {
     tasks: 6,
     task_limit: 8,
     watchdog: Some(true),
+    panel: Controls::EMPTY,
 };
 static SOURCE: Mutex<Snapshot> = Mutex::new(FIXTURE);
 
@@ -265,4 +266,391 @@ fn splash_timeout_and_uptime_survive_tick_wrap() {
         m.seconds,
         ((u64::from(first) + u64::from(SPLASH_MS)) / 1000) as u32
     );
+}
+
+#[test]
+fn touch_intents_match_button_geometry_and_reject_gaps() {
+    for page in [Page::Overview, Page::Lights, Page::Clock, Page::EditClock] {
+        assert_eq!(hit_test(page, 85, 300), Some(Action::Page(Page::Overview)));
+        assert_eq!(hit_test(page, 240, 300), Some(Action::Page(Page::Lights)));
+        assert_eq!(hit_test(page, 392, 300), Some(Action::Page(Page::Clock)));
+        assert_eq!(hit_test(page, 163, 300), None);
+        assert_eq!(hit_test(page, 480, 300), None);
+        assert_eq!(hit_test(page, 100, 320), None);
+        assert_eq!(hit_test(page, u16::MAX, u16::MAX), None);
+    }
+    for (index, (x, y)) in [(232, 80), (328, 80), (424, 80), (232, 118), (328, 118)]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(
+            hit_test(Page::Lights, x, y),
+            Some(Action::SetMode(index as u8))
+        );
+        assert_eq!(hit_test(Page::Overview, x, y), None);
+    }
+    assert_eq!(hit_test(Page::Lights, 424, 118), Some(Action::ToggleRun));
+    assert_eq!(
+        hit_test(Page::Lights, 210, 158),
+        Some(Action::AdjustBrightness(-10))
+    );
+    assert_eq!(
+        hit_test(Page::Lights, 445, 158),
+        Some(Action::AdjustBrightness(10))
+    );
+    assert_eq!(
+        hit_test(Page::Lights, 232, 200),
+        Some(Action::SetTheme(Theme::Auto))
+    );
+    assert_eq!(
+        hit_test(Page::Lights, 328, 200),
+        Some(Action::SetTheme(Theme::Light))
+    );
+    assert_eq!(
+        hit_test(Page::Lights, 424, 200),
+        Some(Action::SetTheme(Theme::Dark))
+    );
+    assert_eq!(hit_test(Page::Lights, 387, 252), Some(Action::ToggleKnob));
+    assert_eq!(hit_test(Page::Lights, 34, 77), None); // Matrix preview.
+    assert_eq!(
+        hit_test(Page::Clock, 41, 184),
+        Some(Action::AdjustAlarmHour(-1))
+    );
+    assert_eq!(
+        hit_test(Page::Clock, 174, 184),
+        Some(Action::AdjustAlarmHour(1))
+    );
+    assert_eq!(
+        hit_test(Page::Clock, 306, 184),
+        Some(Action::AdjustAlarmMinute(-1))
+    );
+    assert_eq!(
+        hit_test(Page::Clock, 439, 184),
+        Some(Action::AdjustAlarmMinute(1))
+    );
+    assert_eq!(hit_test(Page::Clock, 123, 235), Some(Action::ToggleAlarm));
+    assert_eq!(
+        hit_test(Page::Clock, 355, 235),
+        Some(Action::StartCalibration)
+    );
+    assert_eq!(hit_test(Page::Clock, 240, 66), Some(Action::EditClock));
+    assert_eq!(hit_test(Page::Clock, 240, 117), Some(Action::EditClock));
+    assert_eq!(hit_test(Page::Clock, 240, 136), None);
+    for (i, (x, y)) in [
+        (49, 117),
+        (203, 117),
+        (357, 117),
+        (49, 209),
+        (203, 209),
+        (357, 209),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            hit_test(Page::EditClock, x, y),
+            Some(Action::AdjustClock(i as u8, -1))
+        );
+        assert_eq!(
+            hit_test(Page::EditClock, x + 74, y),
+            Some(Action::AdjustClock(i as u8, 1))
+        );
+        assert_eq!(hit_test(Page::EditClock, x + 37, y), None);
+    }
+    assert_eq!(hit_test(Page::EditClock, 86, 90), None);
+    assert_eq!(
+        hit_test(Page::EditClock, 123, 251),
+        Some(Action::CancelClock)
+    );
+    assert_eq!(hit_test(Page::EditClock, 357, 251), Some(Action::SaveClock));
+    assert_eq!(hit_test(Page::EditClock, 240, 251), None);
+    assert_eq!(calibration_target(0), Some((30, 30)));
+    assert_eq!(calibration_target(1), Some((450, 30)));
+    assert_eq!(calibration_target(2), Some((450, 290)));
+    assert_eq!(calibration_target(3), Some((30, 290)));
+    assert_eq!(calibration_target(4), None);
+}
+
+#[test]
+fn control_pages_repaint_consistently() {
+    const DATE: DateTime = DateTime {
+        year: 2026,
+        month: 12,
+        day: 26,
+        weekday: 6,
+        hour: 18,
+        minute: 42,
+        second: 59,
+    };
+    static INTERACTIVE_SOURCE: Mutex<Snapshot> = Mutex::new(FIXTURE);
+    let mut lcd = Mock {
+        pixels: vec![0; 480 * 320],
+        writes: 0,
+        calls: 0,
+        fail: false,
+    };
+    let mut m = Monitor::new(BOARD, || *INTERACTIVE_SOURCE.lock().unwrap());
+    let mut anim = effects::Animation::default();
+    m.select(View::Live);
+    {
+        let mut s = INTERACTIVE_SOURCE.lock().unwrap();
+        s.panel.datetime = Some(DATE);
+        s.panel.mcu_temp_centi_c = Some(3275);
+    }
+    lcd.draw(&mut m, &mut anim, 1000);
+    lcd.check_live(&m);
+    lcd.save("overview-clock.raw");
+    {
+        let mut s = INTERACTIVE_SOURCE.lock().unwrap();
+        s.panel.datetime = Some(DateTime {
+            minute: 43,
+            second: 0,
+            ..DATE
+        });
+        s.panel.mcu_temp_centi_c = Some(-45);
+    }
+    lcd.draw(&mut m, &mut anim, 1040);
+    assert!(lcd.writes < 480 * 320 / 3);
+    lcd.check_live(&m);
+
+    {
+        let mut s = INTERACTIVE_SOURCE.lock().unwrap();
+        s.panel = Controls {
+            page: Page::Lights,
+            datetime: Some(DATE),
+            mode: 4,
+            running: true,
+            matrix: core::array::from_fn(|i| [0x07e0, 0xf800, 0x001f, 0xffe0, 0x0000][i % 5]),
+            lights: 0b01010101,
+            brightness: 58,
+            potentiometer: Some(73),
+            input_mode: InputMode::Potentiometer,
+            ir_code: Some(0x12345678),
+            ..Controls::EMPTY
+        };
+    }
+    lcd.draw(&mut m, &mut anim, 1080);
+    lcd.check_live(&m);
+    lcd.save("lights-day.raw");
+    {
+        let mut s = INTERACTIVE_SOURCE.lock().unwrap();
+        s.panel.matrix = [0x1234; 25];
+        s.panel.lights ^= 0xff;
+        s.panel.mode = 3;
+        s.panel.running = false;
+        s.panel.brightness = 100;
+        s.panel.potentiometer = Some(100);
+        s.panel.knob_linked = true;
+        s.automatic = false;
+        s.panel.ir_code = None;
+    }
+    lcd.draw(&mut m, &mut anim, 1120);
+    assert!(lcd.writes < 480 * 320 / 2);
+    lcd.check_live(&m);
+    {
+        let mut s = INTERACTIVE_SOURCE.lock().unwrap();
+        s.dark = true;
+        s.panel.input_mode = InputMode::Touch;
+        s.panel.touch_pressed = true;
+    }
+    lcd.draw(&mut m, &mut anim, 1160);
+    lcd.check_live(&m);
+    lcd.save("lights-night.raw");
+    {
+        let mut s = INTERACTIVE_SOURCE.lock().unwrap();
+        s.panel.touch_pressed = false;
+    }
+    lcd.draw(&mut m, &mut anim, 1200);
+    lcd.check_live(&m);
+
+    {
+        let mut s = INTERACTIVE_SOURCE.lock().unwrap();
+        s.panel.page = Page::Clock;
+        s.panel.alarm = Some((7, 15));
+    }
+    lcd.draw(&mut m, &mut anim, 1240);
+    lcd.check_live(&m);
+    lcd.save("clock-night.raw");
+    {
+        let mut s = INTERACTIVE_SOURCE.lock().unwrap();
+        s.panel.datetime = Some(DateTime {
+            minute: 43,
+            second: 0,
+            ..DATE
+        });
+        s.panel.alarm = Some((8, 0));
+        s.panel.alarm_enabled = true;
+        s.panel.pending_alarm = true;
+    }
+    lcd.draw(&mut m, &mut anim, 1280);
+    assert!(lcd.writes < 480 * 320 * 3 / 4);
+    lcd.check_live(&m);
+    lcd.save("clock-alarm.raw");
+    for i in 0..4 {
+        INTERACTIVE_SOURCE.lock().unwrap().panel.calibration = Some(i);
+        lcd.draw(&mut m, &mut anim, 1320 + u32::from(i) * 40);
+        lcd.check_live(&m);
+        lcd.draw(&mut m, &mut anim, 1330 + u32::from(i) * 40);
+        assert_eq!(lcd.writes, 0);
+    }
+    lcd.save("calibration.raw");
+    {
+        let mut s = INTERACTIVE_SOURCE.lock().unwrap();
+        s.panel = Controls {
+            page: Page::Clock,
+            ..Controls::EMPTY
+        };
+    }
+    lcd.draw(&mut m, &mut anim, 1560);
+    lcd.check_live(&m);
+    lcd.save("clock-unsynced.raw");
+}
+
+#[test]
+fn clock_editor_dual_theme_and_field_updates_match_full_repaint() {
+    const DRAFT: DateTime = DateTime {
+        year: 2026,
+        month: 12,
+        day: 26,
+        weekday: 6,
+        hour: 19,
+        minute: 57,
+        second: 30,
+    };
+    static EDIT_SOURCE: Mutex<Snapshot> = Mutex::new(Snapshot {
+        panel: Controls {
+            page: Page::Clock,
+            datetime: Some(DRAFT),
+            ..Controls::EMPTY
+        },
+        ..FIXTURE
+    });
+    let mut lcd = Mock {
+        pixels: vec![0; 480 * 320],
+        writes: 0,
+        calls: 0,
+        fail: false,
+    };
+    let mut m = Monitor::new(BOARD, || *EDIT_SOURCE.lock().unwrap());
+    let mut anim = effects::Animation::default();
+    m.select(View::Live);
+    lcd.draw(&mut m, &mut anim, 1000);
+    lcd.check_live(&m);
+    lcd.save("clock-set-day.raw");
+    {
+        let mut s = EDIT_SOURCE.lock().unwrap();
+        s.panel.page = Page::EditClock;
+        s.panel.edit_time = Some(DRAFT);
+    }
+    lcd.draw(&mut m, &mut anim, 1020);
+    lcd.check_live(&m);
+    lcd.save("clock-edit-day.raw");
+    lcd.draw(&mut m, &mut anim, 1040);
+    assert_eq!(lcd.writes, 0);
+
+    for (i, draft) in [
+        DateTime {
+            year: 2106,
+            ..DRAFT
+        },
+        DateTime {
+            year: 2106,
+            month: 10,
+            ..DRAFT
+        },
+        DateTime {
+            year: 2106,
+            month: 10,
+            day: 9,
+            ..DRAFT
+        },
+        DateTime {
+            year: 2106,
+            month: 10,
+            day: 9,
+            hour: 23,
+            ..DRAFT
+        },
+        DateTime {
+            year: 2106,
+            month: 10,
+            day: 9,
+            hour: 23,
+            minute: 1,
+            ..DRAFT
+        },
+        DateTime {
+            year: 2106,
+            month: 10,
+            day: 9,
+            hour: 23,
+            minute: 1,
+            second: 0,
+            ..DRAFT
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        EDIT_SOURCE.lock().unwrap().panel.edit_time = Some(draft);
+        lcd.draw(&mut m, &mut anim, 1060 + i as u32 * 20);
+        assert!(lcd.writes > 0 && lcd.writes < 5000);
+        lcd.check_live(&m);
+    }
+    EDIT_SOURCE.lock().unwrap().dark = true;
+    lcd.draw(&mut m, &mut anim, 1200);
+    lcd.check_live(&m);
+    lcd.save("clock-edit-night.raw");
+    EDIT_SOURCE.lock().unwrap().panel.edit_time = None;
+    lcd.draw(&mut m, &mut anim, 1220);
+    lcd.check_live(&m);
+    lcd.save("clock-edit-empty.raw");
+    {
+        let mut s = EDIT_SOURCE.lock().unwrap();
+        s.panel.page = Page::Clock;
+        s.panel.datetime = None;
+    }
+    lcd.draw(&mut m, &mut anim, 1240);
+    lcd.check_live(&m);
+    lcd.save("clock-set-empty.raw");
+}
+
+#[test]
+fn touch_follows_completed_layout_even_after_rejected_transfer() {
+    static VIEW: Mutex<Snapshot> = Mutex::new(FIXTURE);
+    let mut lcd = Mock {
+        pixels: vec![0; 480 * 320],
+        writes: 0,
+        calls: 0,
+        fail: false,
+    };
+    let mut m = Monitor::new(BOARD, || *VIEW.lock().unwrap());
+    let mut anim = effects::Animation::default();
+    m.select(View::Live);
+    assert!(!m.accepts_touch(Page::Overview, None));
+    lcd.draw(&mut m, &mut anim, 20);
+    assert!(m.accepts_touch(Page::Overview, None));
+    VIEW.lock().unwrap().panel.page = Page::Clock;
+    assert!(!m.accepts_touch(Page::Clock, None));
+    assert_eq!(m.batch(&mut lcd, 40, CONFIG, &mut anim), Ok(true));
+    assert!(!m.accepts_touch(Page::Clock, None));
+    assert!(!m.accepts_touch(Page::Overview, None));
+    lcd.fail = true;
+    assert_eq!(
+        m.batch(&mut lcd, 40, CONFIG, &mut anim),
+        Err(HalError::Busy)
+    );
+    assert!(!m.accepts_touch(Page::Clock, None));
+    lcd.draw(&mut m, &mut anim, 60);
+    assert!(m.accepts_touch(Page::Clock, None));
+    VIEW.lock().unwrap().panel.alarm = Some((7, 30));
+    assert_eq!(m.batch(&mut lcd, 80, CONFIG, &mut anim), Ok(true));
+    assert!(m.accepts_touch(Page::Clock, None));
+    lcd.draw(&mut m, &mut anim, 100);
+    VIEW.lock().unwrap().panel.calibration = Some(0);
+    assert_eq!(m.batch(&mut lcd, 120, CONFIG, &mut anim), Ok(true));
+    assert!(!m.accepts_touch(Page::Clock, Some(0)));
+    lcd.draw(&mut m, &mut anim, 140);
+    assert!(m.accepts_touch(Page::Clock, Some(0)));
+    assert!(!m.accepts_touch(Page::Clock, Some(1)));
 }

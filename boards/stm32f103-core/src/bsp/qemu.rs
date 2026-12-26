@@ -59,6 +59,57 @@ impl tft::Panel for Lcd {
     fn backlight(&mut self, _: bool) {}
 }
 
+#[cfg(feature = "panel")]
+static KEYS: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+#[cfg(feature = "panel")]
+pub struct Keys;
+
+#[cfg(feature = "panel")]
+impl gienah_panel::tasks::Keys for Keys {
+    fn pressed(&self) -> u8 {
+        KEYS.load(core::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+#[cfg(feature = "panel")]
+pub struct Signals;
+
+#[cfg(feature = "panel")]
+impl gienah_panel::tasks::Signals for Signals {
+    fn write(&mut self, led: bool, buzzer: bool) {
+        assert!(!buzzer || led);
+    }
+}
+
+// Inject an input level only. The same debounce logic and output tasks as
+// on the device handle the edge on subsequent RTOS ticks.
+#[cfg(feature = "panel")]
+pub(super) fn inject_key(args: &str, out: &mut dyn core::fmt::Write) -> bool {
+    use core::sync::atomic::Ordering;
+    let Some((name, level)) = args.split_once(' ') else {
+        return false;
+    };
+    let mask = match name {
+        "key0" => 1,
+        "key1" => 2,
+        "key2" => 4,
+        "wk_up" => 8,
+        _ => return false,
+    };
+    match level {
+        "down" => {
+            KEYS.fetch_or(mask, Ordering::Relaxed);
+        }
+        "up" => {
+            KEYS.fetch_and(!mask, Ordering::Relaxed);
+        }
+        _ => return false,
+    }
+    let _ = writeln!(out, "Simulated {} {}", name, level);
+    true
+}
+
 pub(super) fn init() -> (Board, Controls) {
     let clock = Stm32Clock::LM3S;
     let console = singleton!(: Stm32Uart1 = Stm32Uart1::init(clock.pclk2_hz, BAUD)).unwrap();
@@ -73,7 +124,11 @@ pub(super) fn init() -> (Board, Controls) {
     let mem = singleton!(: [u8; 8192] = [0; 8192]).unwrap();
     // Exercise the fitted GD25Q128 in diagnostics/files and the schematic's
     // W25Q128 in core. Only the simulated SPI peer chooses the part.
-    let spi = if cfg!(any(feature = "demo", feature = "flash-fs")) {
+    let spi = if cfg!(any(
+        feature = "demo",
+        feature = "flash-fs",
+        feature = "panel"
+    )) {
         NorSpi::with_jedec(mem, [0xc8, 0x40, 0x18])
     } else {
         NorSpi::new(mem)
@@ -87,7 +142,13 @@ pub(super) fn init() -> (Board, Controls) {
         source: "LM3S",
         reset: "QEMU",
         console,
+        #[cfg(not(feature = "panel"))]
         led0: ActiveLowLed(Pin(true)),
+        #[cfg(feature = "panel")]
+        pins: panel::Pins {
+            keys: Keys,
+            signals: Signals,
+        },
         #[cfg(feature = "tft-display")]
         lcd: Lcd,
         flash: register_flash(nor),
@@ -96,7 +157,9 @@ pub(super) fn init() -> (Board, Controls) {
     };
     let controls = Controls {
         led1: ActiveLowLed(Pin(true)),
+        #[cfg(not(feature = "panel"))]
         key0: Pin(false),
+        #[cfg(not(feature = "panel"))]
         key_up: Pin(false),
     };
     (board, controls)

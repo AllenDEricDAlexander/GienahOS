@@ -58,7 +58,7 @@ class Composition(unittest.TestCase):
             if board == ESP:
                 profiles.append("lab")
             if board == STM32_CORE:
-                profiles.append("files")
+                profiles += ["files", "panel"]
             for profile in profiles:
                 with self.subTest(board=board, profile=profile):
                     self.check_plan(load(profile, board))
@@ -71,6 +71,11 @@ class Composition(unittest.TestCase):
         self.assertEqual(packages["gienah-service"] & SERVICES, set(plan.services))
         if plan.board == STM32_CORE:
             self.assertIn("high", packages["gienah-stm32f1-hal"])
+            if plan.panel:
+                self.assertNotIn("demo", packages["gienah-os"])
+                self.assertFalse(
+                    {"http-server", "mqtt-client", "wifi-scan", "ota"} & packages["gienah-service"]
+                )
             if plan.boot == "stm32-loader":
                 self.assertIn("stm32f103ze", packages["gienah-bootloader-stm32"])
         if plan.iot:

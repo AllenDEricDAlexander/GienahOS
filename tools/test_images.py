@@ -19,7 +19,7 @@ MATRIX = {
     ESP: [*ESP_PROFILES, "files", "diagnostics"],
     SDK: ESP_PROFILES,
     ARM: ["core", "diagnostics"],
-    STM32_CORE: ["core", "diagnostics", "files"],
+    STM32_CORE: ["core", "diagnostics", "files", "panel"],
 }
 
 
@@ -113,6 +113,7 @@ def main():
             markers = (
                 ("shell", b"GienahOS Shell Commands", plan.shell),
                 ("gienah-node", b"[IoT] Flash config ready", plan.iot),
+                ("gienah-panel", b"Gienah Panel | KEY0", plan.panel),
                 ("http-server", b"/api/login", plan.web),
                 ("mqtt-client", b"iot/devices/esp8266-001/commands", plan.mqtt),
                 ("ota", b"REBOOT_PENDING", plan.ota),

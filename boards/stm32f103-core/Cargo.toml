@@ -3,11 +3,12 @@ name = "gienah-board-stm32f103-core"
 version = "0.3.0"
 edition = "2021"
 license = "MIT"
-description = "GienahOS on the ALIENTEK STM32F103ZET6 Core Board V1.3"
+description = "GienahOS on STM32F103ZET6 core board V1.3 and Puzhong F103-Z400"
 
 [features]
 default = ["shell", "demo", "watchdog", "tft-display"]
 tft-display = ["gienah-service/tft-display"]
+panel = ["dep:gienah-panel", "shell", "tft-display"]
 shell = ["gienah-os/shell"]
 fs = ["gienah-os/fs"]
 flash-fs = ["fs", "gienah-os/flash-fs"]
@@ -18,6 +19,7 @@ qemu = ["gienah-os/qemu", "gienah-stm32f1-hal/qemu", "gienah-bootloader-stm32?/q
 bootloader = ["dep:gienah-bootloader-stm32"]
 
 [dependencies]
+gienah-panel = { path = "../../app/gienah-panel", optional = true }
 gienah-service = { path = "../../service", optional = true }
 gienah-bootloader-stm32 = { path = "../../bootloader/stm32", optional = true, features = ["stm32f103ze"] }
 gienah-hal = { path = "../../hal/gienah-hal" }

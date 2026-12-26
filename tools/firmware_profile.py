@@ -16,6 +16,8 @@ STM32 = {ARM: "stm32f103c8", STM32_CORE: "stm32f103ze"}
 STM32_PACKAGES = {ARM: "gienah-board-stm32f103", STM32_CORE: "gienah-board-stm32f103-core"}
 BOARDS = (ESP, SDK, *STM32)
 GIENAH_NODE = "gienah-node"
+GIENAH_PANEL = "gienah-panel"
+PANEL_SERVICES = {"shell", "led-effect", "tft-display"}
 IOT_BASE_SERVICES = {"led-effect", "wifi-scan"}
 IOT_SERVICES = IOT_BASE_SERVICES | {"http-server", "mqtt-client", "ota"}
 SERVICES = IOT_SERVICES | {"shell", "tft-display"}
@@ -59,6 +61,10 @@ class Plan:
         return self.app == GIENAH_NODE
 
     @property
+    def panel(self):
+        return self.app == GIENAH_PANEL
+
+    @property
     def web(self):
         return "http-server" in self.services
 
@@ -98,8 +104,8 @@ def named_set(section, allowed):
 def resolve_workloads(data):
     if "app" in data:
         app = data["app"].get("name")
-        if app != GIENAH_NODE:
-            raise ValueError(f"app.name must be {GIENAH_NODE!r}, got {app!r}")
+        if app not in (GIENAH_NODE, GIENAH_PANEL):
+            raise ValueError(f"Unsupported app.name {app!r}")
         services = named_set(data.get("services", {}), SERVICES)
     else:
         # Released profiles selected IoT through the old web/mqtt/ota names.
@@ -110,6 +116,10 @@ def resolve_workloads(data):
         services = {LEGACY_SERVICES.get(service, service) for service in services}
     if app == GIENAH_NODE:
         services.update(IOT_BASE_SERVICES)
+    elif app == GIENAH_PANEL:
+        if services - PANEL_SERVICES:
+            raise ValueError("Gienah Panel does not support network or OTA services")
+        services.update(PANEL_SERVICES)
     if "ota" in services and not services & {"shell", "mqtt-client"}:
         raise ValueError("OTA needs a command source (shell or mqtt-client)")
     return app, services
@@ -151,6 +161,9 @@ def resolve(data, board, name, qemu=False):
     app, services = resolve_workloads(data)
     drivers = named_set(data.get("drivers", {}), {"ssd1306", "esp-at", "hspi"})
     net = app == GIENAH_NODE
+    panel = app == GIENAH_PANEL
+    if panel and board != STM32_CORE:
+        raise ValueError("Gienah Panel requires the STM32F103ZET6 four-key board")
     web = "http-server" in services
     mqtt = "mqtt-client" in services
     shell = "shell" in services
@@ -180,6 +193,8 @@ def resolve(data, board, name, qemu=False):
         raise ValueError("tft-display requires the 480x320 board adapter")
     if board == STM32_CORE:
         drivers.update(("24c02", "w25q128", "gd25q128"))
+        if panel:
+            drivers.update(("z400-keys", "active-buzzer"))
         if not qemu:
             drivers.add("tft-dcs")
             services.add("tft-display")
@@ -204,6 +219,7 @@ def resolve(data, board, name, qemu=False):
         feature
         for feature, enabled in (
             ("shell", shell),
+            ("panel", panel),
             ("tft-display", "tft-display" in services),
             ("web", web),
             ("mqtt", mqtt),
@@ -231,7 +247,7 @@ def resolve(data, board, name, qemu=False):
         features.add("qemu")
 
     # Match the board stack declarations. Dynamic stacks already live in
-    # the kernel heap. Idle, trial check and the ZET6 TFT worker use static stacks.
+    # the kernel heap. Idle, trial check and the panel workers use static stacks.
     task_stacks = {}
     if not sdk:
         task_stacks["IDLE"] = 1024
@@ -239,6 +255,8 @@ def resolve(data, board, name, qemu=False):
             task_stacks["os_shell"] = 2304 if arm else 3328
         if demo:
             task_stacks.update(worker_rx=1152 if arm else 1408, sensor_tx=768, led_blinky=768)
+        if panel:
+            task_stacks.update(panel_keys=768, panel_signal=768)
         if "tft-display" in services:
             # Worst case: a detected TFT at 72 MHz starts the animation task.
             task_stacks["tft_anim"] = 2048
@@ -251,7 +269,8 @@ def resolve(data, board, name, qemu=False):
                 4608 if ota else 3072 if mqtt else 2304
             )
     needed = len(task_stacks) + int(rollback)
-    dynamic = [size for task, size in task_stacks.items() if task not in ("IDLE", "tft_anim")]
+    static = {"IDLE", "tft_anim", "panel_keys", "panel_signal"}
+    dynamic = [size for task, size in task_stacks.items() if task not in static]
     reserved = sum(dynamic) + 64 * len(dynamic)
     max_tasks = limit("max_tasks", 12, 4, 32)
     max_timers = limit("max_timers", 4, 1, 32)

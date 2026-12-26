@@ -45,7 +45,7 @@ impl tft::Panel for Lcd {
 #[cfg(all(feature = "demo", not(feature = "tft-display")))]
 static SRAM: SyncCell<Option<pac::FSMC>> = SyncCell::new(None);
 
-#[cfg(feature = "demo")]
+#[cfg(any(feature = "demo", feature = "panel"))]
 pub(super) fn sample_sram() -> Result<(), HalError> {
     fn check(fsmc: &mut pac::FSMC) -> Result<(), HalError> {
         F.require_clock()?;
@@ -85,6 +85,38 @@ fn reset_reason(rcc: &pac::RCC) -> &'static str {
     }
 }
 
+// The Z400 uses three active-low buttons and one active-high wake button.
+// The original V1.3 map has an active-high KEY0 shared with BOOT0.
+#[cfg(feature = "panel")]
+pub struct Keys([Pin; 4]);
+
+#[cfg(feature = "panel")]
+impl gienah_panel::tasks::Keys for Keys {
+    fn pressed(&self) -> u8 {
+        u8::from(self.0[0].is_low())
+            | (u8::from(self.0[1].is_low()) << 1)
+            | (u8::from(self.0[2].is_low()) << 2)
+            | (u8::from(self.0[3].is_high()) << 3)
+    }
+}
+
+#[cfg(feature = "panel")]
+pub struct Signals {
+    led: Pin,
+    buzzer: Pin,
+}
+
+#[cfg(feature = "panel")]
+impl gienah_panel::tasks::Signals for Signals {
+    fn write(&mut self, led: bool, buzzer: bool) {
+        // PB5 sinks DS0. PB8 drives the active buzzer through Q2. One BSRR
+        // write applies both levels without disturbing I2C or the backlight.
+        self.led
+            .set_pair(!led, &mut self.buzzer, buzzer)
+            .expect("panel outputs on GPIOB");
+    }
+}
+
 pub(super) fn init() -> (Board, Controls) {
     let dp = pac::Peripherals::take().unwrap();
     let reset = reset_reason(&dp.RCC);
@@ -98,10 +130,26 @@ pub(super) fn init() -> (Board, Controls) {
     };
     let console =
         singleton!(: BufferedUart1 = BufferedUart1::init(dp.USART1, clock.pclk2_hz, BAUD)).unwrap();
+    #[cfg(not(feature = "panel"))]
     let led0 = ActiveLowLed(Pin::into_push_pull_output(B, 5, true));
+    #[cfg(feature = "panel")]
+    let pins = panel::Pins {
+        signals: Signals {
+            buzzer: Pin::into_push_pull_output(B, 8, false),
+            led: Pin::into_push_pull_output(B, 5, true),
+        },
+        keys: Keys([
+            Pin::into_input(E, 4, true),
+            Pin::into_input(E, 3, true),
+            Pin::into_input(E, 2, true),
+            Pin::into_pull_down_input(A, 0),
+        ]),
+    };
     let controls = Controls {
         led1: ActiveLowLed(Pin::into_push_pull_output(E, 5, true)),
+        #[cfg(not(feature = "panel"))]
         key0: Pin::into_pull_down_input(E, 4),
+        #[cfg(not(feature = "panel"))]
         key_up: Pin::into_pull_down_input(A, 0),
     };
     #[cfg(all(feature = "demo", not(feature = "tft-display")))]
@@ -129,7 +177,10 @@ pub(super) fn init() -> (Board, Controls) {
         source,
         reset,
         console,
+        #[cfg(not(feature = "panel"))]
         led0,
+        #[cfg(feature = "panel")]
+        pins,
         #[cfg(feature = "tft-display")]
         lcd: Lcd {
             fsmc: dp.FSMC,

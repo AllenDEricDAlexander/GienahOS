@@ -12,6 +12,7 @@ from firmware_profile import (
     ARM,
     ESP,
     GIENAH_NODE,
+    GIENAH_PANEL,
     PROFILES,
     SDK,
     STM32_CORE,
@@ -95,7 +96,8 @@ class Profiles(unittest.TestCase):
     def test_minimum_is_exact_aligned_heap_requirement(self):
         for profile in PROFILES:
             plan = load(profile, qemu=True)
-            budget = sum(size + 64 for task, size in plan.task_stacks.items() if task != "IDLE")
+            static = {"IDLE", "tft_anim", "panel_keys", "panel_signal"}
+            budget = sum(size + 64 for task, size in plan.task_stacks.items() if task not in static)
             self.assertEqual(plan.heap_min_bytes % 16, 0)
             self.assertGreaterEqual(plan.heap_min_bytes * 7, budget * 8)
             self.assertLess((plan.heap_min_bytes - 16) * 7, budget * 8)
@@ -201,7 +203,43 @@ class Profiles(unittest.TestCase):
             data = tomllib.loads(PROFILES[profile].read_text())
             self.assertNotIn("apps", data)
             if "app" in data:
-                self.assertEqual(data["app"], {"name": GIENAH_NODE})
+                expected = GIENAH_PANEL if profile == "panel" else GIENAH_NODE
+                self.assertEqual(data["app"], {"name": expected})
+
+    def test_panel_is_a_single_offline_application_with_static_workers(self):
+        for qemu in (False, True):
+            p = load("panel", qemu=qemu)
+            self.assertEqual(p.board, STM32_CORE)
+            self.assertEqual(p.app, GIENAH_PANEL)
+            self.assertEqual(p.boot, "direct")
+            self.assertTrue(p.panel and not p.iot)
+            self.assertEqual(set(p.services), {"shell", "led-effect", "tft-display"})
+            self.assertNotIn("demo", p.features)
+            self.assertEqual(p.task_slots_needed, 5)
+            self.assertEqual(
+                p.task_stacks,
+                {
+                    "IDLE": 1024,
+                    "os_shell": 2304,
+                    "panel_keys": 768,
+                    "panel_signal": 768,
+                    "tft_anim": 2048,
+                },
+            )
+            self.assertEqual(p.heap_min_bytes, load("core", STM32_CORE, qemu).heap_min_bytes)
+        base = {"app": {"name": GIENAH_PANEL}}
+        for board in (ARM, ESP, SDK):
+            with self.assertRaises(ValueError):
+                resolve(base, board, "wrong-board")
+        for extra in (
+            {"os": {"demo": True}},
+            {"kernel": {"max_tasks": 4}},
+            {"services": {"enabled": ["wifi-scan"]}},
+            {"services": {"enabled": ["mqtt-client"]}},
+            {"services": {"enabled": ["ota"]}},
+        ):
+            with self.assertRaises(ValueError):
+                resolve({**base, **extra}, STM32_CORE, "invalid-panel")
 
     def test_demo_is_an_exclusive_workload(self):
         for selection in (

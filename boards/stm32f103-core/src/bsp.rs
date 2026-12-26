@@ -1,5 +1,8 @@
-//! Board wiring from STM32F103_CORE_BOARD_V1.3, sheets 1–3. Keep resource
+//! V1.3 core board and Puzhong F103-Z400 panel pin maps. Keep resource
 //! decisions common to the actual board and the Cortex-M3 simulation.
+
+#[cfg(feature = "panel")]
+pub mod panel;
 
 #[cfg_attr(feature = "qemu", path = "bsp/qemu.rs")]
 #[cfg_attr(not(feature = "qemu"), path = "bsp/hardware.rs")]
@@ -19,6 +22,9 @@ pub use platform::TFT_BUS;
 #[cfg(feature = "tft-display")]
 static DISPLAY: tft::Display<platform::Lcd> = tft::Display::new();
 
+#[cfg(feature = "panel")]
+pub const NAME: &str = "STM32F103ZET6 Puzhong F103-Z400";
+#[cfg(not(feature = "panel"))]
 pub const NAME: &str = "STM32F103ZET6 ALIENTEK Core Board V1.3";
 pub const EEPROM: u8 = 0x50; // U4 A0/A1/A2 tied low
 const BAUD: u32 = 115_200;
@@ -28,7 +34,10 @@ pub struct Board {
     pub source: &'static str,
     pub reset: &'static str,
     pub console: &'static mut (dyn SerialPort + Send),
+    #[cfg(not(feature = "panel"))]
     pub led0: ActiveLowLed<Pin>,
+    #[cfg(feature = "panel")]
+    pub pins: panel::Pins,
     #[cfg(feature = "tft-display")]
     pub lcd: platform::Lcd,
     pub flash: FlashStatus,
@@ -45,7 +54,9 @@ pub enum FlashStatus {
 #[cfg_attr(not(feature = "shell"), allow(dead_code))]
 struct Controls {
     led1: ActiveLowLed<Pin>,
+    #[cfg(not(feature = "panel"))]
     key0: Pin,
+    #[cfg(not(feature = "panel"))]
     key_up: Pin,
 }
 
@@ -98,6 +109,12 @@ pub fn init() -> Board {
         (E.pin(5), Owner::LED),
         (A.pin(0), Owner::BUTTON),
         (E.pin(4), Owner::BUTTON),
+        #[cfg(feature = "panel")]
+        (E.pin(3), Owner::BUTTON),
+        #[cfg(feature = "panel")]
+        (E.pin(2), Owner::BUTTON),
+        #[cfg(feature = "panel")]
+        (B.pin(8), Owner::BOARD),
         (B.pin(6), Owner::I2C),
         (B.pin(7), Owner::I2C),
         (B.pin(12), Owner::SPI),
@@ -125,7 +142,7 @@ pub fn init() -> Board {
     #[cfg(feature = "shell")]
     gienah_os::shell::register_command(
         "board",
-        if cfg!(feature = "demo") {
+        if cfg!(any(feature = "demo", feature = "panel")) {
             "Keys | led1 on/off | eeprom <0..255> | lcd | sram (sample and restore)"
         } else {
             "Keys | led1 on/off | eeprom <0..255> | lcd"
@@ -183,7 +200,7 @@ fn command(args: &str, out: &mut dyn core::fmt::Write) {
         let _ = writeln!(out, "TFT service disabled");
         return;
     }
-    #[cfg(feature = "demo")]
+    #[cfg(any(feature = "demo", feature = "panel"))]
     if args == "sram" {
         #[cfg(not(feature = "qemu"))]
         let result = platform::sample_sram();
@@ -223,39 +240,57 @@ fn command(args: &str, out: &mut dyn core::fmt::Write) {
         }
         return;
     }
+    #[cfg(all(feature = "panel", feature = "qemu"))]
+    if platform::inject_key(args, out) {
+        return;
+    }
     let state = with_controls(|io| {
         match args {
             "" | "keys" => {}
             "led1 on" => io.led1.turn_on(),
             "led1 off" => io.led1.turn_off(),
-            #[cfg(feature = "qemu")]
+            #[cfg(all(feature = "qemu", not(feature = "panel")))]
             "key0 down" | "key0 up" => io.key0.set_level(args.ends_with("down")),
-            #[cfg(feature = "qemu")]
+            #[cfg(all(feature = "qemu", not(feature = "panel")))]
             "wk_up down" | "wk_up up" => io.key_up.set_level(args.ends_with("down")),
             _ => return Err(HalError::InvalidChannel),
         }
-        Ok((io.led1.is_on(), io.key0.is_high(), io.key_up.is_high()))
+        #[cfg(not(feature = "panel"))]
+        let keys = u8::from(io.key0.is_high()) | (u8::from(io.key_up.is_high()) << 3);
+        #[cfg(feature = "panel")]
+        let keys = panel::APP.pressed();
+        Ok((io.led1.is_on(), keys))
     });
-    if let Ok((on, key0, key_up)) = state {
-        let key = |high| if high { "down" } else { "up" };
-        let _ = writeln!(
-            out,
-            "LED0(PB5)={} LED1(PE5)={} KEY0(PE4)={} WK_UP(PA0)={}",
-            if cfg!(feature = "demo") {
+    match state {
+        Ok((on, keys)) => {
+            let key = |mask| if keys & mask != 0 { "down" } else { "up" };
+            let owner = if cfg!(feature = "panel") {
+                "panel"
+            } else if cfg!(feature = "demo") {
                 "blink"
             } else {
                 "on"
-            },
-            if on { "on" } else { "off" },
-            key(key0),
-            key(key_up)
-        );
-    } else if matches!(state, Err(HalError::Busy)) {
-        let _ = writeln!(out, "Board controls busy");
-    } else {
-        let _ = writeln!(
-            out,
-            "Usage: board [keys | led1 on/off | eeprom <0..255> | lcd]"
-        );
+            };
+            let _ = write!(
+                out,
+                "LED0(PB5)={} LED1(PE5)={} KEY0(PE4)={} WK_UP(PA0)={}",
+                owner,
+                if on { "on" } else { "off" },
+                key(1),
+                key(8)
+            );
+            #[cfg(feature = "panel")]
+            let _ = write!(out, " KEY1(PE3)={} KEY2(PE2)={}", key(2), key(4));
+            let _ = writeln!(out);
+        }
+        Err(HalError::Busy) => {
+            let _ = writeln!(out, "Board controls busy");
+        }
+        Err(_) => {
+            let _ = writeln!(
+                out,
+                "Usage: board [keys | led1 on/off | eeprom <0..255> | lcd]"
+            );
+        }
     }
 }

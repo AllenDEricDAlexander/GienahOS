@@ -1,0 +1,24 @@
+# Puzhong F103-Z400 with four physical buttons and an active PB8 buzzer.
+[board]
+name = "stm32f103-core"
+
+[bootloader]
+enabled = false
+
+[kernel]
+max_tasks = 8
+max_timers = 4
+heap_bytes = 16384
+
+[os]
+filesystem = "ram"
+watchdog = true
+
+[drivers]
+enabled = ["ssd1306"]
+
+[app]
+name = "gienah-panel"
+
+[services]
+enabled = ["shell", "led-effect", "tft-display"]

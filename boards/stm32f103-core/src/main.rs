@@ -1,6 +1,9 @@
-//! ALIENTEK STM32F103 Core Board V1.3 (U1 = STM32F103ZET6).
+//! STM32F103ZET6 on the V1.3 core board or the four-key F103-Z400 panel.
 #![no_std]
 #![no_main]
+
+#[cfg(all(feature = "demo", feature = "panel"))]
+compile_error!("panel and demo require exclusive ownership of LED0");
 
 #[cfg(feature = "bootloader")]
 #[path = "../../boot_check.rs"]
@@ -27,7 +30,7 @@ fn main() -> ! {
         board.reset
     );
     #[cfg(not(feature = "qemu"))]
-    kinfo!("USART1 PA9(TX)/PA10(RX) 115200 8N1 | JP3 1-2,3-4 | USB_TTL");
+    kinfo!("USART1 PA9(TX)/PA10(RX) 115200 8N1 | USB_TTL");
     #[cfg(feature = "qemu")]
     kinfo!("QEMU lm3s6965evb | PL011 UART0 | simulated board peripherals");
     match board.flash {
@@ -52,9 +55,14 @@ fn main() -> ! {
     gienah_os::runtime::probe();
     #[cfg(feature = "shell")]
     gienah_os::runtime::start_shell().expect("start shell");
-    #[cfg(feature = "demo")]
+    #[cfg(feature = "panel")]
+    {
+        bsp::panel::start(board.pins).expect("start panel");
+        kinfo!("Gienah Panel | KEY0 next, KEY1 prev, KEY2 SOS, KEY_UP off/resume");
+    }
+    #[cfg(all(feature = "demo", not(feature = "panel")))]
     gienah_os::demo::spawn_portable_suite(board.led0).expect("start demo");
-    #[cfg(not(feature = "demo"))]
+    #[cfg(not(any(feature = "demo", feature = "panel")))]
     {
         let mut status = board.led0;
         status.turn_on();

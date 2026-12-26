@@ -33,6 +33,30 @@ const SOS_DURATIONS_MS: [u32; 18] = [
     150, 150, 150, 150, 150, 300, 450, 150, 450, 150, 450, 300, 150, 150, 150, 150, 150, 1000,
 ];
 
+/// Duration of one complete repeating Morse SOS pattern, including the pause.
+pub const SOS_PERIOD_MS: u32 = {
+    let mut sum = 0;
+    let mut i = 0;
+    while i < SOS_DURATIONS_MS.len() {
+        sum += SOS_DURATIONS_MS[i];
+        i += 1;
+    }
+    sum
+};
+
+/// Evaluate the logical SOS output at an elapsed time without driving any pin.
+/// A late caller observes the current phase without replaying missed edges.
+pub fn sos_on_at(elapsed_ms: u32) -> bool {
+    let mut phase = elapsed_ms % SOS_PERIOD_MS;
+    for (index, duration) in SOS_DURATIONS_MS.into_iter().enumerate() {
+        if phase < duration {
+            return index % 2 == 0;
+        }
+        phase -= duration;
+    }
+    false
+}
+
 pub struct LedEffectController<const PIN: u8> {
     mode: LedMode,
     blink_interval_ms: u32,

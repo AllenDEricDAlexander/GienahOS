@@ -1,0 +1,10 @@
+[package]
+name = "gienah-panel"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Gienah panel button and synchronized light/sound application"
+
+[dependencies]
+gienah-os-core = { path = "../../os/core" }
+gienah-service = { path = "../../service", features = ["led-effect"] }

@@ -10,6 +10,7 @@ members = [
     "service",
     "os",
     "app/gienah-node",
+    "app/gienah-panel",
     "firmware/iot-node",
     "boards/stm32-bluepill",
     "boards/stm32f103-core",

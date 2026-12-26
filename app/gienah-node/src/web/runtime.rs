@@ -32,6 +32,7 @@ impl HttpRuntime {
         }
     }
 
+    #[cfg_attr(all(feature = "panel-link", feature = "sdk-hosted"), inline(never))]
     pub fn poll(&mut self, now: u32, station: WifiStationStatus) {
         let _ = BUFFERS.try_with(|buffers| {
             let rebind =

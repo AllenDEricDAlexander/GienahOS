@@ -16,7 +16,14 @@ impl NetworkRuntime {
         }
     }
 
+    #[cfg_attr(all(feature = "panel-link", feature = "sdk-hosted"), inline(never))]
     pub fn poll(&mut self, now: u32, station: WifiStationStatus) {
+        #[cfg(feature = "panel-link")]
+        {
+            let (mqtt, updating) =
+                crate::with_iot_state(|s| (s.mqtt_connected, s.ota_busy() || s.changing_network()));
+            crate::panel::network(now, station.connected, mqtt, station.rssi, updating);
+        }
         #[cfg(feature = "web")]
         if crate::provisioning::poll(now, station.connected) {
             return;
@@ -24,6 +31,13 @@ impl NetworkRuntime {
         #[cfg(feature = "mqtt")]
         self.mqtt.poll(now, station);
 
+        self.background(now, station.connected);
+    }
+
+    // SDK callbacks share a small stack. Keep the OTA and scan scratch
+    // space out of the MQTT packet/command path even under release LTO.
+    #[cfg_attr(all(feature = "panel-link", feature = "sdk-hosted"), inline(never))]
+    fn background(&mut self, now: u32, connected: bool) {
         #[cfg(feature = "ota")]
         if crate::update::poll_ota(now, |event| {
             #[cfg(feature = "mqtt")]
@@ -35,9 +49,9 @@ impl NetworkRuntime {
         }
 
         #[cfg(feature = "mqtt")]
-        self.mqtt.poll_scan(now, station.connected);
+        self.mqtt.poll_scan(now, connected);
         #[cfg(not(feature = "mqtt"))]
-        crate::wifi_probe::poll_scan_count(now, station.connected);
+        crate::wifi_probe::poll_scan_count(now, connected);
     }
 }
 

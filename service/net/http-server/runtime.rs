@@ -136,6 +136,7 @@ impl Default for HttpBuffers {
 pub const fn http_reason(code: u16) -> &'static str {
     match code {
         200 => "OK",
+        202 => "Accepted",
         204 => "No Content",
         303 => "See Other",
         400 => "Bad Request",

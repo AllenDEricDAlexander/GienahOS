@@ -111,6 +111,11 @@ pub trait Application {
     fn can_receive(&self) -> bool {
         true
     }
+    /// State subscriptions can consume retained values. Command consumers
+    /// opt out so a new connection cannot replay an old actuator command.
+    fn allow_retained(&self) -> bool {
+        true
+    }
     fn received(&mut self, _now: u32, _topic: &str, _payload: &[u8]) {}
     /// Encode at most one outbound application packet in writer.
     fn next_publish(&mut self, _now: u32, _writer: &mut PacketWriter<'_>) -> Result<(), HalError> {
@@ -490,7 +495,11 @@ impl MqttClient {
                 return Ok(());
             };
             match parse_packet(frame).map_err(|_| HalError::ProtocolError)? {
-                InboundMqttPacket::Publish { topic, payload } => app.received(now, topic, payload),
+                InboundMqttPacket::Publish { topic, payload }
+                    if frame[0] & 1 == 0 || app.allow_retained() =>
+                {
+                    app.received(now, topic, payload)
+                }
                 InboundMqttPacket::PingResp => self.ping_pending_since = None,
                 _ => {}
             }

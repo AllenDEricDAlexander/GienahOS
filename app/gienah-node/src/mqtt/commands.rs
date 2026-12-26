@@ -33,6 +33,21 @@ pub fn process_mqtt_command(
     let command_id = extract_json_str(json_s, "commandId", &mut cid_buf)?;
     let cmd_type = extract_json_str(json_s, "type", &mut typ_buf)?;
 
+    #[cfg(feature = "panel-link")]
+    if cmd_type == "PANEL_BRIGHTNESS" {
+        let blocked = with_iot_state(|st| st.ota_busy() || st.changing_network());
+        // Only immediate rejection or a completed duplicate can answer now.
+        // New commands are acknowledged asynchronously by the UART owner.
+        return crate::panel::mqtt::receive(now_ms, json_s, blocked, ack_out).then_some(
+            MqttCmdFlags {
+                publish_status: false,
+                publish_diagnostics: false,
+                has_event: false,
+                reboot_after: false,
+            },
+        );
+    }
+
     let station_connected = device::with_net(|n| Ok(n.station_status().connected)).unwrap_or(false);
 
     with_iot_state(|st| {

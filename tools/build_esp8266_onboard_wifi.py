@@ -220,9 +220,11 @@ def main() -> int:
     with open(local_common_ld, "w", encoding="utf-8") as f:
         f.write(common_txt)
 
-    # 3. Compile `csrc/sdk_bridge.c`
-    bridge_c = os.path.join(BOARD_DIR, "csrc", "sdk_bridge.c")
-    bridge_o = os.path.join(out_dir, "sdk_bridge.c.o")
+    # 3. Compile the SDK Wi-Fi adapter and its optional panel UART transport.
+    bridge_objects = []
+    sources = ["sdk_bridge.c"]
+    if "panel-link" in (args.features or "").replace(",", " ").split():
+        sources.append("panel_uart.c")
     cflags = [
         gcc,
         "-c",
@@ -252,14 +254,15 @@ def main() -> int:
         f"-I{os.path.join(BOARD_DIR, 'csrc')}",
         f"-I{os.path.join(sdk_dir, 'include')}",
         f"-I{os.path.join(sdk_dir, 'lwip2', 'include')}",
-        bridge_c,
-        "-o",
-        bridge_o,
     ]
     if args.no_credentials:
         cflags.insert(1, f"-ffile-prefix-map={Path(ROOT_DIR).resolve()}=/gienah")
         cflags.insert(1, f"-ffile-prefix-map={Path.home()}=/build")
-    subprocess.check_call(cflags)
+    for source in sources:
+        source_path = os.path.join(BOARD_DIR, "csrc", source)
+        object_path = os.path.join(out_dir, f"{source}.o")
+        subprocess.check_call([*cflags, source_path, "-o", object_path])
+        bridge_objects.append(object_path)
 
     # 4. Link final ELF (`sdk_bridge.c.o` + `libgienah_esp8266_onboard_wifi.a` + NONOS SDK RF/lwIP2)
     libc_lib = os.path.join(gcc_root, "xtensa-lx106-elf", "lib")
@@ -286,7 +289,7 @@ def main() -> int:
         "-lgcc",
         "-lc",
         "-lm",
-        bridge_o,
+        *bridge_objects,
         "-lhal",
         "-lphy",
         "-lpp",

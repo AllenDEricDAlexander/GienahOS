@@ -3,7 +3,7 @@
 use gienah_os_core::{device, kwarn};
 use gienah_service::crypto::{constant_time_eq_32, derive_password, fnv32};
 
-pub const DEVICE_ID: &str = "esp8266-001";
+pub const DEVICE_ID: &str = env!("GIENAH_NODE_DEVICE_ID");
 pub const TARGET_MODEL: &str = "NodeMCU-ESP8266-12E";
 pub const FIRMWARE_VERSION: &str = "2.0.0-gienah";
 pub const FIRMWARE_TAG: &str = "GIENAH-RUST-IOT";

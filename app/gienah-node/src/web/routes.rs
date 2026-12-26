@@ -78,6 +78,16 @@ pub(super) fn handle_http_request_with_proof(
     let mut wake_network_requested = false;
     let action = with_iot_state(|st| match (req.method, req.path) {
         (HttpMethod::Get, "/favicon.ico") => HttpAction::Empty204,
+        #[cfg(feature = "panel-link")]
+        (HttpMethod::Get, "/api/panel" | "/api/link" | "/api/link/events")
+        | (HttpMethod::Post, "/api/panel/brightness") => panel_request(st, req, now_ms, body_out),
+        #[cfg(feature = "panel-link")]
+        (HttpMethod::Get, path)
+            if path.starts_with("/api/link/events/")
+                || path.starts_with("/api/panel/commands/") =>
+        {
+            panel_request(st, req, now_ms, body_out)
+        }
 
         (HttpMethod::Get, "/login") => {
             if !st.config_ready {
@@ -144,7 +154,7 @@ pub(super) fn handle_http_request_with_proof(
                 "{{\"deviceId\":\"{}\",\"bootId\":\"{}\",\"count\":{},\"uptimeMs\":{},\
                  \"ip\":\"{}.{}.{}.{}\",\"wifiConnected\":{},\"rssi\":{},\
                  \"mqttEnabled\":{},\"mqttConnected\":{},\"mqttHost\":\"{}\",\"mqttPort\":{},\
-                 \"runtimeMode\":\"{}\",\"cpuFreqMHz\":{},\"heapTotal\":{},\
+                 \"networkType\":\"{}\",\"runtimeMode\":\"{}\",\"cpuFreqMHz\":{},\"heapTotal\":{},\
                  \"freeHeap\":{},\"maxFreeBlockSize\":{},\"heapFragmentation\":{},\
                  \"firmwareVersion\":\"{}\",\"firmwareTag\":\"{}\",\"buildTime\":\"{}\",\
                  \"sketchSize\":{},\"freeSketchSpace\":{},\"resetReason\":\"{}\",\"ledState\":\"{}\",\
@@ -159,11 +169,12 @@ pub(super) fn handle_http_request_with_proof(
                 station.ip[2],
                 station.ip[3],
                 if station.connected { "true" } else { "false" },
-                station.rssi,
+                diagnostics::JsonRssi(station.rssi),
                 cfg!(feature = "mqtt"),
                 cfg!(feature = "mqtt") && st.mqtt_connected,
                 st.config.mqtt_host_str(),
                 st.config.mqtt_port,
+                if m.runtime_mode == "rtos/qemu" { "qemu-ethernet" } else { "wifi" },
                 m.runtime_mode,
                 m.cpu_mhz,
                 m.heap_capacity,
@@ -502,6 +513,44 @@ fn save_wifi(
     }
     st.defer_wifi_join();
     json_ok_into(out)
+}
+
+#[cfg(feature = "panel-link")]
+fn panel_request(
+    st: &mut IotState,
+    req: &ParsedHttpRequest<'_>,
+    now: u32,
+    out: &mut BodyBuffer,
+) -> HttpAction {
+    if !st.has_valid_session(req.cookie, now) {
+        return json_err_into(out, 401, "请先登录");
+    }
+    if st.config.password_changed == 0 {
+        return json_err_into(out, 403, "请先修改默认密码");
+    }
+    let result = if req.method == HttpMethod::Post {
+        if !st.has_valid_csrf(req.cookie, req.csrf_token, now) {
+            return json_err_into(out, 403, "安全校验失败，请刷新页面");
+        }
+        if st.changing_network() || st.ota_busy() {
+            return json_err_into(out, 409, "网关忙，请稍后重试");
+        }
+        crate::panel::web::submit(now, req.body, out)
+    } else {
+        crate::panel::web::get(now, req.path, out)
+    };
+    match result {
+        Ok(status) => HttpAction::Json {
+            status,
+            set_session_cookies: None,
+            clear_cookies: false,
+        },
+        Err(400) => json_err_into(out, 400, "参数无效"),
+        Err(404) => json_err_into(out, 404, "记录不存在或已过期"),
+        Err(409) => json_err_into(out, 409, "面板会话已变化或网关忙，请刷新后重新确认"),
+        Err(503) => json_err_into(out, 503, "面板未连接或通信不可用"),
+        Err(_) => json_err_into(out, 500, "设备状态超出响应容量"),
+    }
 }
 
 fn json_ok_into(body_out: &mut BodyBuffer) -> HttpAction {

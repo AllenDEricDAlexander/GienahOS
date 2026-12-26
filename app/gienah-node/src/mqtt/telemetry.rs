@@ -1,7 +1,7 @@
 //! JSON formats published by the device to the broker.
 use crate::{
     config::{BUILD_TIME, DEVICE_ID, FIRMWARE_TAG, FIRMWARE_VERSION, TARGET_MODEL},
-    diagnostics::collect_metrics,
+    diagnostics::{collect_metrics, JsonRssi},
     try_with_iot_state,
 };
 use core::fmt::Write;
@@ -36,12 +36,13 @@ pub fn build_device_status_json(
     let m = collect_metrics();
     let _ = write!(
         out,
-        "{{\"deviceId\":\"{}\",\"online\":{},\"bootId\":\"{}\",\"targetModel\":\"{}\",\
+        "{{\"deviceId\":\"{}\",\"online\":{},\"panelLink\":{},\"bootId\":\"{}\",\"targetModel\":\"{}\",\
          \"firmwareVersion\":\"{}\",\"firmwareTag\":\"{}\",\"buildTime\":\"{}\",\
          \"runtimeMode\":\"{}\",\"cpuFreqMHz\":{},\"freeHeap\":{},\
          \"ledState\":\"{}\",\"freeSketchSpace\":{},\"rssi\":{}}}",
         DEVICE_ID,
         if online { "true" } else { "false" },
+        cfg!(feature="panel-link"),
         boot_id,
         TARGET_MODEL,
         FIRMWARE_VERSION,
@@ -52,7 +53,7 @@ pub fn build_device_status_json(
         m.free_heap,
         led_state,
         m.free_ota_space,
-        rssi
+        JsonRssi(rssi)
     );
 }
 
@@ -169,8 +170,7 @@ pub fn build_diagnostics_json(out: &mut dyn Write, boot_id: &str, led_state: &st
     write_i32(out, last_ap_count);
     kv_u32(out, "pageVisits", page_visits);
     kv_u32(out, "uptimeMs", tick_count());
-    let _ = out.write_str(",\"rssi\":");
-    write_i32(out, effective_rssi as i32);
+    let _ = write!(out, ",\"rssi\":{}", JsonRssi(effective_rssi));
     kv_str(out, "ledState", led_state);
     kv_str(out, "resetReason", m.reset_reason);
     let _ = out.write_str("}");
@@ -253,7 +253,9 @@ fn write_scan(
     let _ = write!(
         item,
         "\",\"connectedRssi\":{},\"connectedChannel\":{},\"totalFound\":{},\"aps\":[",
-        station.rssi, station.channel, total_found
+        JsonRssi(station.rssi),
+        station.channel,
+        total_found
     );
     json_out
         .write_str(item.as_str())

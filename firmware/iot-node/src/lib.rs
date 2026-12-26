@@ -4,6 +4,8 @@
 
 mod runtime;
 
+#[cfg(feature = "panel-link")]
+pub use gienah_node::panel;
 pub use runtime::{init_iot_nonblocking, poll_iot_nonblocking, spawn_iot_suite};
 
 // Compatibility for board integrations, the virtual device and host tools.

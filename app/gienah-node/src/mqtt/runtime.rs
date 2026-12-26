@@ -60,6 +60,8 @@ const BIRTH_VISIT: u8 = 4;
 const BIRTH_EVENT: u8 = 8;
 
 struct ProductSession {
+    #[cfg(feature = "panel-link")]
+    panel: crate::panel::mqtt::Publisher,
     birth: u8,
     command_reply: u8,
     sync: u8,
@@ -74,6 +76,8 @@ struct ProductSession {
 impl ProductSession {
     const fn new() -> Self {
         Self {
+            #[cfg(feature = "panel-link")]
+            panel: crate::panel::mqtt::Publisher::new(),
             birth: 0,
             command_reply: 0,
             sync: 0,
@@ -226,6 +230,8 @@ impl ProductSession {
             self.sync &= !SYNC_DIAG;
             return Ok(());
         }
+        #[cfg(feature = "panel-link")]
+        self.panel.publish(now, p, writer)?;
         Ok(())
     }
 }
@@ -246,6 +252,10 @@ impl Application for ProductCallbacks<'_> {
     }
 
     fn disconnected(&mut self) {
+        #[cfg(feature = "panel-link")]
+        {
+            self.state.panel = crate::panel::mqtt::Publisher::new();
+        }
         self.state.birth = 0;
         self.state.command_reply = 0;
         self.state.sync = 0;
@@ -260,6 +270,10 @@ impl Application for ProductCallbacks<'_> {
 
     fn can_receive(&self) -> bool {
         self.state.command_reply == 0 && self.state.birth == 0
+    }
+
+    fn allow_retained(&self) -> bool {
+        false
     }
 
     fn received(&mut self, now: u32, topic: &str, payload: &[u8]) {
@@ -293,6 +307,8 @@ impl Application for ProductCallbacks<'_> {
     }
 
     fn published(&mut self, now: u32) {
+        #[cfg(feature = "panel-link")]
+        self.state.panel.published();
         if self.state.reboot_after_reply && self.state.command_reply == 0 {
             self.state.reboot_after_reply = false;
             self.state.pending_reboot = Some(now.wrapping_add(200));
@@ -315,6 +331,7 @@ impl MqttRuntime {
         }
     }
 
+    #[cfg_attr(all(feature = "panel-link", feature = "sdk-hosted"), inline(never))]
     pub fn poll(&mut self, now: u32, station: WifiStationStatus) {
         let _ = BUFFERS.try_with(|buf| self.step(now, station, buf));
     }

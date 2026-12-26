@@ -21,7 +21,7 @@ BODY_ASSETS = (
 )
 ASSETS = (HEAD_ASSET, *BODY_ASSETS)
 GZIP_HEADER = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff"
-FEATURES = {"mqtt", "ota"}
+FEATURES = {"mqtt", "ota", "panel-link"}
 DIRECTIVE = re.compile(r"<!--\s*@([^<>]+?)\s*-->|/\*\s*@([^*]+?)\s*\*/")
 
 
@@ -113,6 +113,11 @@ def generate(asset_dir: Path, enabled: set[str]) -> str:
     emit_asset(lines, HEAD_ASSET[1], HEAD_ASSET[2], deflate_head_prefix(head_raw))
     for filename, word_name, asset_name in BODY_ASSETS:
         body_raw = render((asset_dir / filename).read_bytes(), enabled)
+        if filename == "dashboard.html" and "panel-link" in enabled:
+            marker = b"<!-- PANEL_FRAGMENT -->"
+            if body_raw.count(marker) != 1:
+                raise ValueError("paired dashboard requires exactly one panel fragment")
+            body_raw = body_raw.replace(marker, (asset_dir / "panel.html").read_bytes())
         emit_asset(lines, word_name, asset_name, deflate_body_suffix(head_raw, body_raw))
     return "\n".join(lines)
 
@@ -123,8 +128,9 @@ def main() -> None:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--mqtt", action="store_true")
     parser.add_argument("--ota", action="store_true")
+    parser.add_argument("--panel-link", action="store_true")
     args = parser.parse_args()
-    features = {name for name in FEATURES if getattr(args, name)}
+    features = {name for name in FEATURES if getattr(args, name.replace("-", "_"))}
     result = generate(args.assets, features)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_bytes(result.encode("utf-8"))

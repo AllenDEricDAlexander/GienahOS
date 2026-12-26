@@ -6,6 +6,22 @@ use gienah_kernel::{config::MAX_TIMERS, context_switch_count, task_resource_stat
 use gienah_os_core::{device, power, timer, watchdog};
 use gienah_service::json::FixedStr;
 
+/// The UART uses a signed byte. Keep its "no radio" marker out of HTTP,
+/// MQTT and graphs, where a negative number is a real measurement.
+#[cfg(any(feature = "web", feature = "mqtt"))]
+pub(crate) struct JsonRssi(pub i8);
+
+#[cfg(any(feature = "web", feature = "mqtt"))]
+impl core::fmt::Display for JsonRssi {
+    fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if self.0 == i8::MIN {
+            out.write_str("null")
+        } else {
+            self.0.fmt(out)
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct HardwareMetrics {
     pub chip_id: u32,
@@ -58,8 +74,8 @@ pub fn collect_metrics() -> HardwareMetrics {
     })
     .unwrap_or((0, 0, 0));
 
-    let (chip_id, cpu_mhz, sketch_size, reset_reason, platform_heap) = device::with_sys_control(
-        |s| {
+    let (chip_id, cpu_mhz, sketch_size, reset_reason, platform_heap) =
+        device::with_sys_control(|s| {
             Ok((
                 s.chip_id(),
                 s.cpu_freq_mhz(),
@@ -67,9 +83,8 @@ pub fn collect_metrics() -> HardwareMetrics {
                 s.reset_reason(),
                 s.platform_heap(),
             ))
-        },
-    )
-    .unwrap_or((0, 0, 0, "Unknown", None));
+        })
+        .unwrap_or((0, 0, 0, "Unknown", None));
 
     let (
         heap_source,
@@ -118,6 +133,8 @@ pub fn collect_metrics() -> HardwareMetrics {
         cpu_mhz,
         runtime_mode: if cfg!(feature = "sdk-hosted") {
             "sdk"
+        } else if cfg!(feature = "panel-link") {
+            "rtos/qemu"
         } else {
             "rtos"
         },

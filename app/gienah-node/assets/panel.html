@@ -1,0 +1,732 @@
+<style>
+body:has(#panelConsole){background-color:#0c1522;background-image:radial-gradient(#31425866 .55px,transparent .7px),radial-gradient(ellipse 680px 480px at 8% 0%,#1a2840,transparent);background-size:19px 19px,100% 100%;background-repeat:repeat,no-repeat}
+body:has(#panelConsole):before,body:has(#panelConsole):after{content:none}
+.container:has(>#panelConsole){--dim:#aabbd2;--muted:#a1b4cc}
+.container:has(>#panelConsole)>.topbar .logo-mark{border-radius:7px;border-color:#50739a;background:#25466b;box-shadow:none}
+.container:has(>#panelConsole)>.footer,#gatewaySettings .help{color:#a6b9ce}
+#gatewaySettings input::placeholder,#panelLogText::placeholder{color:#95abc3;opacity:1}
+#gatewaySettings{margin-top:12px;color:var(--ink);scroll-margin-top:12px}
+#gatewaySettings summary{padding:16px;background:#121f31;cursor:pointer;font-size:15px;font-weight:650;border-radius:9px}
+#gatewaySettings summary span{margin-left:12px;color:var(--dim);font-weight:450;font-size:12px}
+#gatewaySettings summary:hover,#gatewayJump:hover{color:var(--green)}
+#gatewaySettings .mini,#gatewaySettings .card{border-radius:9px;background:#121f31;box-shadow:none;border:0;min-width:0;overflow-wrap:anywhere}
+#gatewaySettings .grid,#gatewaySettings .statusgrid{gap:12px;margin-top:12px}
+#gatewaySettings .stat-row{padding:11px 0}
+#gatewaySettings .val{text-align:right}
+#gatewaySettings .field input{min-width:0}
+#gatewaySettings .button:not(.secondary){background:#76e1ca;color:#0d2424;box-shadow:none}
+#gatewaySettings .card{padding:18px}
+@media(max-width:460px){
+.container:has(>#panelConsole)>.topbar .toplinks .pill{display:none}
+#gatewaySettings .two{grid-template-columns:minmax(0,1fr) 92px;gap:8px}
+#gatewaySettings .grid{grid-template-columns:minmax(0,1fr)}
+#gatewaySettings .stat-row{align-items:flex-start}
+#gatewaySettings summary{padding:13px}
+#gatewaySettings summary span{margin-left:6px;font-size:11px}
+}
+.container:has(>#panelConsole){padding-top:24px}.container:has(>#panelConsole)>.topbar{margin-bottom:18px}
+#panelConsole{--pc-bg:#121f31;--pc-card:#17283c;--pc-warn:#f3c477;--pc-blue:#9ac9ff;font-variant-numeric:tabular-nums;display:grid;gap:12px;min-width:0}
+#panelConsole h1,#panelConsole h2,#panelConsole h3,#panelConsole p{margin:0}
+#panelConsole h1{font-size:23px;letter-spacing:-.4px}#panelConsole h2{font-size:15px;font-weight:680}#panelConsole h3{font-size:13px}
+#panelConsole small,#panelConsole .pc-note{font-size:11px;color:var(--dim);line-height:1.5}
+#panelConsole .pc-heading,#panelConsole .pc-cardhead,#panelConsole .pc-actions,#panelConsole .pc-pagebar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+#panelConsole .pc-box{background:var(--pc-bg);border-radius:9px;padding:15px;min-width:0}
+#panelConsole>.pc-hero{background:transparent;padding:6px 0 0}
+#panelConsole .pc-cardhead{align-items:flex-start;margin-bottom:12px}
+#panelConsole .pc-cols{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.1fr);gap:12px;align-items:stretch}
+#panelConsole .pc-chain{display:grid;grid-template-columns:minmax(0,1fr) minmax(72px,.48fr) minmax(0,1fr) minmax(80px,.57fr) minmax(0,1fr);gap:7px;align-items:stretch}
+#panelConsole .pc-node{display:flex;align-items:center;gap:9px;background:var(--pc-card);border-radius:6px;padding:10px;min-width:0}
+#panelConsole .pc-node-icon{height:31px;width:31px;display:grid;place-items:center;background:#213c58;border-radius:5px;font-size:11px;font-weight:650;color:var(--pc-blue);flex:0 0 auto}
+#panelConsole .pc-node>div{display:grid;gap:4px;min-width:0}
+#panelConsole .pc-node b{font-size:13px;overflow-wrap:anywhere}#panelConsole .pc-node small{overflow-wrap:anywhere}
+#panelConsole .pc-hop{color:var(--dim);display:grid;align-content:center;gap:4px;text-align:center;font-size:11px}
+#panelConsole .pc-wire{height:1px;background:currentColor;position:relative;margin:3px 0}
+#panelConsole .pc-wire:after{content:"↔";position:absolute;left:50%;top:0;transform:translate(-50%,-50%);padding:0 4px;background:var(--pc-bg);line-height:1;font-size:14px}
+#panelConsole .pc-tone{font-size:11px;font-weight:550;color:var(--dim)}
+#panelConsole [data-tone="good"]{color:var(--green)}#panelConsole [data-tone="warn"]{color:var(--pc-warn)}#panelConsole [data-tone="bad"]{color:var(--danger)}
+#panelConsole .pc-metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:7px;margin-top:11px}
+#panelConsole .pc-metrics>div{border-top:1px solid var(--line);padding:12px 7px 4px;min-width:0;display:grid;gap:6px}
+#panelConsole>.pc-box:has(#panelDetails){background:transparent;border-top:1px solid var(--line);border-radius:0;padding-inline:0}
+#panelConsole>#panelEventSection{border-top:1px solid var(--line);border-radius:0;padding-inline:0;background:transparent}
+#panelConsole .pc-events td small{display:block}
+#panelConsole .pc-metrics span{font-size:11px;color:var(--dim)}#panelConsole .pc-metrics strong{font-size:23px;font-weight:560;line-height:1.1;letter-spacing:-.3px;overflow-wrap:anywhere}
+#panelConsole button:focus-visible,#panelConsole input:focus-visible,#panelConsole select:focus-visible{outline:2px solid var(--pc-blue);outline-offset:2px}
+#panelConsole button:disabled,#panelConsole input:disabled{opacity:.55;cursor:not-allowed}
+#panelConsole .pc-btn{border:1px solid #3a5877;border-radius:6px;padding:8px 12px;min-height:35px;color:#e8f4ff;background:#1e354e;font-size:12px;font-weight:600;white-space:nowrap}
+#panelConsole .pc-btn.primary{background:#2e70b4;border-color:#5295d7;color:white}
+#panelConsole .pc-btn:hover:not(:disabled){border-color:var(--pc-blue)}
+#panelConsole .pc-link{border:0;background:none;color:var(--pc-blue);padding:1px;font-size:12px;cursor:pointer;text-align:left;overflow-wrap:anywhere}
+#panelConsole .pc-link:hover{text-decoration:underline}
+#panelConsole .pc-readback{display:flex;align-items:center;gap:13px;padding:10px;background:#0f1c2d;border-radius:6px}
+#panelConsole .pc-matrix{display:grid;grid-template-columns:repeat(5,1fr);gap:3px;width:62px;flex:none}
+#panelConsole .pc-matrix i{aspect-ratio:1;background:#37516d;border-radius:2px}
+#panelConsole .pc-matrix i:nth-child(odd){background:var(--green);opacity:.18}
+#panelConsole .pc-current{display:grid;gap:5px;min-width:0}
+#panelConsole .pc-current strong{font-size:28px;font-weight:620;line-height:1.1}
+#panelConsole .pc-target,#panelConsole .pc-rangeends{display:flex;align-items:center;justify-content:space-between;color:var(--dim);font-size:12px}
+#panelConsole .pc-target{margin-top:13px}#panelConsole .pc-target output{color:var(--pc-blue);font-size:18px;font-weight:600}
+#panelBrightness{width:100%;height:30px;margin:6px 0 0;accent-color:var(--pc-blue);cursor:pointer}
+#panelConsole .pc-actions{margin-top:10px;flex-wrap:nowrap}
+#panelConsole .pc-feedback{border-top:1px solid var(--line);margin-top:12px;padding-top:11px;display:grid;gap:6px;min-width:0}
+#panelConsole .pc-feedbackhead{display:flex;justify-content:space-between;align-items:center;gap:8px}
+#panelConsole .pc-cmdid{font-family:ui-monospace,monospace;font-size:11px;overflow-wrap:anywhere}
+#panelConsole .pc-cmdvalues{display:flex;gap:6px 14px;flex-wrap:wrap;font-size:12px;color:var(--dim)}
+#panelConsole .pc-cmdvalues b{font-weight:600;color:var(--ink)}
+#panelConsole .pc-progress{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin:3px 0 0;padding:0;list-style:none}
+#panelConsole .pc-progress li{color:var(--dim);font-size:11px}
+#panelConsole .pc-progress li:before{content:"";display:block;height:3px;background:#35475f;border-radius:1px;margin-bottom:5px}
+#panelConsole .pc-progress li[data-state="sent"]:before{background:var(--pc-blue)}
+#panelConsole .pc-progress li[data-state="confirmed"]:before{background:var(--green)}
+#panelConsole .pc-progress li[data-state="unknown"]:before,#panelConsole .pc-progress li[data-state="pending"]:before{background:var(--pc-warn)}
+#panelConsole .pc-progress li[data-state="pending"]:before{animation:pcPulse 1.2s ease-in-out infinite alternate}
+@keyframes pcPulse{from{opacity:.45}to{opacity:1}}
+#panelConsole .pc-axes{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+#panelConsole .pc-axisvalues{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px;margin-top:8px}
+#panelConsole .pc-axisvalues>div{display:grid;gap:4px;min-width:0;color:var(--dim);font-size:11px}
+#panelConsole .pc-axisvalues b{font-size:13px;color:var(--ink);overflow-wrap:anywhere}
+#panelConsole .pc-pairs{margin:11px 0 0}
+#panelConsole .pc-pairs>div{display:flex;justify-content:space-between;gap:8px;border-top:1px solid var(--line);padding:8px 0;font-size:12px}
+#panelConsole .pc-pairs>div:last-child{padding-bottom:0}#panelConsole .pc-pairs dt{color:var(--dim)}
+#panelConsole .pc-pairs dd{margin:0;text-align:right;overflow-wrap:anywhere;max-width:65%}
+#panelConsole .pc-warning{margin-top:10px;padding:8px 10px;border-radius:5px;background:#2b2934;color:var(--pc-warn);font-size:12px;line-height:1.4}
+#panelConsole [hidden]{display:none!important}
+#panelConsole .pc-memory{height:6px;background:#30445b;border-radius:2px;overflow:hidden;margin-top:9px}
+#panelConsole .pc-memory span{display:block;background:var(--pc-blue);height:100%;width:0;transition:width .15s}
+#panelConsole .pc-lamps{display:inline-flex;gap:3px}
+#panelConsole .pc-lamps i{width:8px;height:8px;background:#38516b;border-radius:2px}
+#panelConsole .pc-lamps i[data-on="true"]{background:var(--green)}
+#panelConsole summary{cursor:pointer;color:var(--pc-blue);font-size:12px;padding:10px 0 0;margin-top:10px;border-top:1px solid var(--line)}
+#panelConsole table{border-collapse:collapse;width:100%;font-size:12px}
+#panelConsole th,#panelConsole td{padding:8px 6px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top;white-space:nowrap}
+#panelConsole th{font-size:11px;color:var(--dim);font-weight:550}#panelConsole tr:last-child td{border-bottom:0}
+#panelConsole .pc-scroll{overflow-x:auto;min-width:0;max-width:100%}
+#panelConsole .pc-filter{display:grid;grid-template-columns:1fr 1fr minmax(0,2fr) auto;align-items:end;gap:8px;margin:12px 0}
+#panelConsole .pc-filter label{display:grid;gap:5px;color:var(--dim);font-size:11px;min-width:0}
+#panelConsole .pc-filter input,#panelConsole .pc-filter select{background:#0f1d2e;border:1px solid #3b506b;border-radius:6px;height:34px;color:var(--ink);padding:5px 7px;font:inherit;width:100%;min-width:0}
+#panelConsole .pc-events tr .pc-cmdid{white-space:normal;min-width:100px;max-width:230px;word-break:break-all}
+#panelConsole .pc-pagebar{margin-top:10px;font-size:11px;color:var(--dim)}
+#panelConsole .pc-pagebar>div{display:flex;gap:5px}
+#panelConsole .pc-eventdetail{font-size:11px;color:var(--dim);margin-top:10px;overflow-wrap:anywhere}
+@media(min-width:761px){
+#panelConsole .pc-chain{background:var(--pc-bg);border-radius:9px;padding:2px 5px}
+#panelConsole .pc-node{background:transparent}
+}
+@media(max-width:760px){
+.container:has(>#panelConsole){padding:15px 11px 35px}
+.container:has(>#panelConsole)>.topbar{margin-bottom:15px;gap:7px;flex-wrap:wrap}
+.container:has(>#panelConsole)>.topbar .logo{gap:7px;white-space:nowrap}
+.container:has(>#panelConsole)>.topbar .logo .muted{display:none}
+.container:has(>#panelConsole)>.topbar .logo-mark{width:31px;height:31px;border-radius:7px;font-size:17px}
+.container:has(>#panelConsole)>.topbar .toplinks{gap:6px;white-space:nowrap}
+.container:has(>#panelConsole)>.topbar .toplinks .pill{font-size:11px;padding:5px 7px}
+.container:has(>#panelConsole)>.topbar .toplinks button{font-size:12px;padding:7px 8px}
+#gatewaySettings>.statusgrid{grid-template-columns:minmax(0,.8fr) minmax(0,1.4fr) minmax(0,.9fr)}
+#gatewaySettings>.statusgrid .mini{padding:9px}
+#gatewaySettings>.statusgrid .num{font-size:14px}
+#panelConsole .pc-cols{grid-template-columns:1fr;gap:10px}#panelConsole .pc-box{padding:12px}
+#panelConsole .pc-metrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+#panelConsole h1{font-size:19px}#panelConsole .pc-metrics>div{padding:9px}#panelConsole .pc-metrics strong{font-size:21px}
+#panelConsole .pc-chain{grid-template-columns:1fr;gap:3px;align-items:center}
+#panelConsole .pc-node{padding:7px 9px}#panelConsole .pc-node>div{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:2px 8px;flex:1}
+#panelConsole .pc-node small{grid-column:1}#panelConsole .pc-node .pc-tone{grid-column:2;grid-row:1/3;text-align:right}
+#panelConsole .pc-hop{grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:8px;padding:3px 6px;text-align:left}
+#panelConsole .pc-hop span:last-child{text-align:right}
+#panelConsole .pc-filter{grid-template-columns:1fr 1fr}
+#panelConsole .pc-filter input,#panelConsole .pc-filter select{font-size:16px;height:37px}
+#panelConsole .pc-axisvalues b{font-size:12px}
+#gatewaySettings input,#gatewaySettings select{font-size:16px}
+#panelConsole .pc-metrics>div{padding:7px 4px 4px;gap:4px}
+#panelConsole .pc-chain .pc-node{padding:5px 7px}
+#panelConsole .pc-hero .pc-metrics small{display:none}
+#panelConsole .pc-hero .pc-cardhead>div>small{display:none}
+#panelConsole .pc-cardhead{margin-bottom:9px}
+#panelConsole .pc-readback{padding:8px}
+#panelConsole .pc-current{gap:2px}
+#panelConsole .pc-matrix{width:52px}
+#panelConsole .pc-btn{min-height:39px}#panelConsole #panelApply{min-height:44px}
+#panelConsole .pc-target{margin-top:9px}
+#panelConsole .pc-actions{margin-top:6px}
+#panelConsole .pc-events thead{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+#panelConsole .pc-events,#panelConsole .pc-events tbody{display:block}
+#panelConsole .pc-events tr{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:6px 10px;padding:10px 0;border-bottom:1px solid var(--line)}
+#panelConsole .pc-events td{border:0;padding:0;white-space:normal;overflow-wrap:anywhere}
+#panelConsole .pc-events td:first-child{color:var(--dim);font-size:11px}
+#panelConsole .pc-events td:nth-child(4){grid-column:1;grid-row:2}
+#panelConsole .pc-events td:nth-child(4) small{display:inline;margin-left:5px}
+#panelConsole .pc-events td:nth-child(5){grid-column:2/4;grid-row:2;text-align:right}
+#panelConsole .pc-events td:nth-child(5):before{content:"序号 / 值　";color:var(--dim);font-size:11px}
+#panelConsole .pc-events tr .pc-cmdid{grid-column:1/3;max-width:100%}
+#panelConsole .pc-events td:last-child{justify-self:end}
+#panelConsole .pc-events td[colspan]{grid-column:1/-1;justify-self:start}
+#panelConsole .pc-events .pc-link{min-height:32px;padding:3px 8px;background:var(--pc-card);border-radius:4px}
+}
+@media(prefers-reduced-motion:reduce){#panelConsole *,#panelConsole *:before{animation:none!important;transition:none!important}}
+</style>
+<section id="panelConsole" aria-label="STM32 双板网关">
+<div class="pc-heading"><div><h1>面板网关</h1><small id="panelGatewayLabel">Gienah Node · ESP8266</small></div><button class="pc-btn" id="panelRefresh" type="button">刷新双板状态</button></div>
+<section class="pc-box pc-hero">
+<div class="pc-cardhead"><div><h2>实时通信链路</h2><small>UART 115200 8N1 · MQTT 3.1.1</small></div><span class="pc-tone" id="panelFresh">等待采样</span></div>
+<div class="pc-chain">
+<div class="pc-node"><span class="pc-node-icon" aria-hidden="true">STM</span><div><b>STM32 面板</b><small>F103ZET6</small><span class="pc-tone" id="panelNode">等待连接</span></div></div>
+<div class="pc-hop" id="panelUartHop"><span>UART</span><i class="pc-wire" aria-hidden="true"></i><span id="panelUart">未知</span></div>
+<div class="pc-node"><span class="pc-node-icon" aria-hidden="true">ESP</span><div><b>ESP8266 网关</b><small id="panelGatewayIp">—</small><span class="pc-tone" id="panelGateway">等待同步</span></div></div>
+<div class="pc-hop" id="panelMqttHop"><span id="panelWifi">Wi-Fi 未知</span><i class="pc-wire" aria-hidden="true"></i><span id="panelMqtt">MQTT 未知</span></div>
+<div class="pc-node"><span class="pc-node-icon" aria-hidden="true">MQ</span><div><b>Gienah Server</b><small id="panelBroker">等待配置</small><span class="pc-tone" id="panelServer">状态未知</span></div></div>
+</div>
+<div class="pc-metrics">
+<div><span>MCU 温度</span><strong id="panelMcu">—</strong><small>芯片内置温度</small></div>
+<div><span>MPU6050 温度</span><strong id="panelMpu">—</strong><small>传感器温度</small></div>
+<div><span>相对光照</span><strong id="panelLight">—</strong><small id="panelSampleLabel">等待采样</small></div>
+<div><span>UART 往返时间</span><strong id="panelRtt">—</strong><small id="panelErrors">等待诊断</small></div>
+</div>
+<p class="pc-warning" id="panelWarning" role="status" hidden></p>
+</section>
+<div class="pc-cols">
+<section class="pc-box">
+<div class="pc-cardhead"><h2>点阵亮度控制</h2><small>以 STM32 回报为准</small></div>
+<div class="pc-readback">
+<div class="pc-matrix" id="panelMatrix" aria-hidden="true"></div>
+<div class="pc-current"><small id="panelReadingLabel">等待面板采样</small><strong id="panelReading">—</strong><small id="panelReadingTime">—</small></div></div>
+<label class="pc-target" for="panelBrightness">目标亮度 <output id="panelTarget" for="panelBrightness">—</output></label>
+<input type="range" min="0" max="100" step="1" id="panelBrightness" value="0" disabled>
+<div class="pc-rangeends"><span>0%</span><span>100%</span></div>
+<div class="pc-actions"><span class="pc-note" id="panelActionHint">等待有效 UART 连接</span><button class="pc-btn primary" type="button" id="panelApply" disabled>应用亮度</button></div>
+<div class="pc-feedback" aria-live="polite">
+<div class="pc-feedbackhead"><h3 id="panelCommandTitle">最近命令</h3><span id="panelCommandStatus" class="pc-tone">暂无</span></div>
+<div class="pc-cmdvalues"><span>来源 <b id="panelCommandSource">—</b></span><span>目标 <b id="panelCommandTarget">—</b></span><span>回执 <b id="panelCommandActual">—</b></span></div>
+<button class="pc-link pc-cmdid" type="button" id="panelTrace" hidden title="在通信日志中筛选此命令"></button>
+<p class="pc-note" id="panelCommandMessage"></p>
+<ol class="pc-progress" id="panelProgress" aria-label="调光命令进度"><li>接收请求</li><li>UART 已发</li><li>面板回执</li></ol>
+</div>
+</section>
+<section class="pc-box">
+<div class="pc-cardhead"><h2>面板采样及运行资源</h2><span id="panelWatchdog" class="pc-tone">看门狗未知</span></div>
+<div class="pc-axes"><div><small>三轴加速度 · g</small><div class="pc-axisvalues"><div>X<b id="panelAx">—</b></div><div>Y<b id="panelAy">—</b></div><div>Z<b id="panelAz">—</b></div></div></div><div><small>三轴角速度 · °/s</small><div class="pc-axisvalues"><div>X<b id="panelGx">—</b></div><div>Y<b id="panelGy">—</b></div><div>Z<b id="panelGz">—</b></div></div></div></div>
+<dl class="pc-pairs">
+<div><dt>动态堆已用 / 总量</dt><dd id="panelHeap">—</dd></div>
+<div><dt>任务数 / 运行时间</dt><dd id="panelTasks">—</dd></div>
+<div><dt>八灯状态</dt><dd id="panelLamps" class="pc-lamps"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></dd></div>
+<div><dt>灯效 / 蜂鸣器 / 旋钮联动</dt><dd id="panelPeripherals">—</dd></div>
+<div><dt>面板 Boot ID / 会话</dt><dd id="panelIdentity">—</dd></div>
+</dl>
+<div class="pc-memory" role="meter" aria-label="面板动态堆使用量" aria-valuemin="0" aria-valuemax="100" id="panelMemory"><span></span></div>
+<details><summary>ESP8266 网关资源</summary>
+<dl class="pc-pairs"><div><dt>CPU / 运行架构</dt><dd id="panelCpu">—</dd></div><div><dt>网关可用堆 / 最大连续块</dt><dd id="panelGatewayHeap">—</dd></div><div><dt>Wi-Fi STA RSSI</dt><dd id="panelRssi">—</dd></div><div><dt>网关 Boot ID / 运行时间</dt><dd id="panelGatewayBoot">—</dd></div></dl></details>
+</section>
+</div>
+<section class="pc-box">
+<div class="pc-cardhead"><div><h2>UART 通信诊断</h2><small id="panelLinkAge">等待读取</small></div><span class="pc-tone" id="panelLogDrops">事件丢弃 —</span></div>
+<div class="pc-metrics">
+<div><span>RX / TX 帧</span><strong id="panelFrames">—</strong></div>
+<div><span>RX / TX 吞吐 · B/s</span><strong id="panelRate">—</strong></div>
+<div><span>CRC / 格式错</span><strong id="panelCrc">—</strong></div>
+<div><span>重试 / 超时</span><strong id="panelRetries">—</strong></div>
+</div>
+<details id="panelDetails"><summary>查看两端独立计数及会话</summary>
+<div class="pc-scroll" tabindex="0" aria-label="两端通信计数表"><table><thead><tr><th>指标</th><th>ESP8266</th><th>STM32</th></tr></thead><tbody id="panelCounters"></tbody></table></div>
+<dl class="pc-pairs"><div><dt>网关串口累计 RX / TX</dt><dd id="panelLinkBytes">—</dd></div><div><dt>接收队列峰值 / 掉线次数</dt><dd id="panelQueue">—</dd></div><div><dt>往返时间峰值</dt><dd id="panelRttMax">—</dd></div></dl>
+</details>
+</section>
+<section class="pc-box" id="panelEventSection">
+<div class="pc-cardhead"><div><h2>通信事件</h2><small>按网关事件序号倒序 · 每页最多 3 条</small></div><button class="pc-btn" type="button" id="panelEventRefresh">最新事件</button></div>
+<div class="pc-filter"><label>来源<select id="panelLogSource" aria-label="事件来源"><option value="">全部</option><option value="gateway">ESP8266</option><option value="panel">STM32</option></select></label><label>级别<select id="panelLogLevel" aria-label="事件级别"><option value="">全部</option><option value="WARN">WARN</option><option value="ERROR">ERROR</option><option value="INFO">INFO</option></select></label><label>事件类型 / 命令 ID<input type="search" id="panelLogText" maxlength="48" placeholder="匹配当前页" aria-label="筛选事件"></label><button class="pc-btn" id="panelLogReset" type="button">重置筛选</button></div>
+<p class="pc-note" id="panelLogHint">等待获取事件 · 筛选作用于当前页</p>
+<div class="pc-scroll" tabindex="0" aria-label="通信事件表，可横向滚动"><table class="pc-events"><thead><tr><th>网关 Tick</th><th>级别</th><th>端点 / 方向</th><th>事件</th><th>序号 / 值</th><th>命令 ID</th><th>详情</th></tr></thead><tbody id="panelEvents"><tr><td colspan="7">等待获取通信日志</td></tr></tbody></table></div>
+<div class="pc-eventdetail" id="panelEventDetail" hidden></div>
+<div class="pc-pagebar"><span id="panelEventPage">第 1 页 · 当前页筛选</span><div><button class="pc-btn" type="button" id="panelPrev" disabled>上一页</button><button class="pc-btn" type="button" id="panelNext" disabled>下一页</button></div></div>
+</section>
+</section>
+<script>
+(() => {
+'use strict';
+const el = id => document.getElementById('panel' + id);
+const now = () => performance.now();
+const number = value => typeof value === 'number' && Number.isFinite(value);
+const fmt = value => number(value) ? value.toLocaleString() : '—';
+const percent = value => number(value) ? value + '%' : '—';
+const kib = value => number(value) ? (value / 1024).toFixed(1) + ' KiB' : '—';
+const hex = value => number(value) && value !== 0 ? '0x' + value.toString(16).toUpperCase().padStart(8,'0') : '—';
+const temp = value => number(value) ? (value / 100).toFixed(2) + ' °C' : '—';
+const fmtAge = ms => !number(ms) ? '—' : ms < 1000 ? '刚刚' : Math.floor(ms / 1000) + ' 秒前';
+const fmtTick = value => !number(value) ? '—' : Math.floor(value / 3600000) + 'h ' + Math.floor(value / 60000 % 60) + 'm ' + Math.floor(value / 1000 % 60) + 's';
+const text = (node, value) => { const v = String(value ?? '—'); if (node.textContent !== v) node.textContent = v; };
+const put = (id, value) => text(el(id), value);
+const tone = (id, value, type = '') => { put(id,value); el(id).dataset.tone = type; };
+const validValue = value => Number.isInteger(value) && value >= 0 && value <= 100;
+const pending = command => !!command && (command.status === 'PENDING' || command.status === 'SENT');
+const knownStatuses = ['PENDING','SENT','APPLIED','REJECTED','UNKNOWN','BUSY','OFFLINE','CONFLICT','EXPIRED'];
+const validId = id => typeof id === 'string' && /^[A-Za-z0-9_-]{1,39}$/.test(id);
+const validCommand = c => c && validId(c.commandId) && knownStatuses.includes(c.status) &&
+  validValue(c.requestedValue) && (c.status !== 'APPLIED' || c.actualValue === c.requestedValue);
+const state = {
+  gateway:null, gatewayAt:null, panel:null, panelAt:null, panelError:'',
+  sample:null, sampleAt:null, sampleClock:null, sampleSession:null,
+  metrics:null, metricsAt:null, metricsError:'', rates:null, record:null,
+  tracked:null, queued:null, sending:false, draft:false, failure:'', cooldown:0,
+  items:[], eventDrops:null, nextBefore:null, cursors:[null], eventsError:'',
+  eventAt:null, eventsBusy:false, eventRequest:null, traceId:null,
+  due:{status:0,panel:0,link:0,events:0,command:0},
+  working:false,timer:null,halted:false,started:false
+};
+const counterFields = [
+  ['发送帧','txFrames','txFrames'],['接收帧','rxFrames','rxFrames'],
+  ['CRC 错误','crcErrors','crcErrors'],['格式错','formatErrors','formatErrors'],
+  ['接收溢出','rxOverflow','rxOverflow'],['旧帧拒绝','stale','stale'],
+  ['命令重试','retries',null],['命令超时','timeouts',null],
+  ['重复命令',null,'duplicates'],['应用命令',null,'applied']
+];
+function uptimeSince(start){return start == null ? null : Math.max(0,now() - start);}
+function identity(source){return source ? [source.gatewayBoot,source.panelBoot,source.session].join('/') : '';}
+function transportBusy(){
+  return (typeof otaUploading !== 'undefined' && otaUploading) ||
+    (typeof otaWatchingReboot !== 'undefined' && otaWatchingReboot) ||
+    ['otaUploadBtn','otaPullBtn','wifiSaveBtn','saveBtn','scanBtn'].some(id => document.getElementById(id)?.disabled);
+}
+function otaActive(){
+  const g = state.gateway;
+  return !!g?.otaEnabled && !!g.otaStatus && !['IDLE','FAILED','SUCCESS'].includes(g.otaStatus);
+}
+function fresh(){
+  return !state.panelError && state.panel?.online === true && state.panelAt != null &&
+    [state.panel.gatewayBoot,state.panel.panelBoot,state.panel.session].every(n=>Number.isInteger(n) && n>0) &&
+    now() - state.panelAt <= 4000 && state.sampleAt != null && now() - state.sampleAt <= 4000 &&
+    state.sampleSession === identity(state.panel) && validValue(state.sample?.brightness);
+}
+function canSend(){
+  return fresh() && !state.panel.busy && !state.tracked && !state.sending && !state.queued &&
+    now() >= state.cooldown && !transportBusy() && !otaActive() && !state.halted;
+}
+window.gienahPanelStatus = value => {
+  if (!value || typeof value !== 'object') return;
+  if (!state.gateway) {
+    // The emulated Ethernet interface has neither a scan engine nor a
+    // station to configure. Keep the real board’s Wi-Fi form independent.
+    const wired = value.networkType==='qemu-ethernet' || value.runtimeMode==='rtos/qemu';
+    const wifiSettings = document.getElementById('wifiForm')?.closest('section');
+    if (wifiSettings) wifiSettings.hidden = wired;
+    if (wired) {
+      const summary = document.querySelector('#gatewaySettings summary span');
+      if (summary) text(summary,'MQTT · 固件与设备信息');
+    }
+  }
+  state.gateway = value;
+  state.gatewayAt = now();
+  if (state.started) render();
+};
+function renderGateway() {
+  const g = state.gateway;
+  const known = g && uptimeSince(state.gatewayAt) <= 12000;
+  const reachable = state.panelAt != null && !state.panelError && uptimeSince(state.panelAt) <= 4000;
+  put('GatewayLabel',g?.deviceId ? g.deviceId + ' · ESP8266' : 'Gienah Node · ESP8266');
+  put('GatewayIp',known && g.ip && g.ip !== '0.0.0.0' ? g.ip : '本地连接');
+  tone('Gateway',reachable ? '本地接口可达' : '状态未知',reachable ? 'good' : 'warn');
+  const wired = known && (g.networkType==='qemu-ethernet' || g.runtimeMode==='rtos/qemu');
+  put('Wifi',!known ? '网络未知' : wired ? 'QEMU 有线网络' : g.wifiConnected ? 'Wi-Fi 已连接' : 'STA 未连接');
+  put('Mqtt',!known ? 'MQTT 未知' : !g.mqttEnabled ? 'MQTT 未启用' : g.mqttConnected ? 'MQTT 已连接' : 'MQTT 未连接');
+  const online = known && g.mqttEnabled && g.mqttConnected;
+  el('MqttHop').dataset.tone = online ? 'good' : known && g.mqttEnabled ? 'warn' : '';
+  tone('Server',online ? 'MQTT 会话可达' : known && g.mqttEnabled ? '暂不可达' : '状态未知',online ? 'good' : known && g.mqttEnabled ? 'warn' : '');
+  put('Broker',known && g.mqttHost ? g.mqttHost + ':' + g.mqttPort : 'Broker 未知');
+  put('Rssi',wired ? '不适用（仿真有线）' : known && g.wifiConnected && number(g.rssi) ? g.rssi + ' dBm' : '—');
+  put('Cpu',g ? [number(g.cpuFreqMHz) ? g.cpuFreqMHz + ' MHz' : '—',g.runtimeMode || '—'].join(' / ') : '—');
+  put('GatewayHeap',g ? kib(g.freeHeap) + ' / ' + kib(g.maxFreeBlockSize) : '—');
+  put('GatewayBoot',g ? (g.bootId || '—') + ' / ' + fmtTick(g.uptimeMs) : '—');
+}
+function renderSample(isLive){
+  const s = state.sample, p = state.panel;
+  const age = uptimeSince(state.sampleAt);
+  const online = !state.panelError && state.panelAt != null && uptimeSince(state.panelAt) <= 4000;
+  const uartTone = isLive ? 'good' : online && p?.online === false ? 'bad' : 'warn';
+  tone('Node',isLive ? '采样在线' : online && p?.online === false ? '面板未连接' : '状态未知',uartTone);
+  put('Uart',isLive ? '双向通信正常' : online && p?.online === false ? 'UART 失联' : '同步未知');
+  el('UartHop').dataset.tone = uartTone;
+  const fromPrior = !!s && state.sampleSession !== identity(p);
+  tone('Fresh',isLive ? '采样 ' + fmtAge(age) : s ? (fromPrior ? '上次会话 · ' : '末次采样 · ') + fmtAge(age) : '等待采样',isLive ? 'good' : 'warn');
+  put('Mcu',temp(s?.mcuCentiC)); put('Mpu',temp(s?.mpuCentiC));
+  put('Light',percent(s?.lightPct)); put('SampleLabel',isLive ? '当前采样' : s ? '末次采样' : '暂无数据');
+  put('ReadingLabel',isLive ? '最近采样亮度' : s ? '末次采样亮度' : '等待面板采样');
+  put('Reading',percent(s?.brightness));
+  put('ReadingTime',state.sampleClock == null ? '—' : new Date(state.sampleClock).toLocaleTimeString('zh-CN',{hour12:false}));
+  const opacity = .18 + (s?.brightness ?? 0) / 125;
+  el('Matrix').style.opacity = String(isLive ? 1 : .6);
+  el('Matrix').querySelectorAll('i:nth-child(odd)').forEach(node => {node.style.opacity = String(opacity);});
+  [['accelMg',['Ax','Ay','Az'],3],['gyroMdps',['Gx','Gy','Gz'],2]].forEach(([key,ids,digits]) => {
+    ids.forEach((id,i) => put(id,number(s?.[key]?.[i]) ? (s[key][i] / 1000).toFixed(digits) : '—'));
+  });
+  tone('Watchdog',s ? '看门狗' + (s.watchdog ? '正常' : '异常') + (isLive ? '' : '（末次）') : '看门狗未知',s ? !isLive ? 'warn' : s.watchdog ? 'good' : 'bad' : '');
+  put('Heap',s ? kib(s.heapUsed) + ' / ' + kib(s.heapTotal) : '—');
+  put('Tasks',s ? fmt(s.tasks) + ' / ' + fmtTick(s.tickMs) : '—');
+  put('Peripherals',s ? (['关闭','常亮','流水','呼吸','图案'][s.mode] ?? '未知') + ' / ' + (s.buzzer ? '响铃' : '静音') + ' / ' + (s.knob ? '联动' : '手动') : '—');
+  put('Identity',p ? hex(p.panelBoot) + ' / ' + (p.session || '—') : '—');
+  el('Lamps').querySelectorAll('i').forEach((node,i) => node.dataset.on = String(!!s && !!(s.lights & (1 << i))));
+  el('Lamps').setAttribute('aria-label',s ? s.lights.toString(2).padStart(8,'0') : '未知');
+  if (s && s.heapTotal > 0) {
+    const pct = Math.max(0,Math.min(100,Math.round(s.heapUsed / s.heapTotal * 100)));
+    el('Memory').firstElementChild.style.width = pct + '%';
+    el('Memory').setAttribute('aria-valuenow',String(pct));
+  } else {
+    el('Memory').firstElementChild.style.width = '0';
+    el('Memory').removeAttribute('aria-valuenow');
+  }
+}
+const labels = {PENDING:'等待网关',SENT:'等待面板回执',APPLIED:'已应用',REJECTED:'面板拒绝',UNKNOWN:'结果未确认',BUSY:'设备忙',OFFLINE:'链路离线',CONFLICT:'会话冲突',EXPIRED:'请求过期'};
+function renderCommand(isLive){
+  const s = state.sample, c = state.record;
+  const inFlight = !!state.queued || state.sending;
+  const disabled = !canSend();
+  const slider = el('Brightness');
+  if (!state.draft && !inFlight && !state.tracked && s) slider.value = String(s.brightness);
+  put('Target',s ? percent(Number(slider.value)) : '—');
+  slider.disabled = disabled;
+  const btn = el('Apply');
+  btn.disabled = disabled;
+  text(btn,inFlight ? '提交中…' : state.panel?.busy || state.tracked ? '等待回执' : '应用亮度');
+  put('ActionHint',transportBusy() || otaActive() ? '网关正在维护，暂停控制' : !isLive ? 'UART 未就绪，暂停控制' : state.tracked || state.panel?.busy ? '等待在途命令' : now() < state.cooldown ? '等待核对提交结果' : '以面板回执确认执行');
+  const oldSession = c && state.recordSession && state.panel && state.recordSession !== identity(state.panel);
+  put('CommandTitle',inFlight || pending(c) ? '当前命令' : oldSession ? '上次会话命令' : '最近命令');
+  const status = inFlight ? 'PENDING' : c?.status;
+  tone('CommandStatus',inFlight ? '提交请求中' : labels[status] ?? '暂无',
+    status === 'APPLIED' ? 'good' : pending({status}) || status === 'UNKNOWN' ? 'warn' : status ? 'bad' : '');
+  put('CommandSource',inFlight ? '本地 Web' : c?.source === 'server' ? 'Server' : c ? '本地 Web' : '—');
+  put('CommandTarget',percent(inFlight ? state.queued?.value ?? Number(slider.value) : c?.requestedValue));
+  put('CommandActual',inFlight ? '—' : percent(c?.actualValue));
+  const trace = el('Trace');
+  trace.hidden = inFlight || !validId(c?.commandId);
+  text(trace,c?.commandId ?? '');
+  const matches = c?.status === 'UNKNOWN' && s?.brightness === c.requestedValue && isLive && state.recordSession === state.sampleSession;
+  const changed = !inFlight && c?.status === 'APPLIED' && isLive && s.brightness !== c.actualValue;
+  put('CommandMessage',state.failure || (matches ? '当前读数与目标一致，原回执仍未确认。' : changed ? '当前采样与这条回执不同，请以面板最新采样为准。' : ''));
+  const progress = el('Progress').children;
+  const phase = status === 'APPLIED' ? 3 : inFlight ? 0 : status === 'SENT' ? 2 : c?.seq > 0 && status !== 'PENDING' ? 2 : c ? 1 : 0;
+  Array.from(progress).forEach((node,i) => {
+    node.dataset.state = status === 'APPLIED' ? 'confirmed' : i < phase ? 'sent' :
+      i === phase && (inFlight || pending(c)) ? 'pending' : i === phase && c && status !== 'APPLIED' ? 'unknown' : '';
+  });
+}
+function renderMetrics(isLive){
+  const m = state.metrics, lag = uptimeSince(state.metricsAt);
+  const metricLive = !state.metricsError && lag != null && lag <= 10000;
+  put('Rtt',isLive && metricLive && number(m?.rttMs) ? m.rttMs + ' ms' : '—');
+  put('Errors',m ? 'CRC ' + fmt(m.crcErrors) + ' · 重试 ' + fmt(m.retries) : '等待诊断');
+  put('LinkAge',state.metricsError ? '同步失败 · 保留历史' : m ? (metricLive ? '更新 ' : '末次上报 ') + fmtAge(lag) : '等待读取');
+  put('Frames',m ? fmt(m.rxFrames) + ' / ' + fmt(m.txFrames) : '—');
+  put('Rate',metricLive && isLive && state.rates ? state.rates.map(n => fmt(Math.round(n))).join(' / ') : '—');
+  put('Crc',m ? fmt(m.crcErrors) + ' / ' + fmt(m.formatErrors) : '—');
+  put('Retries',m ? fmt(m.retries) + ' / ' + fmt(m.timeouts) : '—');
+  put('LogDrops','事件丢弃 ' + fmt(state.eventDrops ?? m?.logDrops));
+  el('LogDrops').dataset.tone = (state.eventDrops ?? m?.logDrops ?? 0) > 0 ? 'warn' : '';
+  put('LinkBytes',m ? kib(m.rxBytes) + ' / ' + kib(m.txBytes) : '—');
+  put('Queue',m ? fmt(m.rxHighWater) + ' / ' + fmt(m.disconnects) : '—');
+  put('RttMax',number(m?.rttMaxMs) ? m.rttMaxMs + ' ms' : '—');
+  Array.from(el('Counters').rows).forEach((row,i) => {
+    const [,g,p] = counterFields[i];
+    text(row.cells[1],fmt(g && m ? m[g] : null));
+    text(row.cells[2],fmt(p && m?.panel ? m.panel[p] : null));
+  });
+}
+function render(){
+  const live = fresh();
+  renderGateway(); renderSample(live); renderCommand(live); renderMetrics(live);
+  const warnings = [];
+  if (otaActive() || transportBusy()) warnings.push('网关维护中，暂停额外通信请求');
+  if (state.panelError) warnings.push('面板状态同步失败');
+  else if (!live && state.panel) warnings.push('UART 不可达或采样过期，本地控制暂停');
+  if (live && state.sample?.watchdog === false) warnings.push('STM32 看门狗异常');
+  if (state.metrics?.rxOverflow || state.metrics?.panel?.rxOverflow) warnings.push('串口接收溢出累计非零');
+  if (state.record?.status === 'UNKNOWN') warnings.push('上次命令结果未确认');
+  put('Warning',warnings.join(' · ')); el('Warning').hidden = !warnings.length;
+  el('Refresh').disabled = transportBusy() || otaActive() || state.halted;
+  const eventLocked = state.eventsBusy || state.eventRequest !== null || transportBusy() || otaActive();
+  el('Prev').disabled = state.cursors.length <= 1 || eventLocked;
+  el('Next').disabled = state.nextBefore == null || eventLocked;
+  el('EventRefresh').disabled = eventLocked;
+}
+const eventLabels = {
+  SET:'亮度下发',RESULT:'面板回执',RETRY:'命令重试',TIMEOUT:'回执超时',DUPLICATE:'重复命令',
+  CRC:'校验错误',FORMAT:'格式错误',OVERFLOW:'接收溢出',STALE:'旧帧拒绝',TX_BUSY:'发送队列忙',
+  ONLINE:'串口上线',OFFLINE:'串口失联',WIFI_UP:'网络已连接',WIFI_DOWN:'网络已断开',
+  MQTT_UP:'MQTT 已连接',MQTT_DOWN:'MQTT 已断开'
+};
+const sourceName = value => ({gateway:'ESP8266',panel:'STM32'})[value] ?? value ?? '—';
+const directionName = value => ({tx:'发送',rx:'接收',local:'本地'})[value] ?? value ?? '—';
+function cell(row,value) {const td = row.insertCell(); text(td,value); return td;}
+function renderEvents(){
+  const src = el('LogSource').value, level = el('LogLevel').value;
+  const term = el('LogText').value.trim().toUpperCase();
+  const rows = state.items.filter(e => (!src || e.source === src) && (!level || e.level === level) &&
+    (!term || String(e.kind).includes(term) || (eventLabels[e.kind] || labels[e.kind] || '').includes(term) || String(e.commandId ?? '').toUpperCase().includes(term)));
+  const body = el('Events');
+  put('LogHint',state.eventsError ? '同步失败，保留已加载页' : state.traceId ? '按命令 ID 追踪网关记录 · 本页 ' + rows.length + ' 条' : state.eventAt == null ? '等待获取事件 · 筛选作用于当前页' : '本页 ' + rows.length + ' / ' + state.items.length + ' 条 · 筛选作用于当前页，可继续翻页');
+  put('EventPage','第 ' + state.cursors.length + ' 页 · ' + (state.cursors.length > 1 ? '历史记录' : '最新事件'));
+  const signature = JSON.stringify([state.panel?.gatewayBoot,src,level,term,state.cursors,rows,state.eventAt==null]);
+  if(signature === state.renderedEvents){render();return;}
+  state.renderedEvents=signature; body.replaceChildren();
+  if (!rows.length) {
+    const td = cell(body.insertRow(),state.eventAt == null ? '等待通信事件' : '本页暂无匹配事件');
+    td.colSpan = 7;
+  }
+  for (const e of rows) {
+    const row = body.insertRow();
+    cell(row,number(e.gatewayTick) ? fmtTick(e.gatewayTick) : '—');
+    const badge = cell(row,e.level); badge.dataset.tone = e.level === 'ERROR' ? 'bad' : e.level === 'WARN' ? 'warn' : '';
+    cell(row,sourceName(e.source) + ' / ' + directionName(e.direction));
+    const caption = e.kind === 'SET' && e.source === 'panel' ? '亮度执行' : eventLabels[e.kind] || labels[e.kind];
+    const kind = cell(row,caption || e.kind);
+    if (kind.textContent !== e.kind) {
+      const code = document.createElement('small'); text(code,e.kind); kind.append(code);
+    }
+    cell(row,fmt(e.seq) + ' / ' + fmt(e.value));
+    const idCell = cell(row,e.commandId ?? '—'); idCell.className='pc-cmdid';
+    const detail = document.createElement('button');
+    detail.type='button'; detail.className='pc-link'; text(detail,'详情');
+    detail.addEventListener('click',() => {
+      const box = el('EventDetail');
+      text(box,'事件 #' + fmt(e.eventId) + ' · Tick ' + fmt(e.gatewayTick) + ' ms · 面板 ' + hex(e.panelBoot) + ' · 会话 ' + (e.session || '—') + ' · 序号 ' + fmt(e.seq) + ' · 值 ' + fmt(e.value));
+      box.hidden = false;
+    });
+    row.insertCell().append(detail);
+  }
+  el('EventDetail').hidden = true;
+  render();
+}
+async function bounded(action){
+  const abort = new AbortController();
+  const timeout = setTimeout(() => abort.abort(),4000);
+  try { return await action(abort.signal); } finally {clearTimeout(timeout);}
+}
+async function request(path, options={}){
+  return bounded(async signal => {
+    const res = await fetch(path,{cache:'no-store',credentials:'same-origin',...options,signal});
+    if (res.status === 401 || res.status === 403) {
+      state.halted=true;
+      location.replace(res.status === 401 ? '/login' : '/change-password');
+      throw Error('登录状态已变更');
+    }
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data) {
+      const err = Error(data?.error || '请求失败 (' + res.status + ')');
+      err.status = res.status;
+      throw err;
+    }
+    return data;
+  });
+}
+function unknownLocal(message){
+  if (state.record && state.tracked?.id === state.record.commandId) {
+    state.record = {...state.record,status:'UNKNOWN',actualValue:null};
+  }
+  state.tracked=null; state.failure=message; state.draft=false;
+  state.due.panel=0; state.due.events=0;
+}
+function ingestCommand(command){
+  if (!validCommand(command)) return;
+  const tracking = state.tracked;
+  if (tracking && command.commandId !== tracking.id) return;
+  const commandSession = [command.gatewayBoot,command.panelBoot,command.session].every(n=>Number.isInteger(n)&&n>0) ? identity(command) : null;
+  if (tracking && commandSession && commandSession !== state.recordSession) {
+    unknownLocal('回执会话不匹配，执行结果未确认。');return;
+  }
+  if (state.record?.commandId === command.commandId && !pending(state.record) && pending(command)) return;
+  const completedLocal = pending(state.record) && state.record.commandId === command.commandId && command.status === 'APPLIED';
+  if (commandSession) state.recordSession=commandSession;
+  else if (state.record?.commandId !== command.commandId) state.recordSession=null;
+  state.record=command;
+  if (completedLocal) state.failure='';
+  if (tracking && !pending(command)) {
+    state.tracked=null;
+    state.draft=false;
+    state.failure='';
+    state.due.panel=0;
+    state.due.events=0;
+  }
+}
+async function pollPanel(){
+  const started = now();
+  const data = await request('/api/panel');
+  if (typeof data.online !== 'boolean' || typeof data.busy !== 'boolean' || !Number.isInteger(data.gatewayBoot) ||
+    (data.online && (!validValue(data.sample?.brightness) || !number(data.sampleAgeMs) || data.sampleAgeMs < 0))) {
+    throw Error('面板数据格式错误');
+  }
+  const changed = state.panel && state.panel.gatewayBoot !== data.gatewayBoot;
+  if (state.draft && !state.tracked && identity(state.panel)!==identity(data)) {
+    state.queued=null; state.draft=false;
+    state.failure='面板会话已变化，请重新选择目标亮度。';
+  }
+  if (changed) {
+    if (state.tracked) unknownLocal('网关已重启，原命令结果未确认');
+    else if (pending(state.record)) state.record={...state.record,status:'UNKNOWN',actualValue:null};
+    state.metrics=null; state.metricsAt=null; state.rates=null;
+    state.items=[]; state.eventAt=null; state.nextBefore=null; state.cursors=[null]; state.eventRequest=null;
+    state.due.events=0; state.due.link=0; renderEvents();
+  }
+  state.panel=data; state.panelAt=started; state.panelError='';
+  if (data.online) {
+    state.sample=data.sample;
+    state.sampleAt=started-data.sampleAgeMs;
+    state.sampleClock=Date.now()-Math.max(0,now()-started)-data.sampleAgeMs;
+    state.sampleSession=identity(data);
+  }
+  ingestCommand(data.lastCommand);
+}
+async function pollMetrics(){
+  const data = await request('/api/link'), prior=state.metrics;
+  if (!number(data.gatewayTick) || !number(data.rxBytes) || !number(data.txBytes)) throw Error('通信指标格式错误');
+  const delta = prior ? (data.gatewayTick-prior.gatewayTick)>>>0 : 0;
+  const rx=prior ? data.rxBytes-prior.rxBytes : -1, tx=prior ? data.txBytes-prior.txBytes : -1;
+  state.rates=delta>0 && delta<=10000 && rx>=0 && tx>=0 && identity(data)===identity(prior)
+    ? [rx*1000/delta,tx*1000/delta] : null;
+  state.metrics=data; state.metricsAt=now(); state.metricsError='';
+}
+async function pollEvents(cursors){
+  state.eventsBusy=true;
+  const cursor=cursors[cursors.length-1];
+  try {
+    const traceId = state.traceId;
+    const path = '/api/link/events' + (traceId ? '/command/' + encodeURIComponent(traceId) : '');
+    const data=await request(path+(cursor==null?'':'/'+encodeURIComponent(String(cursor))));
+    if (state.traceId !== traceId) return;
+    if (!Array.isArray(data.items) || data.items.length>3) throw Error('日志格式错误');
+    state.items=data.items; state.nextBefore=Number.isInteger(data.nextBefore)&&data.nextBefore>0?data.nextBefore:null;
+    state.eventDrops=data.logDrops; state.cursors=cursors; state.eventAt=now(); state.eventsError='';
+  } finally {state.eventsBusy=false; renderEvents();}
+}
+async function sendBrightness(job){
+  if (!fresh() || identity(state.panel)!==job.identity || state.panel.busy || transportBusy() || otaActive()) {
+    state.failure='当前会话或设备状态已变化，请重新确认目标。'; state.draft=false; state.due.panel=0;
+    return;
+  }
+  state.sending=true; render();
+  state.failure='';
+  try {
+    const token=(document.cookie.match(/(?:^|;\s*)GIENAH_CSRF=([^;]+)/)||[])[1]||'';
+    const {gatewayBoot,panelBoot,session}=state.panel;
+    const body=new URLSearchParams({value:job.value,gatewayBoot,panelBoot,session}).toString();
+    const reply=await request('/api/panel/brightness',{method:'POST',headers:{'X-CSRF-Token':token,'Content-Type':'application/x-www-form-urlencoded;charset=UTF-8'},body});
+    if (!reply.ok || !validId(reply.commandId)) throw Error('缺少命令编号');
+    state.record={commandId:reply.commandId,source:'web',requestedValue:job.value,status:'PENDING',actualValue:null,seq:0};
+    state.recordSession=job.identity;
+    state.tracked={id:reply.commandId,until:now()+7000}; state.due.command=0;
+  } catch(error) {
+    const rejected=error.status>=400 && error.status<500;
+    state.failure=rejected ? error.message : '提交结果未确认，等待核对状态，请勿重复下发。';
+    if (!rejected) state.cooldown=now()+6000;
+    state.draft=false;
+  } finally {
+    state.sending=false; state.due.panel=0; state.due.events=0;
+  }
+}
+async function pollCommand(){
+  const tracking=state.tracked;
+  if (!tracking) return;
+  try {
+    const command=await request('/api/panel/commands/'+encodeURIComponent(tracking.id));
+    if (!validCommand(command) || command.commandId!==tracking.id) throw Error('命令记录不匹配');
+    ingestCommand(command);
+    if (state.tracked && now()>tracking.until) unknownLocal('回执查询超时，执行结果未确认。');
+  } catch(error) {
+    if (error.status===404 || now()>tracking.until) unknownLocal('命令记录不可查询，执行结果未确认。');
+  }
+}
+function kick(delay=0){
+  clearTimeout(state.timer);
+  if (state.working || document.hidden || state.halted) return;
+  state.timer=setTimeout(run,delay);
+}
+/* One bounded HTTP job at a time, including the existing status refresh.
+ * A click queues at most one control or log page; elapsed jobs are coalesced. */
+async function run(){
+  if (state.working || state.halted || document.hidden) return;
+  if ((transportBusy() || otaActive()) && state.queued) {
+    state.queued=null; state.draft=false; state.failure='网关维护中，已取消待发送请求。';
+  }
+  if (transportBusy()) {render(); kick(500); return;}
+  state.working=true;
+  const t=now(), due=state.due;
+  let job='';
+  try {
+    if (state.queued && !otaActive()) {
+      job='submit'; const command=state.queued; state.queued=null; await sendBrightness(command);
+    } else if (due.status<=t) {
+      job='status'; await bounded(signal=>load(signal)); due.status=now()+5000;
+    } else if (!otaActive() && state.tracked && due.command<=t) {
+      job='command'; await pollCommand(); due.command=now()+500;
+    } else if (!otaActive() && due.panel<=t) {
+      job='panel'; await pollPanel(); due.panel=now()+(state.panel?.busy && !state.tracked?750:1800);
+    } else if (!otaActive() && due.link<=t) {
+      job='link'; await pollMetrics(); due.link=now()+4000;
+    } else if (!otaActive() && (state.eventRequest!==null || (state.cursors.length===1 && due.events<=t))) {
+      job='events';
+      const cursors=state.eventRequest ?? state.cursors; state.eventRequest=null;
+      await pollEvents(cursors); due.events=now()+6000;
+    }
+  } catch(error) {
+    if (job==='status') due.status=now()+5000;
+    if (job==='panel') {state.panelError=error.message; due.panel=now()+2200;}
+    if (job==='link') {state.metricsError=error.message; due.link=now()+4500;}
+    if (job==='events') {state.eventsError=error.message; due.events=now()+6000; renderEvents();}
+  } finally {
+    state.working=false;
+    render();
+    kick(job?150:400);
+  }
+}
+function requestEvents(cursors) {
+  state.eventRequest=cursors;
+  el('EventDetail').hidden=true;
+  render(); kick();
+}
+function init(){
+  if (state.started) return;
+  state.started=true;
+  for(let i=0;i<25;i++) el('Matrix').append(document.createElement('i'));
+  for(const [label] of counterFields){const row=el('Counters').insertRow(); cell(row,label); cell(row,'—'); cell(row,'—');}
+  el('Brightness').addEventListener('input',() => {state.draft=true; put('Target',percent(Number(el('Brightness').value)));});
+  el('Apply').addEventListener('click',() => {
+    const value=Number(el('Brightness').value);
+    if (!canSend() || !validValue(value)) return;
+    state.failure=''; state.queued={value,identity:identity(state.panel)};
+    render(); kick();
+  });
+  el('Refresh').addEventListener('click',() => {
+    state.due.status=state.due.panel=state.due.link=state.due.events=0;
+    kick();
+  });
+  el('EventRefresh').addEventListener('click',() => requestEvents([null]));
+  el('Prev').addEventListener('click',() => {
+    if(state.cursors.length>1) requestEvents(state.cursors.slice(0,-1));
+  });
+  el('Next').addEventListener('click',() => {
+    if(state.nextBefore!=null) requestEvents([...state.cursors,state.nextBefore]);
+  });
+  for(const id of ['LogSource','LogLevel']) el(id).addEventListener('change',renderEvents);
+  el('LogText').addEventListener('input',() => {
+    if (state.traceId) {state.traceId=null;requestEvents([null]);}
+    renderEvents();
+  });
+  el('LogReset').addEventListener('click',() => {
+    el('LogSource').value=el('LogLevel').value=el('LogText').value='';
+    if (state.traceId) {state.traceId=null;requestEvents([null]);}
+    renderEvents();
+  });
+  el('Trace').addEventListener('click',() => {
+    if(!validId(state.record?.commandId)) return;
+    state.traceId = state.record.commandId;
+    el('LogSource').value=el('LogLevel').value=''; el('LogText').value=state.traceId;
+    renderEvents(); requestEvents([null]); el('EventSection').scrollIntoView({block:'start'});
+  });
+  document.addEventListener('visibilitychange',() => {
+    if(document.hidden) {
+      clearTimeout(state.timer);
+      if(state.queued){state.queued=null;state.draft=false;state.failure='页面转入后台，已取消待发送请求。';}
+      return;
+    }
+    state.due.status=state.due.panel=state.due.link=state.due.events=state.due.command=0;
+    render(); kick();
+  });
+  window.addEventListener('pageshow',() => {if(!document.hidden){render();kick();}});
+  renderEvents(); kick();
+}
+if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',init,{once:true});
+else init();
+})();
+</script>

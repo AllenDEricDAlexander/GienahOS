@@ -5,9 +5,17 @@
 //! 6-mode Sigma-Delta PWM `LedFx`, `GPIO0` 5s reset button, `DeviceRegistry`, and interactive
 //! `115200 8N1` UART `gienah>` Shell) on top of the ESP8266's **internal 2.4 GHz Wi-Fi transceiver**
 //! via [`OnboardWifiNetStack`] (`impl gienah_hal::NetStack`).
+//! The optional panel-link profile assigns UART0 to GPIO13/15 and gives the
+//! operating system a RAM-only console.
 
 #![no_std]
 #![cfg_attr(target_arch = "xtensa", feature(asm_experimental_arch))]
+
+#[cfg(all(feature = "panel-link", feature = "shell"))]
+compile_error!("The panel-link profile needs exclusive use of UART0 (disable shell)");
+
+#[cfg(feature = "panel-link")]
+mod panel_uart;
 
 use core::cell::UnsafeCell;
 #[cfg(feature = "shell")]
@@ -21,8 +29,10 @@ use esp8266_hal::flash::{
     FILE_SECTORS, FLASH_SECTOR_BYTES, FLASH_TOTAL_BYTES, OTA_SLOT1_CAPACITY, OTA_SLOT1_OFFSET,
 };
 use esp8266_hal::{
-    ChipInfo, Esp8266Adc, Esp8266GpioBank, Esp8266OpenDrainPin, Esp8266Pwm, GpioPin, Uart0,
+    ChipInfo, Esp8266Adc, Esp8266GpioBank, Esp8266OpenDrainPin, Esp8266Pwm, GpioPin,
 };
+#[cfg(not(feature = "panel-link"))]
+use esp8266_hal::Uart0;
 use gienah_hal::{
     FlashStorage, HalError, NetStack, SocketId, SoftI2c, SystemControl, WifiApInfo, WifiEncryption,
     WifiStationStatus,
@@ -97,7 +107,9 @@ extern "C" {
     ) -> i32;
     fn gienah_sdk_wifi_clear() -> i32;
     fn gienah_sdk_wifi_disconnect() -> i32;
+    #[cfg(any(feature = "shell", feature = "panel-link"))]
     fn gienah_sdk_wifi_set_relay(enabled: u8) -> i32;
+    #[cfg(feature = "shell")]
     fn gienah_sdk_wifi_set_relay_ap(
         ssid_ptr: *const u8,
         ssid_len: usize,
@@ -499,15 +511,19 @@ impl SystemControl for OnboardSdkSysControl {
             if gienah_sdk_rtc_write(words.as_ptr(), 32) != 0 {
                 return Err(HalError::ProtocolError);
             }
-            gienah_sdk_reboot();
+            reboot_board();
         }
     }
 
     fn reboot(&mut self) -> Result<(), HalError> {
-        unsafe {
-            gienah_sdk_reboot();
-        }
+        reboot_board()
     }
+}
+
+fn reboot_board() -> ! {
+    #[cfg(feature = "panel-link")]
+    panel_uart::PanelUart::stop();
+    unsafe { gienah_sdk_reboot() }
 }
 
 // ============================================================================
@@ -517,7 +533,11 @@ impl SystemControl for OnboardSdkSysControl {
 struct SyncStatic<T>(UnsafeCell<T>);
 unsafe impl<T> Sync for SyncStatic<T> {}
 
+#[cfg(not(feature = "panel-link"))]
 static BOARD_UART0: SyncStatic<Uart0> = SyncStatic(UnsafeCell::new(Uart0::new()));
+#[cfg(feature = "panel-link")]
+static BOARD_CONSOLE: SyncStatic<panel_uart::RamConsole> =
+    SyncStatic(UnsafeCell::new(panel_uart::RamConsole::new()));
 static BOARD_GPIO: SyncStatic<Esp8266GpioBank> =
     SyncStatic(UnsafeCell::new(Esp8266GpioBank::new()));
 static BOARD_PWM: SyncStatic<Esp8266Pwm> = SyncStatic(UnsafeCell::new(Esp8266Pwm::new()));
@@ -673,9 +693,19 @@ pub extern "C" fn gienah_rust_init() {
     ] {
         reserve_pin(pin, owner).expect("conflicting board pin");
     }
-    let uart = Uart0::init(UART_APB_HZ, CONSOLE_BAUD);
-    let console_ref: &'static mut Uart0 = unsafe {
-        *BOARD_UART0.0.get() = uart;
+    #[cfg(feature = "panel-link")]
+    let console_ref = {
+        // Protect the UART0-swapped pins and its CPU interrupt from GPIO
+        // consumers. The original GPIO1/3 remain reserved for ROM recovery.
+        use gienah_os::resource::{reserve, Resource};
+        reserve_pin(13, Owner::BOARD).expect("conflicting panel RX");
+        reserve_pin(15, Owner::BOARD).expect("conflicting panel TX");
+        reserve(Resource::Irq(5), Owner::BOARD).expect("conflicting UART IRQ"); // SDK ETS_UART_INUM
+        unsafe { &mut *BOARD_CONSOLE.0.get() }
+    };
+    #[cfg(not(feature = "panel-link"))]
+    let console_ref = unsafe {
+        *BOARD_UART0.0.get() = Uart0::init(UART_APB_HZ, CONSOLE_BAUD);
         &mut *BOARD_UART0.0.get()
     };
 
@@ -754,6 +784,15 @@ pub extern "C" fn gienah_rust_init() {
     gienah_os::runtime::diagnostics().expect("system commands");
     #[cfg(feature = "iot-base")]
     {
+        // This product is an application gateway, not an IP router. Keep
+        // the provisioning/recovery AP, but drop it after a station join
+        // and avoid allocating a permanent NAPT table on the SDK heap.
+        #[cfg(feature = "panel-link")]
+        unsafe {
+            if gienah_sdk_wifi_set_relay(0) != 0 {
+                kinfo!("[WiFi] Station mode pending setup");
+            }
+        }
         let env_ssid = option_env!("GIENAH_WIFI_SSID").unwrap_or("");
         let env_pass = option_env!("GIENAH_WIFI_PWD").unwrap_or("");
         let env_mqtt_host = option_env!("GIENAH_MQTT_HOST").unwrap_or("");
@@ -763,6 +802,11 @@ pub extern "C" fn gienah_rust_init() {
 
         iot::init_iot_nonblocking(env_ssid, env_pass, env_mqtt_host, env_mqtt_port);
     }
+    #[cfg(feature = "panel-link")]
+    // SDK init_done has already run. Enabling reception after product
+    // initialization avoids receiving into a full ring during seed/defaults
+    // Flash operations. The session handshake handles an absent panel.
+    panel_uart::PanelUart::init();
     #[cfg(feature = "shell")]
     shell::start_nonblocking_shell();
 }
@@ -770,12 +814,21 @@ pub extern "C" fn gienah_rust_init() {
 #[no_mangle]
 pub extern "C" fn gienah_rust_tick(now_ms: u32) {
     gienah_os::runtime::external_tick(now_ms);
+    #[cfg(feature = "panel-link")]
+    panel_uart::PanelUart::poll(now_ms);
     #[cfg(feature = "shell")]
     shell::poll_nonblocking_shell();
     #[cfg(feature = "iot-base")]
     iot::poll_iot_nonblocking(now_ms);
 
     #[cfg(feature = "iot-base")]
+    report_health(now_ms);
+}
+
+// Do not reserve the console-formatting buffers across each worker poll.
+#[cfg(feature = "iot-base")]
+#[inline(never)]
+fn report_health(now_ms: u32) {
     unsafe {
         let last_hb = &mut *LAST_HEARTBEAT_MS.0.get();
         if now_ms.wrapping_sub(*last_hb) >= 15_000 {
@@ -819,7 +872,5 @@ pub extern "C" fn gienah_rust_tick(now_ms: u32) {
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     console::write_emergency_fmt(format_args!("\n[ESP8266 PANIC] {}\n", info));
-    unsafe {
-        gienah_sdk_reboot();
-    }
+    reboot_board()
 }

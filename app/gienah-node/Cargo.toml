@@ -10,6 +10,7 @@ default = []
 shell = ["gienah-service/shell"]
 web = ["gienah-service/http-server"]
 mqtt = ["gienah-service/mqtt-client"]
+panel-link = ["gienah-service/panel-link"]
 ota = ["gienah-service/ota"]
 sdk-hosted = ["gienah-os-core/sdk-hosted", "gienah-service/sdk-hosted"]
 

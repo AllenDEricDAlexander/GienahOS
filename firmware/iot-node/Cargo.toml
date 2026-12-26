@@ -10,6 +10,7 @@ default = []
 shell = ["gienah-node/shell"]
 web = ["gienah-node/web"]
 mqtt = ["gienah-node/mqtt"]
+panel-link = ["gienah-node/panel-link"]
 ota = ["gienah-node/ota"]
 sdk-hosted = ["gienah-node/sdk-hosted"]
 

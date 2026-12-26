@@ -10,6 +10,8 @@ pub mod diagnostics;
 mod interaction;
 #[cfg(feature = "mqtt")]
 pub mod mqtt;
+#[cfg(feature = "panel-link")]
+pub mod panel;
 #[cfg(feature = "web")]
 mod provisioning;
 mod runtime;
@@ -257,6 +259,10 @@ pub const fn enabled_services() -> (bool, bool, bool) {
 pub fn init_iot_state() {
     let rnd = device::with_sys_control(|s| Ok(s.random_u32() ^ s.chip_id())).unwrap_or(0x8266_EE01)
         ^ tick_count();
+    #[cfg(feature = "panel-link")]
+    let rnd = rnd.max(1);
+    #[cfg(feature = "panel-link")]
+    panel::init(rnd);
 
     let loaded_cfg = load_or_init_config();
 

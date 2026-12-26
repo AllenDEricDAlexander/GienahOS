@@ -101,6 +101,7 @@ struct TestApp {
     published: u32,
     pending: bool,
     reply_in_flight: bool,
+    live_only: bool,
 }
 impl Application for TestApp {
     fn connected(&mut self, _: u32) {
@@ -113,6 +114,9 @@ impl Application for TestApp {
     }
     fn can_receive(&self) -> bool {
         !self.reply_in_flight
+    }
+    fn allow_retained(&self) -> bool {
+        !self.live_only
     }
     fn received(&mut self, _: u32, topic: &str, payload: &[u8]) {
         assert_eq!(topic, "custom/command");
@@ -154,6 +158,39 @@ fn options(subscription: Option<&str>, keep_alive_secs: u16) -> ConnectionOption
         }),
         keep_alive_secs,
         retry_ms: 5_000,
+    }
+}
+
+#[test]
+fn skipping_a_retained_command_still_delivers_the_next_live_message() {
+    for live_only in [true, false] {
+        let mut client = MqttClient::new();
+        let mut buf = ClientBuffers::new();
+        let mut network = FakeTransport::default();
+        let mut app = TestApp {
+            live_only,
+            ..TestApp::default()
+        };
+        for step in 0..300 {
+            if step == 150 {
+                assert!(client.is_connected());
+                network.inject("custom/command", b"request");
+                network.rx[0] |= 1; // RETAIN
+                network.inject("custom/command", b"request");
+            }
+            client
+                .poll(
+                    step * 10,
+                    options(Some("custom/command"), 0),
+                    &mut buf,
+                    &mut network,
+                    &mut app,
+                )
+                .unwrap();
+        }
+        let expected = if live_only { 1 } else { 2 };
+        assert_eq!((app.received, app.published), (expected, expected));
+        assert_eq!(network.attempts, 1);
     }
 }
 

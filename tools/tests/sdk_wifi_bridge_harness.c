@@ -549,12 +549,26 @@ static void test_async_scan(void) {
     assert(gienah_sdk_wifi_scan(4, &total) == (size_t)-2);
 }
 
+static void test_panel_setup_without_relay(void) {
+    reset_fixture();
+    assert(gienah_sdk_wifi_set_relay(0) == 0);
+    assert(gienah_sdk_wifi_start_ap(sample_ssid, SSID_LEN, sample_pass, PASS_LEN) == 0);
+    assert(mode == STATIONAP_MODE && portal_dhcp == DHCP_STARTED && !fake_napt_active);
+    assert(current_ap.authmode == AUTH_WPA2_PSK);
+    assert(gienah_sdk_wifi_connect(sample_ssid, SSID_LEN, sample_pass, PASS_LEN) == 0);
+    assert(mode == STATION_MODE && !fake_napt_active);
+    /* Re-open recovery after a failed join, without exposing a relay. */
+    assert(gienah_sdk_wifi_start_ap(sample_ssid, SSID_LEN, sample_pass, PASS_LEN) == 0);
+    assert(mode == STATIONAP_MODE && portal_dhcp == DHCP_STARTED && !fake_napt_active);
+}
+
 int main(void) {
     assert(sizeof(CStationInfo) == 40);
     assert(sizeof(CScanApItem) == 42);
     test_boot_and_credentials();
     test_station_failures();
     test_portal_and_failures();
+    test_panel_setup_without_relay();
     test_async_scan();
     puts("PASS: SDK Wi-Fi bridge credential bounds, current-mode policy, async status, AP address/DHCP and failure handling");
     return 0;

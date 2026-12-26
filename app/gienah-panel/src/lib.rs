@@ -2,6 +2,7 @@
 //! the board samples logical button levels and drives the two logical outputs.
 #![no_std]
 
+pub mod sensing;
 pub mod tasks;
 
 use core::{cell::UnsafeCell, fmt::Write};
@@ -278,6 +279,43 @@ impl Panel {
         let outputs = self.with_state(|state| state.next_output(now_ms));
         write(outputs.0, outputs.1);
         self.with_state(|state| state.record_output(outputs));
+    }
+
+    /// One screen sample. This never performs device I/O, and in particular
+    /// never takes an I²C lease while the rendering service owns the display.
+    pub fn snapshot(
+        &self,
+        sensors: &sensing::Sensors,
+        led1: bool,
+    ) -> gienah_service::tft::monitor::Snapshot {
+        use gienah_os_core::{kernel, watchdog};
+        use gienah_service::tft::monitor::{Motion, Snapshot};
+        let status = self.with_state(|state| state.status);
+        let readings = sensors.snapshot();
+        let heap = kernel::SYSTEM_HEAP.stats();
+        let tasks = kernel::task_resource_stats();
+        let wd = watchdog::status();
+        Snapshot {
+            mode: status.mode.name(),
+            led0: status.outputs.0,
+            led1,
+            buzzer: status.outputs.1,
+            pressed: status.pressed,
+            counts: status.keys,
+            light: readings.light_pct,
+            automatic: readings.automatic,
+            dark: readings.dark,
+            motion: readings.motion.map(|m| Motion {
+                accel_mg: m.accel_mg,
+                gyro_mdps: m.gyro_mdps,
+                temp_centi_c: m.temp_centi_c,
+            }),
+            heap_used: heap.used_bytes as u32,
+            heap_total: heap.total_bytes as u32,
+            tasks: tasks.active_tasks as u8,
+            task_limit: tasks.max_tasks as u8,
+            watchdog: wd.enabled.then_some(!wd.expired),
+        }
     }
 
     /// Execute a command or emit a snapshot of the last applied output levels.

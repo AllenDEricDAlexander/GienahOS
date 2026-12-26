@@ -272,6 +272,7 @@ dependencies = [
 name = "gienah-panel"
 version = "0.1.0"
 dependencies = [
+ "gienah-drivers",
  "gienah-os-core",
  "gienah-service",
 ]

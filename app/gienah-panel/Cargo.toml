@@ -6,5 +6,6 @@ license = "MIT"
 description = "Gienah panel button and synchronized light/sound application"
 
 [dependencies]
+gienah-drivers = { path = "../../drivers" }
 gienah-os-core = { path = "../../os/core" }
-gienah-service = { path = "../../service", features = ["led-effect"] }
+gienah-service = { path = "../../service", features = ["led-effect","tft-monitor"] }

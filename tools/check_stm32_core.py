@@ -46,7 +46,7 @@ def check_board(port):
 
     def counters():
         values = {}
-        clients = 3 if panel else 1
+        clients = 4 if panel else 1
         for command, pattern, labels in (
             ("uptime", r"\((\d+) ticks\).*Context switches: (\d+)", ("tick", "任务切换")),
             ("sys", rf"Watchdog enabled=true clients={clients} feeds=(\d+) expired=false", ("喂狗",)),
@@ -65,6 +65,10 @@ def check_board(port):
             if not match:
                 raise ValueError("请检查 panel 默认慢闪、蜂鸣器静音和按键释放状态")
             values["LED 翻转"] = int(match[1])
+            sensors = re.search(r"\bsamples=(\d+) light_samples=(\d+)", stats)
+            if not sensors:
+                raise ValueError("缺少 MPU6050 或光敏采样计数")
+            values["MPU6050 采样"], values["光敏采样"] = map(int, sensors.groups())
             if tft:
                 frame = re.search(r"backlight=on MADCTL=0xe0 fx=on frames=(\d+)", stats)
                 if not frame:
@@ -86,7 +90,11 @@ def check_board(port):
         issues.append("未进入 72 MHz 外部时钟模式，请检查 X1 和供电")
     before = counters()
     tasks = query("ps")
-    workers = ("panel_keys", "panel_signal") if panel else ("led_blinky", "worker_rx", "sensor_tx")
+    workers = (
+        ("panel_keys", "panel_signal", "panel_sense")
+        if panel
+        else ("led_blinky", "worker_rx", "sensor_tx")
+    )
     if tft:
         workers += ("tft_anim",)
     for name in ("IDLE", "os_shell", *workers):
@@ -124,6 +132,14 @@ def check_board(port):
     for name, value in before.items():
         if after[name] <= value:
             issues.append(f"{name}计数未增长")
+    if panel and tft:
+        # Wait for the boot console and splash to give way to the live page.
+        for _ in range(24):
+            if re.search(r"view=monitor theme=(?:dark|light)\b", query("board lcd")):
+                break
+            time.sleep(0.25)
+        else:
+            issues.append("启动画面未进入状态页")
     if issues:
         raise ValueError("、".join(issues))
     print(f"\n[PASS] {', '.join(after)} 计数递增，启动、时钟、任务、RAM 卷、存储和按键状态正常。")

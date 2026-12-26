@@ -14,6 +14,8 @@ class Console:
     def __init__(self, panel=True, tft=True, stalled=False, alarm=False):
         self.panel, self.tft = panel, tft
         self.stalled, self.alarm = stalled, alarm
+        self.frozen_motion = False
+        self.view = "monitor"
         self.sample = 0
         model = "Puzhong F103-Z400" if panel else "ALIENTEK Core Board V1.3"
         self.response = (
@@ -38,7 +40,7 @@ class Console:
         n = self.sample
         tasks = ["IDLE", "os_shell"]
         if self.panel:
-            tasks.extend(("panel_keys", "panel_signal"))
+            tasks.extend(("panel_keys", "panel_signal", "panel_sense"))
             beep = "on" if self.alarm else "off"
             stats = (
                 f"mode=SLOW led=on beep={beep} pressed=0x0 events=0 switches=0 "
@@ -49,6 +51,7 @@ class Console:
                 if self.tft
                 else "TFT offline"
             )
+            stats += f"\nsamples={0 if self.frozen_motion else n} light_samples={n}"
         else:
             tasks.extend(("worker_rx", "sensor_tx", "led_blinky"))
             stats = f"heartbeats={n}s, packets={n}, led_toggles={n}"
@@ -57,7 +60,7 @@ class Console:
         owner = "panel" if self.panel else "blink"
         self.response = {
             "uptime": f"({n} ticks) Context switches: {n}",
-            "sys": f"Watchdog enabled=true clients={3 if self.panel else 1} feeds={n} expired=false",
+            "sys": f"Watchdog enabled=true clients={4 if self.panel else 1} feeds={n} expired=false",
             "stats": stats,
             "ps": "\n".join(f"{i} {name} Ready" for i, name in enumerate(tasks)),
             "free": "failed=0",
@@ -66,6 +69,7 @@ class Console:
             + (" KEY1(PE3)=up KEY2(PE2)=up" if self.panel else ""),
             "parts": "NOR 16777216B sector=4096B",
             "board eeprom 0": "24C02[0]=0x3F",
+            "board lcd": f"view={self.view} theme=dark",
         }[command]
 
 
@@ -88,6 +92,16 @@ class Acceptance(unittest.TestCase):
             self.inspect(Console(stalled=True))
         with self.assertRaisesRegex(ValueError, "静音"):
             self.inspect(Console(alarm=True))
+
+    def test_sensor_stall_and_unfinished_boot(self):
+        console = Console()
+        console.frozen_motion = True
+        with self.assertRaisesRegex(ValueError, "MPU6050 采样计数未增长"):
+            self.inspect(console)
+        console = Console()
+        console.view = "splash"
+        with self.assertRaisesRegex(ValueError, "未进入状态页"):
+            self.inspect(console)
 
     def test_refuse_other_firmware_before_sending_anything(self):
         port = Console()

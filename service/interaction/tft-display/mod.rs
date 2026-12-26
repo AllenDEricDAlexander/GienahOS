@@ -63,18 +63,19 @@ impl<P: Panel> State<P> {
 /// One instance per display. The state cell also supports startup before
 /// the scheduler runs. After startup each batch shares a priority-inheriting
 /// lock with reconfiguration and other clients of the physical bus.
-pub struct Display<P> {
+/// A board can prioritize a foreground panel above a busy serial console.
+pub struct Display<P, const PRIO: u8 = 1> {
     state: SyncCell<Option<State<P>>>,
     access: Mutex<()>,
 }
 
-impl<P: Panel> Default for Display<P> {
+impl<P: Panel, const PRIO: u8> Default for Display<P, PRIO> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<P: Panel> Display<P> {
+impl<P: Panel, const PRIO: u8> Display<P, PRIO> {
     pub const fn new() -> Self {
         Self {
             state: SyncCell::new(None),
@@ -214,9 +215,9 @@ impl<P: Panel> Display<P> {
     }
 }
 
-impl<P: Panel> PeriodicTask for Display<P> {
+impl<P: Panel, const PRIO: u8> PeriodicTask for Display<P, PRIO> {
     const NAME: &'static str = "tft_anim";
-    const PRIORITY: u8 = 1;
+    const PRIORITY: u8 = PRIO;
     const PERIOD_TICKS: u32 = TICK_RATE_HZ / 25;
 
     fn step(&self, _: u32) {

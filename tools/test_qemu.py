@@ -407,6 +407,19 @@ def test_plan(plan, image):
         )
         start = s.clock()
         tasks = s.cmd("ps", "IDLE", "os_shell")
+        if plan.panel:
+            # Long synchronous UART replies must not preempt a frame. Buttons
+            # and SOS timing must still preempt both of those workers.
+            priorities = {
+                name: int(priority)
+                for name, priority in re.findall(
+                    r"^\d+\s+(\w+)\s+\w+\s+(\d+)/", tasks, re.MULTILINE
+                )
+            }
+            order = ("panel_keys", "panel_signal", "tft_anim", "os_shell")
+            check(all(name in priorities for name in order), tasks)
+            keys, signal, screen, shell = (priorities[name] for name in order)
+            check(keys > signal > screen > shell, tasks)
         for name, enabled in (
             ("sensor_tx", demo),
             ("worker_rx", demo),

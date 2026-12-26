@@ -19,8 +19,12 @@ use gienah_stm32f1_hal::{GpioPort::*, Stm32Clock};
 use platform::Pin;
 #[cfg(feature = "tft-display")]
 pub use platform::TFT_BUS;
+// In the panel app, let rendering preempt polling UART replies (priority 2).
+// The two controls still preempt rendering. Other profiles keep a background TFT.
 #[cfg(feature = "tft-display")]
-static DISPLAY: tft::Display<platform::Lcd> = tft::Display::new();
+const TFT_PRIORITY: u8 = if cfg!(feature = "panel") { 3 } else { 1 };
+#[cfg(feature = "tft-display")]
+static DISPLAY: tft::Display<platform::Lcd, TFT_PRIORITY> = tft::Display::new();
 
 #[cfg(feature = "panel")]
 pub const NAME: &str = "STM32F103ZET6 Puzhong F103-Z400";

@@ -5,6 +5,14 @@ use gienah_stm32f1_hal::{
     BufferedUart1, Stm32Adc1, Stm32GpioBank, Stm32OpenDrainPin, Stm32Spi2, Stm32Tim2Pwm,
 };
 
+#[cfg(feature = "panel")]
+#[path = "hardware_io.rs"]
+mod hardware_io;
+#[cfg(feature = "panel")]
+pub use super::inputs::Inputs;
+#[cfg(feature = "panel")]
+pub use hardware_io::{Lights, Rtc, Touch};
+
 pub type Pin = gienah_stm32f1_hal::Stm32GpioPin;
 #[cfg(feature = "watchdog")]
 pub type Watchdog = pac::IWDG;
@@ -145,20 +153,6 @@ pub(super) fn init() -> (Board, Controls) {
         singleton!(: BufferedUart1 = BufferedUart1::init(dp.USART1, clock.pclk2_hz, BAUD)).unwrap();
     #[cfg(not(feature = "panel"))]
     let led0 = ActiveLowLed(Pin::into_push_pull_output(B, 5, true));
-    #[cfg(feature = "panel")]
-    let pins = panel::Pins {
-        light: Light(gienah_stm32f1_hal::Stm32Adc3Light::new(dp.ADC3, clock)),
-        signals: Signals {
-            buzzer: Pin::into_push_pull_output(B, 8, false),
-            led: Pin::into_push_pull_output(B, 5, true),
-        },
-        keys: Keys([
-            Pin::into_input(E, 4, true),
-            Pin::into_input(E, 3, true),
-            Pin::into_input(E, 2, true),
-            Pin::into_pull_down_input(A, 0),
-        ]),
-    };
     let controls = Controls {
         led1: ActiveLowLed(Pin::into_push_pull_output(E, 5, true)),
         #[cfg(not(feature = "panel"))]
@@ -176,6 +170,28 @@ pub(super) fn init() -> (Board, Controls) {
     device::register_pwm_named("pwm0", "stm32-tim2-pwm(PA1..3)", pwm).expect("PWM");
     device::register_adc_named("adc0", "stm32-adc1-12bit(3.3V nominal)", adc).expect("ADC");
 
+    #[cfg(feature = "panel")]
+    let pins = panel::Pins {
+        peripherals: gienah_panel::peripherals::Ports {
+            clock: Rtc(gienah_stm32f1_hal::rtc::Stm32Rtc::new(
+                dp.RTC, dp.BKP, dp.PWR,
+            )),
+            inputs: Inputs::new(clock, device::find("adc0").expect("ADC1")),
+            touch: Touch::new(clock),
+            lights: Lights::new(dp.TIM1, dp.DMA1, clock),
+        },
+        light: Light(gienah_stm32f1_hal::Stm32Adc3Light::new(dp.ADC3, clock)),
+        signals: Signals {
+            buzzer: Pin::into_push_pull_output(B, 8, false),
+            led: Pin::into_push_pull_output(B, 5, true),
+        },
+        keys: Keys([
+            Pin::into_input(E, 4, true),
+            Pin::into_input(E, 3, true),
+            Pin::into_input(E, 2, true),
+            Pin::into_pull_down_input(A, 0),
+        ]),
+    };
     type I2c = SoftI2c<Stm32OpenDrainPin, Stm32OpenDrainPin>;
     let i2c = singleton!(: I2c = SoftI2c::new(
         Stm32OpenDrainPin::new(B, 7), Stm32OpenDrainPin::new(B, 6),

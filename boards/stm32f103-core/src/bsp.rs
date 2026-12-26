@@ -1,6 +1,8 @@
 //! V1.3 core board and Puzhong F103-Z400 panel pin maps. Keep resource
 //! decisions common to the actual board and the Cortex-M3 simulation.
 
+#[cfg(all(feature = "panel", not(feature = "qemu")))]
+mod inputs;
 #[cfg(feature = "panel")]
 pub mod panel;
 
@@ -131,6 +133,17 @@ pub fn init() -> Board {
         (B.pin(1), Owner::DISPLAY),
     ] {
         resource::reserve_pin(pin, owner).expect("pin conflict");
+    }
+    #[cfg(feature = "panel")]
+    {
+        for pin in [F.pin(9), F.pin(10), F.pin(11), B.pin(2)] {
+            resource::reserve_pin(pin, Owner::DISPLAY).expect("touch pin");
+        }
+        for n in 0..8 {
+            resource::reserve_pin(C.pin(n), Owner::LED).expect("J10 pin");
+        }
+        resource::reserve_pin(A.pin(8), Owner::LED).expect("CN5 DAT");
+        resource::reserve(Resource::Timer(1), Owner::LED).expect("TIM1");
     }
     resource::reserve(Resource::Irq(37), Owner::CONSOLE).expect("USART1 IRQ");
     resource::reserve(Resource::Timer(2), Owner::PWM).expect("TIM2");

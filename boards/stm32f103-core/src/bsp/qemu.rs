@@ -1,5 +1,8 @@
 use super::*;
 #[cfg(feature = "panel")]
+#[path = "qemu/io.rs"]
+mod io;
+#[cfg(feature = "panel")]
 use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU8, Ordering};
 use cortex_m::singleton;
 use gienah_os::qemu_sim::{
@@ -7,6 +10,8 @@ use gienah_os::qemu_sim::{
     VirtualI2cBus,
 };
 use gienah_stm32f1_hal::{Stm32Adc1, Stm32GpioBank, Stm32Tim2Pwm, Stm32Uart1};
+#[cfg(feature = "panel")]
+pub use io::{Inputs, Lights, Rtc, Touch};
 
 pub struct Pin(bool);
 
@@ -99,7 +104,7 @@ struct PanelI2cBus {
     mpu: [u8; 0x80],
     mpu_link: u32,
     mpu_pointer: usize,
-    eeprom_calibration: [u8; 64],
+    eeprom_calibration: [u8; 128],
     eeprom_pointer: u8,
 }
 
@@ -107,7 +112,7 @@ struct PanelI2cBus {
 impl PanelI2cBus {
     const MPU_ADDRESS: u8 = 0x68;
     const EEPROM_ADDRESS: u8 = 0x50;
-    const CALIBRATION_START: u8 = 0x80;
+    const CALIBRATION_START: u8 = 0x40;
 
     const fn reset_mpu() -> [u8; 0x80] {
         let mut registers = [0; 0x80];
@@ -123,7 +128,7 @@ impl PanelI2cBus {
             mpu: Self::reset_mpu(),
             mpu_link: 1,
             mpu_pointer: 0,
-            eeprom_calibration: [0xff; 64],
+            eeprom_calibration: [0xff; 128],
             eeprom_pointer: 0,
         }
     }
@@ -163,7 +168,7 @@ impl PanelI2cBus {
         offset
             .checked_sub(Self::CALIBRATION_START)
             .map(usize::from)
-            .filter(|&index| index < 64)
+            .filter(|&index| index < 128)
     }
 
     fn write_eeprom(&mut self, bytes: &[u8]) -> Result<(), HalError> {
@@ -292,6 +297,9 @@ pub(super) fn inject_key(args: &str, out: &mut dyn core::fmt::Write) -> bool {
     let Some((name, level)) = args.split_once(' ') else {
         return false;
     };
+    if io::inject(name, level, out) {
+        return true;
+    }
     if name == "light" {
         if level == "off" {
             LIGHT_RAW.store(LIGHT_DISCONNECTED, Ordering::Relaxed);
@@ -390,6 +398,12 @@ pub(super) fn init() -> (Board, Controls) {
             keys: Keys,
             signals: Signals,
             light: Light,
+            peripherals: gienah_panel::peripherals::Ports {
+                clock: Rtc,
+                inputs: Inputs::new(),
+                touch: Touch,
+                lights: Lights,
+            },
         },
         #[cfg(feature = "tft-display")]
         lcd: Lcd,

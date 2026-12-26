@@ -40,7 +40,7 @@ class Console:
         n = self.sample
         tasks = ["IDLE", "os_shell"]
         if self.panel:
-            tasks.extend(("panel_keys", "panel_signal", "panel_sense"))
+            tasks.extend(("panel_keys", "panel_signal", "panel_sense", "panel_io"))
             beep = "on" if self.alarm else "off"
             stats = (
                 f"mode=SLOW led=on beep={beep} pressed=0x0 events=0 switches=0 "
@@ -60,7 +60,7 @@ class Console:
         owner = "panel" if self.panel else "blink"
         self.response = {
             "uptime": f"({n} ticks) Context switches: {n}",
-            "sys": f"Watchdog enabled=true clients={4 if self.panel else 1} feeds={n} expired=false",
+            "sys": f"Watchdog enabled=true clients={5 if self.panel else 1} feeds={n} expired=false",
             "stats": stats,
             "ps": "\n".join(f"{i} {name} Ready" for i, name in enumerate(tasks)),
             "free": "failed=0",

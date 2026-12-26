@@ -4,13 +4,16 @@ use super::{platform, FlashStatus, DISPLAY};
 use cortex_m::singleton;
 use gienah_os::{prelude::*, shell, watchdog};
 use gienah_panel::{
+    peripherals::{PeripheralTask, Ports},
     sensing::{SensorTask, Sensors},
     tasks::{KeyTask, SignalTask},
     Panel,
 };
 use gienah_service::tft::monitor::{BoardInfo, Snapshot};
 
+type Devices = PeripheralTask<platform::Rtc, platform::Inputs, platform::Touch, platform::Lights>;
 pub struct Pins {
+    pub peripherals: Ports<platform::Rtc, platform::Inputs, platform::Touch, platform::Lights>,
     pub light: platform::Light,
     pub keys: platform::Keys,
     pub signals: platform::Signals,
@@ -19,6 +22,9 @@ pub struct Pins {
 pub(super) static APP: Panel = Panel::new();
 
 static SENSORS: Sensors = Sensors::new();
+static IO: Devices = PeripheralTask::new(&APP, &SENSORS, |page, calibration| {
+    DISPLAY.accepts_touch(page, calibration)
+});
 
 pub(super) fn live() -> Snapshot {
     let led1 = super::with_controls(|io| Ok(io.led1.is_on())).unwrap_or(false);
@@ -80,6 +86,18 @@ pub fn start(pins: Pins) -> Result<(), KernelError> {
     let sensor = SensorTask::new(&SENSORS, pins.light, bus, heartbeat()?);
     let task = singleton!(: SensorTask<platform::Light> = sensor).unwrap();
     task.start(singleton!(: [u8; 2048] = [0; 2048]).unwrap())?;
+    IO.attach(pins.peripherals, bus, heartbeat()?);
+    IO.start(singleton!(: [u8; 3072] = [0; 3072]).unwrap())?;
+    shell::register_command(
+        "io",
+        "status | page | mode | brightness | knob | bar | pa1 | touch | ir | help",
+        |args, out| IO.command(args, out),
+    )?;
+    shell::register_command(
+        "rtc",
+        "status | set YYYY-MM-DD HH:MM:SS | alarm HH:MM[:SS] | alarm on/off/clear",
+        |args, out| IO.rtc_command(args, out),
+    )?;
     shell::register_command(
         "sensors",
         "status|raw|cal|zero|six|cancel|save|auto|dark|light",
@@ -97,6 +115,8 @@ pub fn start(pins: Pins) -> Result<(), KernelError> {
             APP.command("status", out);
             DISPLAY.command("", out);
             SENSORS.command("status", out);
+            IO.rtc_command("status", out);
+            IO.command("status", out);
         },
     )?;
     Ok(())

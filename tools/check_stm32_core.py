@@ -46,7 +46,7 @@ def check_board(port):
 
     def counters():
         values = {}
-        clients = 4 if panel else 1
+        clients = 5 if panel else 1
         for command, pattern, labels in (
             ("uptime", r"\((\d+) ticks\).*Context switches: (\d+)", ("tick", "任务切换")),
             ("sys", rf"Watchdog enabled=true clients={clients} feeds=(\d+) expired=false", ("喂狗",)),
@@ -91,7 +91,7 @@ def check_board(port):
     before = counters()
     tasks = query("ps")
     workers = (
-        ("panel_keys", "panel_signal", "panel_sense")
+        ("panel_keys", "panel_signal", "panel_sense", "panel_io")
         if panel
         else ("led_blinky", "worker_rx", "sensor_tx")
     )

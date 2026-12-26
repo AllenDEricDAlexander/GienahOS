@@ -96,7 +96,7 @@ class Profiles(unittest.TestCase):
     def test_minimum_is_exact_aligned_heap_requirement(self):
         for profile in PROFILES:
             plan = load(profile, qemu=True)
-            static = {"IDLE", "tft_anim", "panel_keys", "panel_signal", "panel_sense"}
+            static = {"IDLE", "tft_anim", "panel_keys", "panel_signal", "panel_sense", "panel_io"}
             budget = sum(size + 64 for task, size in plan.task_stacks.items() if task not in static)
             self.assertEqual(plan.heap_min_bytes % 16, 0)
             self.assertGreaterEqual(plan.heap_min_bytes * 7, budget * 8)
@@ -215,8 +215,11 @@ class Profiles(unittest.TestCase):
             self.assertTrue(p.panel and not p.iot)
             self.assertEqual(set(p.services), {"shell", "led-effect", "tft-display"})
             self.assertNotIn("demo", p.features)
-            self.assertEqual(p.task_slots_needed, 6)
-            self.assertTrue({"mpu6050", "adc3-light"}.issubset(p.drivers))
+            self.assertEqual(p.task_slots_needed, 7)
+            self.assertTrue({
+                "mpu6050", "adc3-light", "xpt2046", "ws2812", "z400-led-bar", "rtc",
+                "adc1-pot", "adc1-temperature", "pa1-touch", "nec-ir",
+            }.issubset(p.drivers))
             self.assertEqual(
                 p.task_stacks,
                 {
@@ -225,6 +228,7 @@ class Profiles(unittest.TestCase):
                     "panel_keys": 768,
                     "panel_signal": 768,
                     "panel_sense": 2048,
+                    "panel_io": 3072,
                     "tft_anim": 4096,
                 },
             )

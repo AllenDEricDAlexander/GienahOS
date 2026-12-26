@@ -91,7 +91,7 @@ def exercise(exe, profile, reuse):
                 s.until("panel status", r"mode=DOUBLE .*beep=off .*led_edges=[3-9]\d*")
             else:
                 s.until("stats", r"heartbeats=[1-9]\d*s, packets=[1-9]\d*, led_toggles=[1-9]")
-        clients = 4 if plan.panel else 1
+        clients = 5 if plan.panel else 1
         s.until("sys", rf"Watchdog enabled=true clients={clients} feeds=[1-9]\d* expired=false")
         # The optional animation task must not start without the panel.
         s.cmd("ps", *(t for t in plan.task_stacks if t != "tft_anim"), absent=("tft_anim",))

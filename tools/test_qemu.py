@@ -292,7 +292,7 @@ def exercise_panel(s):
     s.cmd("sensors save", "store=saved")
     s.cmd("board eeprom 0", "24C02[0]=0xFF")
     if s.plan.watchdog:
-        s.cmd("sys", "Watchdog enabled=true clients=4", "expired=false")
+        s.cmd("sys", "Watchdog enabled=true clients=5", "expired=false")
 
 
 def exercise_core_board(s, banner, devices, demo):
@@ -477,10 +477,10 @@ def test_plan(plan, image):
                     r"^\d+\s+(\w+)\s+\w+\s+(\d+)/", tasks, re.MULTILINE
                 )
             }
-            order = ("panel_keys", "panel_signal", "panel_sense", "tft_anim", "os_shell")
+            order = ("panel_keys", "panel_signal", "panel_sense", "panel_io", "tft_anim", "os_shell")
             check(all(name in priorities for name in order), tasks)
-            keys, signal, sense, screen, shell = (priorities[name] for name in order)
-            check(keys > signal > sense > screen > shell, tasks)
+            keys, signal, sense, io, screen, shell = (priorities[name] for name in order)
+            check(keys > signal > sense == io > screen > shell, tasks)
         for name, enabled in (
             ("sensor_tx", demo),
             ("worker_rx", demo),
@@ -488,6 +488,7 @@ def test_plan(plan, image):
             ("panel_keys", plan.panel),
             ("panel_signal", plan.panel),
             ("panel_sense", plan.panel),
+            ("panel_io", plan.panel),
             ("tft_anim", "tft-display" in plan.services),
             ("iot_led_fx", network),
             ("iot_btn_rst", network),

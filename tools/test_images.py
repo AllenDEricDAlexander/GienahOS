@@ -12,14 +12,14 @@ import sys
 from firmware_profile import ARM, ESP, SDK, STM32, STM32_CORE, load
 from stm32_boot_image import LAYOUTS, read_serial_update
 
-from firmware import OUTPUT, ROOT, build, verify
+from firmware import OUTPUT, ROOT, build, environment, verify
 
 ESP_PROFILES = ["core", "device-only", "shell-ota", "web-only", "mqtt-only", "headless", "full"]
 MATRIX = {
     ESP: [*ESP_PROFILES, "files", "diagnostics"],
-    SDK: ESP_PROFILES,
+    SDK: [*ESP_PROFILES, "node-gateway"],
     ARM: ["core", "diagnostics"],
-    STM32_CORE: ["core", "diagnostics", "files", "panel", "panel-boot"],
+    STM32_CORE: ["core", "diagnostics", "files", "panel", "panel-boot", "panel-paired"],
 }
 
 
@@ -65,6 +65,44 @@ def check_stm32(plan, meta, body):
             and app < (rx_isr & ~1) - layout["base"] < len(body),
             "Missing USART1 ISR",
         )
+        if plan.paired:
+            (usart3,) = struct.unpack_from("<I", body, app + (16 + 39) * 4)
+            require(
+                usart3 not in (default_isr, rx_isr)
+                and usart3 & 1
+                and app < (usart3 & ~1) - layout["base"] < len(body),
+                "USART3 must have its own application interrupt handler",
+            )
+
+
+def check_gateway(plan, directory):
+    """Verify the final linked firmware, including placement of the UART ISR."""
+    symbols = subprocess.check_output(
+        ["xtensa-lx106-elf-nm", "-n", directory / "firmware.elf"],
+        text=True,
+        env=environment(plan),
+    )
+    addresses = {}
+    for line in symbols.splitlines():
+        fields = line.split()
+        if len(fields) == 3:
+            addresses[fields[2]] = int(fields[0], 16)
+    for name in ("panel_uart_drain_rx", "panel_uart_isr"):
+        require(0x40100000 <= addresses.get(name, 0) < 0x40108000, name + " outside IRAM")
+    for name in (
+        "system_uart_swap",
+        "gienah_sdk_panel_uart_init",
+        "gienah_sdk_panel_uart_read",
+        "gienah_sdk_panel_uart_try_write",
+    ):
+        require(name in addresses, "Missing gateway symbol " + name)
+    heap_start = (addresses["_heap_start"] + 7) & ~7
+    heap_bytes = 0x3FFFC000 - heap_start - 8
+    require(0x3FFE8000 <= heap_start and heap_bytes > 0, "SDK heap unavailable")
+    return {
+        "sdk_initial_heap_bytes": heap_bytes,
+        "iram_remaining_bytes": 0x40108000 - addresses["_text_end"],
+    }
 
 
 def boot_check(flavor, installed, candidate, valid):
@@ -84,6 +122,7 @@ def boot_check(flavor, installed, candidate, valid):
             candidate,
         ],
         cwd=ROOT,
+        check=False,
         capture_output=True,
         text=True,
     )
@@ -97,6 +136,7 @@ def boot_check(flavor, installed, candidate, valid):
 def main():
     rows = []
     update = {}
+    device_id = os.getenv("GIENAH_DEVICE_ID", "esp8266-001")
     for board, profiles in MATRIX.items():
         for profile in profiles:
             plan = load(profile, board)
@@ -115,7 +155,7 @@ def main():
                 ("gienah-node", b"[IoT] Flash config ready", plan.iot),
                 ("gienah-panel", b"Gienah Panel | KEY0", plan.panel),
                 ("http-server", b"/api/login", plan.web),
-                ("mqtt-client", b"iot/devices/esp8266-001/commands", plan.mqtt),
+                ("mqtt-client", f"iot/devices/{device_id}/commands".encode(), plan.mqtt),
                 ("ota", b"REBOOT_PENDING", plan.ota),
             )
             for component, marker, enabled in markers:
@@ -148,6 +188,7 @@ def main():
                     body[0] == 0xE9 and body[-16:-12] not in (b"GNBE", b"GNSE"),
                     "Expected direct ROM image",
                 )
+            limits = check_gateway(plan, image.parent) if plan.paired and board == SDK else {}
             rows.append(
                 dict(
                     board=board,
@@ -158,6 +199,7 @@ def main():
                     image_bytes=len(body),
                     static_ram_bytes=meta["static_ram_bytes"],
                     sha256=meta["files"][image.name]["sha256"],
+                    **limits,
                 )
             )
     boot_check("sdk", update[SDK], update[ESP], False)

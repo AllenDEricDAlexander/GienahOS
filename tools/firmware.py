@@ -448,6 +448,12 @@ def main():
         raise ValueError(
             "Serial flash supports physical ESP8266 only. Use factory.bin with a suitable STM32 programmer."
         )
+    if plan.paired and args.action in {"test", "run"}:
+        if args.profile not in {"node-gateway", "panel-paired"}:
+            raise ValueError("The two-guest QEMU harness requires the built-in paired profiles")
+        entry = "test_paired_system.py" if args.action == "test" else "paired_qemu.py"
+        subprocess.run([sys.executable, ROOT / "tools" / entry], check=True)
+        return
     if args.action == "test" and not (plan.shell or plan.web):
         raise ValueError("The test suite requires a shell or a headless web listener")
     image = build(plan)

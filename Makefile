@@ -16,6 +16,7 @@ PYTHON ?= python3
 FIRMWARE = $(PYTHON) tools/firmware.py
 SELECT = --profile "$(PROFILE)" $(BOARD_OPT)
 
+.PHONY: test-panel-link test-paired test-paired-ui qemu-paired
 .PHONY: all test build-esp8266 image-esp8266 image-esp8266-wifi probe-esp8266 \
         flash-esp8266 flash-esp8266-wifi flash-monitor-esp8266 flash-monitor-esp8266-wifi \
         monitor-esp8266 sync-env build-stm32 build-qemu-esp8266 build-qemu-stm32 \
@@ -52,6 +53,9 @@ test:
 	cargo test --locked -p gienah-service --features tft-display --test tft_display
 	cargo test --locked -p gienah-service --features tft-monitor --lib tft::monitor
 	cargo test --locked -p gienah-panel
+	cargo test --locked -p gienah-panel --features panel-link
+	cargo test --locked -p gienah-service --features panel-link --lib
+	cargo test --locked -p gienah-node --features web,mqtt,ota,panel-link,sdk-hosted
 	cargo test --locked --manifest-path bootloader/stm32/Cargo.toml -p gienah-bootloader-stm32 --features stm32f103ze
 	cargo test --locked -p gienah-node
 	@set -e; for features in web mqtt shell,ota web,mqtt,ota,shell web,mqtt,ota,sdk-hosted; do \
@@ -68,7 +72,7 @@ test:
 	@set -e; for feature in shell http-server mqtt-client wifi-scan led-effect ota json crypto; do \
 		cargo check --locked -p gienah-service --no-default-features --features "$$feature"; \
 	done
-	$(PYTHON) -B app/gienah-node/assets/test_generate.py
+	$(PYTHON) -B -m unittest discover -s app/gienah-node/assets -p 'test_*.py'
 	$(PYTHON) -m unittest discover -s tools -p 'test_*.py'
 
 test-images:
@@ -126,6 +130,18 @@ qemu-stm32:
 
 test-runtime:
 	$(PYTHON) tools/test_qemu.py
+
+test-panel-link:
+	$(PYTHON) -B tools/test_panel_link_qemu.py
+
+test-paired:
+	$(PYTHON) -B tools/test_paired_system.py
+
+test-paired-ui:
+	uv run --with playwright python -B tools/test_paired_system.py --browser
+
+qemu-paired:
+	$(PYTHON) -B tools/paired_qemu.py
 
 test-stress:
 	$(PYTHON) tools/test_qemu_stress.py

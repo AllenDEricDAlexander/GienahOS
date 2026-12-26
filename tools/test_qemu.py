@@ -37,7 +37,7 @@ MATRIX = {
         ),
     ),
     "arm": (ARM, ("core", "diagnostics", "dual-slot")),
-    "stm32-core": (STM32_CORE, ("core", "diagnostics", "files")),
+    "stm32-core": (STM32_CORE, ("core", "diagnostics", "files", "panel")),
 }
 
 
@@ -199,11 +199,45 @@ def exercise_devices(s, esp, oled):
         s.cmd("dev", "uart0", absent=("disp0",))
 
 
+def exercise_panel(s):
+    def frames():
+        text = s.cmd("board lcd", "TFT 480x320 RGB565", "fx=on")
+        match = re.search(r"frames=(\d+)", text)
+        check(match, text)
+        return int(match[1])
+
+    def press(name, mask, mode, count):
+        # Only change the input level. The actual scanner debounces it and
+        # the RTOS output task applies the new mode, even while a key is held.
+        s.cmd(f"board {name} down", f"Simulated {name} down")
+        s.until("panel status", rf"mode={mode} .*pressed=0x{mask:x} events={count}\b")
+        s.cmd("board keys", "KEY1(PE3)=", "KEY2(PE2)=", "=down")
+        s.cmd(f"board {name} up", f"Simulated {name} up")
+        s.until("panel status", rf"mode={mode} .*pressed=0x0 events={count}\b")
+
+    s.cmd("panel", "mode=SLOW", "beep=off", "events=0")
+    press("key0", 1, "FAST", 1)
+    press("key0", 1, "DOUBLE", 2)
+    press("key1", 2, "FAST", 3)
+    s.cmd("panel status", "beep_edges=0")
+    press("key2", 4, "SOS", 4)
+    before = frames()
+    s.until("panel status", "mode=SOS led=on beep=on")
+    s.until("panel status", "mode=SOS led=off beep=off")
+    check(frames() > before, "Animation stalled during SOS")
+    press("wk_up", 8, "OFF", 5)
+    s.cmd("panel", "mode=OFF led=off beep=off")
+    press("wk_up", 8, "FAST", 6)
+    s.cmd("panel", "beep=off", "key0=2 key1=1 key2=1 key_up=2")
+    s.cmd("panel slow", "mode=SLOW")
+    if s.plan.watchdog:
+        s.cmd("sys", "Watchdog enabled=true clients=3", "expired=false")
+
+
 def exercise_core_board(s, banner, devices, demo):
     check("STM32F103ZET6" in banner and "QEMU lm3s6965evb" in banner, banner)
-    model, jedec = (
-        ("GD25Q128", "C84018") if demo or s.plan.filesystem == "flash" else ("W25Q128", "EF4018")
-    )
+    gd = demo or s.plan.panel or s.plan.filesystem == "flash"
+    model, jedec = ("GD25Q128", "C84018") if gd else ("W25Q128", "EF4018")
     check("24C02 ACK at 0x50" in banner and f"{model} JEDEC={jedec}" in banner, banner)
     check(model in devices, devices)
     check("flash0" in devices and "wifi0" not in devices and "ble0" not in devices, devices)
@@ -211,21 +245,29 @@ def exercise_core_board(s, banner, devices, demo):
     check(("files=0xffe000,0xfff000" in parts) == (s.plan.filesystem == "flash"), parts)
     s.cmd(
         "board",
-        "LED0(PB5)=" + ("blink" if demo else "on"),
+        "LED0(PB5)=" + ("panel" if s.plan.panel else "blink" if demo else "on"),
         "LED1(PE5)=off",
         "KEY0(PE4)=up",
         "WK_UP(PA0)=up",
     )
     s.cmd("board led1 on", "LED1(PE5)=on")
-    s.cmd("board key0 down", "KEY0(PE4)=down", "WK_UP(PA0)=up")
-    s.cmd("board wk_up down", "KEY0(PE4)=down", "WK_UP(PA0)=down")
-    s.cmd("board key0 up", "KEY0(PE4)=up", "WK_UP(PA0)=down")
-    s.cmd("board wk_up up", "WK_UP(PA0)=up")
+    if s.plan.panel:
+        exercise_panel(s)
+        for pin in (24, 66, 67):  # PB8 buzzer, PE2/PE3 buttons
+            s.cmd(f"gpio mode {pin} out", "resource busy")
+    else:
+        s.cmd("board key0 down", "KEY0(PE4)=down", "WK_UP(PA0)=up")
+        s.cmd("board wk_up down", "KEY0(PE4)=down", "WK_UP(PA0)=down")
+        s.cmd("board key0 up", "KEY0(PE4)=up", "WK_UP(PA0)=down")
+        s.cmd("board wk_up up", "WK_UP(PA0)=up")
+        if "tft-display" in s.plan.services:
+            s.cmd("board lcd", "TFT 480x320 RGB565", "fx=on")
+        else:
+            s.cmd("board lcd", "TFT unavailable in QEMU")
     s.cmd("board led1 off", "LED1(PE5)=off")
-    s.cmd("board lcd", "TFT unavailable in QEMU")
     s.cmd("board eeprom 255", "24C02[255]=0xFF")
     s.cmd("board eeprom 256", "Usage:")
-    if demo:
+    if demo or s.plan.panel:
         s.cmd("board sram", "Unsupported", absent=("PASS",))
     # PA0 is also ADC1_IN0/TIM2_CH1. Neither path can reconfigure the key.
     for command in ("pwm set 0 1000 500", "pwm off 0", "adc 0", "adc 8", "adc 9"):
@@ -235,7 +277,7 @@ def exercise_core_board(s, banner, devices, demo):
     # PA11/12 USB, PA13/14 debug, BOOT1, SDIO, LSE, SRAM, LCD and out-of-range.
     for pin in (11, 12, 13, 14, 18, 40, 46, 47, 48, 50, 71, 80, 106, 108, 112):
         s.cmd(f"gpio set {pin} 1", "invalid or reserved")
-    for pin in (66, 86, 102):  # PE2, PF6, PG6 on the headers
+    for pin in ((86, 102) if s.plan.panel else (66, 86, 102)):  # PF6, PG6, optional PE2
         s.cmd(f"gpio mode {pin} out", "OutputPushPull")
         s.cmd(f"gpio tog {pin}", "toggled => 1")
         s.cmd(f"gpio get {pin}", f"GPIO {pin} == 1")
@@ -369,6 +411,9 @@ def test_plan(plan, image):
             ("sensor_tx", demo),
             ("worker_rx", demo),
             ("led_blinky", demo and not network),
+            ("panel_keys", plan.panel),
+            ("panel_signal", plan.panel),
+            ("tft_anim", "tft-display" in plan.services),
             ("iot_led_fx", network),
             ("iot_btn_rst", network),
             ("iot_mqtt", mqtt),
@@ -388,6 +433,8 @@ def test_plan(plan, image):
         if demo:
             exercise_devices(s, esp, "ssd1306" in plan.drivers)
             s.until("stats", r"heartbeats=[1-9]\d*s, packets=[1-9]\d*, led_toggles=[1-9]")
+        elif plan.panel:
+            s.cmd("stats", "mode=SLOW", "beep=off", "fx=on", "frames=")
         else:
             s.cmd("stats", "Unknown command")
         if plan.profile == "core":

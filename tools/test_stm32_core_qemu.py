@@ -84,8 +84,14 @@ def exercise(exe, profile, reuse):
         if plan.filesystem == "ram":
             s.paste("board sram", "Unsupported")
             s.cmd("fs info", "FS Ram")
-            s.until("stats", r"heartbeats=[1-9]\d*s, packets=[1-9]\d*, led_toggles=[1-9]")
-        s.until("sys", r"Watchdog enabled=true clients=1 feeds=[1-9]\d* expired=false")
+            if plan.panel:
+                s.cmd("stats", "mode=SLOW", "beep=off", "TFT offline")
+                s.cmd("panel double", "mode=DOUBLE")
+                s.until("panel status", r"mode=DOUBLE .*beep=off .*led_edges=[3-9]\d*")
+            else:
+                s.until("stats", r"heartbeats=[1-9]\d*s, packets=[1-9]\d*, led_toggles=[1-9]")
+        clients = 3 if plan.panel else 1
+        s.until("sys", rf"Watchdog enabled=true clients={clients} feeds=[1-9]\d* expired=false")
         # The optional animation task must not start without the panel.
         s.cmd("ps", *(t for t in plan.task_stacks if t != "tft_anim"), absent=("tft_anim",))
         s.cmd("free", "failed=0")
@@ -114,5 +120,5 @@ if __name__ == "__main__":
     )
     parser.add_argument("--reuse", action="store_true", help="Test existing hardware artifacts")
     args = parser.parse_args()
-    for name in ("diagnostics", "core", "files"):
+    for name in ("diagnostics", "core", "files", "panel"):
         exercise(args.qemu, name, args.reuse)

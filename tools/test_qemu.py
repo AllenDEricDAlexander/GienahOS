@@ -290,9 +290,118 @@ def exercise_panel(s):
     s.cmd("board mpu y-", "Simulated mpu y-")
     settled_motion((0, -1000, 0))
     s.cmd("sensors save", "store=saved")
+    exercise_panel_io(s)
     s.cmd("board eeprom 0", "24C02[0]=0xFF")
     if s.plan.watchdog:
         s.cmd("sys", "Watchdog enabled=true clients=5", "expired=false")
+
+
+
+def exercise_panel_io(s):
+    """Run electrical input simulations through the actual peripheral task."""
+    def tap(x, y):
+        s.cmd(f"board touch {x} {y}", "Simulated touch")
+        time.sleep(0.09)
+        s.cmd("board touch up", "Simulated touch up")
+        time.sleep(0.06)
+
+    s.cmd("io", "page=overview", "mode=pattern", "matrix_error=None", "mcu_centi_c=",
+          "pa1=pot", "ir=true", "touch=default", absent=("mcu_centi_c=--",))
+    s.cmd("board touch 480 320", "Usage:")
+    s.cmd("board pot 4096", "Usage:")
+    s.cmd("board ir 123", "Usage:")
+    s.cmd("io brightness 101", "Usage:")
+    s.cmd("board lcd logo", "view=logo")
+    tap(220, 300)
+    s.cmd("io", "page=overview", "taps=0")
+    s.cmd("board lcd monitor", "view=monitor")
+    tap(220, 300)
+    s.until("io", "page=lights")
+    tap(430, 82)
+    s.cmd("io", "mode=chase", "taps=2")
+    tap(210, 155)
+    s.cmd("io", "brightness=48")
+    tap(411, 117)
+    s.cmd("io", "running=false")
+    tap(411, 117)
+    s.cmd("io", "running=true")
+    tap(412, 195)
+    s.cmd("sensors", "mode=manual theme=dark")
+    tap(206, 195)
+    s.until("sensors", "mode=auto theme=light")
+    s.cmd("board pot 1024", "Simulated pot")
+    tap(390, 250)
+    s.until("io", r"brightness=25 .*knob=true")
+    s.cmd("io bar level", "policy=Level")
+    s.until("io", "bar=0x03")
+    s.cmd("board pot 4095", "Simulated pot")
+    s.until("io", "brightness=100")
+    s.until("io", "bar=0xFF")
+    s.cmd("io bar 0x5a", "policy=Fixed")
+    s.until("io", "bar=0x5A")
+    s.cmd("io bar follow", "policy=Follow")
+    s.cmd("io pa1 touch", "pa1=touch")
+    for command in ("pwm set 1 1000 500", "adc 1", "gpio mode 1 out"):
+        s.cmd(command, "resource busy")
+    s.cmd("board cap down", "Simulated cap down")
+    s.until("io", r"cap=true .*cap_events=1")
+    s.cmd("io", "page=clock", "cap_events=1")
+    s.cmd("board cap up", "Simulated cap up")
+    s.until("io", "cap=false")
+    s.cmd("io pa1 off", "pa1=off")
+    s.cmd("pwm set 1 1000 500", "50.0% duty")
+    s.cmd("io pa1 touch", "Busy")
+    s.cmd("pwm off 1", "disabled")
+    s.cmd("io pa1 pot", "pa1=pot")
+    s.cmd("board ir 43", "Simulated ir 43")
+    s.until("io", "page=overview")
+    s.cmd("io ir learn prev", "learning=Some(Prev)")
+    s.cmd("board ir 99", "Simulated ir 99")
+    s.until("io", "learning=None")
+    s.cmd("io", "page=overview")
+    s.cmd("board ir 99", "Simulated ir 99")
+    s.until("io", "page=clock")
+    s.cmd("io ir reset", "learning=None")
+    s.cmd("rtc set 2025-02-29 01:23:45", "rtc error=InvalidChannel")
+    s.cmd("rtc set 2028-02-28 23:59:58", "source=SOFTWARE")
+    s.cmd("rtc alarm 00:00", "enabled=on")
+    s.until("io", "alarm_ringing=true")
+    s.cmd("rtc", "time=2028-02-29 00:00")
+    s.until("panel", "led=on beep=on")
+    tap(120, 235)  # first tap dismisses an alert without changing the alarm
+    s.until("io", "alarm_ringing=false")
+    s.cmd("rtc", "enabled=on")
+    tap(120, 235)
+    tap(170, 181)
+    tap(430, 181)
+    s.cmd("rtc", "alarm=01:01:00 enabled=off")
+    s.cmd("rtc alarm clear", "alarm=unset")
+    tap(240, 66)
+    s.cmd("io", "page=edit")
+    tap(123, 117)  # 2029, February clamps to 28
+    tap(123, 209)  # hour +1
+    tap(357, 251)
+    s.cmd("rtc", "2029-02-28 01:00")
+    tap(240, 66)
+    tap(203, 117)
+    tap(123, 251)
+    s.cmd("rtc", "2029-02-28 01:00")
+    # Recalibration exercises the other pair of EEPROM slots. The saved
+    # six-axis record must remain valid and its first byte must be unchanged.
+    tap(378, 232)
+    s.until("io", r"cal=Some\(0\)")
+    for i, (x, y) in enumerate(((30, 30), (450, 30), (450, 290), (30, 290))):
+        tap(x, y)
+        if i < 3:
+            s.until("io", rf"cal=Some\({i+1}\)")
+    s.until("io", "touch=eeprom")
+    s.cmd("board eeprom 64", "24C02[64]=0x54")
+    s.cmd("board eeprom 128", "24C02[128]=0x4D")
+    s.cmd("sensors cal", "accel=ready")
+    tap(72, 300)
+    s.cmd("io", "page=overview")
+    s.cmd("io mode pattern", "mode=pattern")
+    s.cmd("io brightness 58", "brightness=58")
 
 
 def exercise_core_board(s, banner, devices, demo):
@@ -314,7 +423,7 @@ def exercise_core_board(s, banner, devices, demo):
     s.cmd("board led1 on", "LED1(PE5)=on")
     if s.plan.panel:
         exercise_panel(s)
-        for pin in (24, 66, 67, 88):  # PB8 buzzer, PE2/PE3 buttons, PF8 light
+        for pin in (8, 24, 25, *range(32, 40), 66, 67, 88):  # panel, IR, matrix and bar
             s.cmd(f"gpio mode {pin} out", "resource busy")
     else:
         s.cmd("board key0 down", "KEY0(PE4)=down", "WK_UP(PA0)=up")

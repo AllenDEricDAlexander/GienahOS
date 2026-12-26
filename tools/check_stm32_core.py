@@ -3,7 +3,7 @@
 # requires-python = ">=3.9"
 # dependencies = ["pyserial==3.5"]
 # ///
-"""Inspect the V1.3 diagnostics firmware after a manual reset. Never flash."""
+"""Inspect ZET6 diagnostics or panel firmware after a reset. Never flash or sound the buzzer."""
 
 import argparse
 import re
@@ -20,19 +20,22 @@ def prompt(port, timeout):
     text = data.decode("utf-8", errors="replace").replace("\r", "")
     print(text, end="", flush=True)
     if "gienah> " not in text or re.search(r"PANIC|HardFault|Stack overflow", text):
-        raise ValueError("未正常进入 Shell，请检查复位、BOOT0、USB_TTL 和 JP3 跳帽")
+        raise ValueError("未正常进入 Shell，请检查复位、BOOT0、USB_TTL 和串口跳帽")
     return text
 
 
 def check_board(port):
-    print("串口已打开，请松开 KEY0，在 30 秒内按一下 RESET。", flush=True)
+    print("串口已打开，请松开所有按键，在 30 秒内按一下 RESET。", flush=True)
     boot = prompt(port, 30)
+    panel = "Board: STM32F103ZET6 Puzhong F103-Z400" in boot and "Gienah Panel |" in boot
+    diagnostics = "Board: STM32F103ZET6 ALIENTEK Core Board V1.3" in boot
     if (
-        "Board: STM32F103ZET6 ALIENTEK Core Board V1.3" not in boot
+        not (panel or diagnostics)
         or "USART1 PA9(TX)/PA10(RX)" not in boot
         or "BOOT CONFIRMED" in boot
     ):
-        raise ValueError("未识别到 V1.3 直启硬件镜像，已停止发送命令")
+        raise ValueError("未识别到 ZET6 diagnostics 或 panel 直启硬件镜像，已停止发送命令")
+    tft = "TFT 480x320 RGB565" in boot
 
     def query(line):
         port.write((line + "\r\n").encode("ascii"))
@@ -42,16 +45,38 @@ def check_board(port):
         return text
 
     def counters():
-        values = []
-        for command, pattern in (
-            ("uptime", r"\((\d+) ticks\).*Context switches: (\d+)"),
-            ("sys", r"Watchdog enabled=true clients=1 feeds=(\d+) expired=false"),
-            ("stats", r"heartbeats=(\d+)s, packets=(\d+), led_toggles=(\d+)"),
+        values = {}
+        clients = 3 if panel else 1
+        for command, pattern, labels in (
+            ("uptime", r"\((\d+) ticks\).*Context switches: (\d+)", ("tick", "任务切换")),
+            ("sys", rf"Watchdog enabled=true clients={clients} feeds=(\d+) expired=false", ("喂狗",)),
         ):
             match = re.search(pattern, query(command))
             if not match:
-                raise ValueError(f"{command} 输出异常，请确认已刷入 diagnostics")
-            values.extend(map(int, match.groups()))
+                raise ValueError(f"{command} 输出异常")
+            values.update(zip(labels, map(int, match.groups())))
+        stats = query("stats")
+        if panel:
+            match = re.search(
+                r"mode=SLOW led=(?:on|off) beep=off pressed=0x0 events=0 switches=0 "
+                r"led_edges=(\d+) beep_edges=0\b",
+                stats,
+            )
+            if not match:
+                raise ValueError("请检查 panel 默认慢闪、蜂鸣器静音和按键释放状态")
+            values["LED 翻转"] = int(match[1])
+            if tft:
+                frame = re.search(r"backlight=on MADCTL=0xe0 fx=on frames=(\d+)", stats)
+                if not frame:
+                    raise ValueError("TFT 动画未运行")
+                values["动画帧"] = int(frame[1])
+            elif "TFT offline" not in stats:
+                raise ValueError("无法识别 TFT 状态")
+        else:
+            match = re.search(r"heartbeats=(\d+)s, packets=(\d+), led_toggles=(\d+)", stats)
+            if not match:
+                raise ValueError("stats 输出异常，请确认已刷入 diagnostics")
+            values.update(zip(("心跳", "消息", "LED 翻转"), map(int, match.groups())))
         return values
 
     issues = []
@@ -61,17 +86,22 @@ def check_board(port):
         issues.append("未进入 72 MHz 外部时钟模式，请检查 X1 和供电")
     before = counters()
     tasks = query("ps")
-    for name in ("IDLE", "os_shell", "led_blinky", "worker_rx", "sensor_tx"):
+    workers = ("panel_keys", "panel_signal") if panel else ("led_blinky", "worker_rx", "sensor_tx")
+    if tft:
+        workers += ("tft_anim",)
+    for name in ("IDLE", "os_shell", *workers):
         if not re.search(rf"^\d+\s+{name}\s", tasks, re.MULTILINE):
             issues.append(f"缺少任务 {name}")
     if "failed=0" not in query("free"):
         issues.append("堆分配异常")
     if "FS Ram dirty=false" not in query("fs info"):
-        issues.append("诊断版 RAM 文件卷状态异常")
-    if "LED0(PB5)=blink LED1(PE5)=off KEY0(PE4)=up WK_UP(PA0)=up" not in query(
-        "board keys"
-    ):
-        issues.append("检查 LED1 和两个按键的初始电平")
+        issues.append("RAM 文件卷状态异常")
+    owner = "panel" if panel else "blink"
+    expected = f"LED0(PB5)={owner} LED1(PE5)=off KEY0(PE4)=up WK_UP(PA0)=up"
+    if panel:
+        expected += " KEY1(PE3)=up KEY2(PE2)=up"
+    if expected not in query("board keys"):
+        issues.append("检查 LED1 和按键的初始电平")
     parts = query("parts")
     if (
         not any(
@@ -91,16 +121,14 @@ def check_board(port):
         issues.append("检查 PB6/PB7 上的 24C02")
     time.sleep(1.3)
     after = counters()
-    for name, a, b in zip(
-        ("tick", "任务切换", "喂狗", "心跳", "消息", "LED 翻转"), before, after
-    ):
-        if b <= a:
+    for name, value in before.items():
+        if after[name] <= value:
             issues.append(f"{name}计数未增长")
     if issues:
         raise ValueError("、".join(issues))
-    print(
-        "\n[PASS] 启动、时钟配置、任务、喂狗计数、RAM 卷、板载存储探测和按键初始状态正常。"
-    )
+    print(f"\n[PASS] {', '.join(after)} 计数递增，启动、时钟、任务、RAM 卷、存储和按键状态正常。")
+    if panel and not tft:
+        print("TFT 离线，已跳过动画帧检查。")
 
 
 def main():

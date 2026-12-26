@@ -252,7 +252,7 @@ def resolve(data, board, name, qemu=False):
     if not sdk:
         task_stacks["IDLE"] = 1024
         if shell:
-            task_stacks["os_shell"] = 2304 if arm else 3328
+            task_stacks["os_shell"] = 3072 if panel else 2304 if arm else 3328
         if demo:
             task_stacks.update(worker_rx=1152 if arm else 1408, sensor_tx=768, led_blinky=768)
         if panel:

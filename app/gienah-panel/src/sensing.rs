@@ -3,6 +3,10 @@
 //! The sensor task owns its hardware and keeps all I/O outside the short
 //! critical section used to publish a coherent snapshot for the UI and Shell.
 
+mod kalman;
+mod motion;
+mod storage;
+
 use core::{cell::UnsafeCell, fmt::Write};
 use gienah_drivers::{MotionSample, Mpu6050};
 use gienah_os_core::{
@@ -15,6 +19,8 @@ use gienah_os_core::{
     resource::Owner,
     watchdog,
 };
+use motion::Processor;
+use storage::Record;
 
 pub const LIGHT_THRESHOLD_RAW: u16 = 1800;
 pub const DARK_THRESHOLD_RAW: u16 = 2600;
@@ -43,7 +49,9 @@ pub struct Readings {
     pub light_pct: Option<u8>,
     pub dark: bool,
     pub automatic: bool,
+    /// Calibrated and filtered data used by the display and the status command.
     pub motion: Option<MotionSample>,
+    pub motion_heading: &'static str,
     pub address: Option<u8>,
     /// Count of successful motion measurements.
     pub samples: u32,
@@ -58,6 +66,7 @@ impl Readings {
             dark: true,
             automatic: true,
             motion: None,
+            motion_heading: "MPU6050",
             address: None,
             samples: 0,
             light_samples: 0,
@@ -125,6 +134,9 @@ impl LightFilter {
 struct State {
     readings: Readings,
     filter: LightFilter,
+    unfiltered: Option<MotionSample>,
+    storage_bus: Option<DeviceHandle>,
+    stored: Result<Option<Record>, HalError>,
 }
 
 impl State {
@@ -132,6 +144,9 @@ impl State {
         Self {
             readings: Readings::new(),
             filter: LightFilter::new(),
+            unfiltered: None,
+            storage_bus: None,
+            stored: Ok(None),
         }
     }
 
@@ -175,6 +190,7 @@ impl State {
 /// section; hardware calls and formatting are always outside it.
 pub struct Sensors {
     state: UnsafeCell<State>,
+    processor: SyncCell<Processor>,
 }
 
 // State contains only owned data and no callbacks. All references to it
@@ -185,6 +201,7 @@ impl Sensors {
     pub const fn new() -> Self {
         Self {
             state: UnsafeCell::new(State::new()),
+            processor: SyncCell::new(Processor::new()),
         }
     }
 
@@ -202,17 +219,143 @@ impl Sensors {
         light: Result<u16, HalError>,
         motion: Option<Result<MotionSample, HalError>>,
     ) {
+        // Keep calibration and all six divisions outside the IRQ mask. Shell
+        // commands only borrow the processor to copy status or change phase.
+        let processed = motion.and_then(|sample| {
+            self.processor.try_with(|p| {
+                let output = match sample {
+                    Ok(raw) => Ok(p.update(now, raw)),
+                    Err(e) => {
+                        p.interrupt();
+                        Err(e)
+                    }
+                };
+                (output, p.status().heading())
+            })
+        });
         self.with_state(|state| {
             state.record_light(now, light);
-            if let Some(sample) = motion {
+            if let Some((sample, heading)) = processed {
+                state.unfiltered = motion.and_then(Result::ok);
+                state.readings.motion_heading = heading;
                 state.record_motion(sample);
             }
         });
     }
 
+    fn restore(&self, bus: DeviceHandle) -> bool {
+        let stored = storage::load(bus);
+        if let Ok(Some(record)) = stored {
+            self.processor.try_with(|p| p.restore(record));
+        }
+        self.with_state(|state| {
+            state.storage_bus = Some(bus);
+            state.stored = stored;
+        });
+        matches!(stored, Ok(_) | Err(HalError::ProtocolError))
+    }
+
+    // The Shell runs below the sensor task. Copying a status or requesting a
+    // phase change cannot straddle a sensor release, even at a tick boundary.
+    fn control<R>(&self, f: impl FnOnce(&mut Processor) -> R) -> Option<R> {
+        port::with_critical_section(|| self.processor.try_with(f))
+    }
+
+    fn calibration(&self, args: &str, out: &mut dyn Write) -> core::fmt::Result {
+        if matches!(args, "zero" | "six" | "cancel") {
+            if args != "cancel" && self.snapshot().motion.is_none() {
+                return writeln!(out, "mpu=offline");
+            }
+            let reply = self.control(|p| p.request(args)).unwrap_or("busy");
+            return writeln!(out, "{reply}");
+        }
+        let Some(status) = self.control(|p| p.status()) else {
+            return writeln!(out, "busy");
+        };
+        let (bus, stored) = self.with_state(|state| (state.storage_bus, state.stored));
+        if args == "save" {
+            let (Some(bus), Some(record)) = (bus, status.record) else {
+                return writeln!(out, "complete six faces before saving");
+            };
+            if status.busy() {
+                return writeln!(out, "calibration in progress");
+            }
+            // The low priority shell task waits between EEPROM bytes. All
+            // sensor, display and key tasks run independently during the write.
+            return match storage::save(bus, record) {
+                Ok(()) => {
+                    self.with_state(|s| s.stored = Ok(Some(record)));
+                    writeln!(out, "store=saved")
+                }
+                Err(e) => writeln!(out, "store=error {e:?} (RAM unchanged)"),
+            };
+        }
+        let store = match stored {
+            Ok(Some(r)) if status.record == Some(r) => "saved",
+            Ok(Some(r))
+                if status
+                    .record
+                    .is_some_and(|v| v.negative == r.negative && v.positive == r.positive) =>
+            {
+                "accel"
+            }
+            _ if status.record.is_some() => "ram",
+            Ok(_) => "empty",
+            Err(_) => "error",
+        };
+        write!(
+            out,
+            "gyro={} accel={} faces={}/6 mask=0x{:02x} face={} stable={} filter=kalman store={}",
+            status.gyro(),
+            status.accel(),
+            status.mask.count_ones(),
+            status.mask,
+            status.current,
+            status.stable,
+            store
+        )?;
+        if let Some([x, y, z]) = status.bias {
+            write!(out, " bias_mdps={x},{y},{z}")?;
+        }
+        if let Some(r) = status.record {
+            let [x, y, z] = r.negative;
+            write!(out, " neg_mg={x},{y},{z}")?;
+            let [x, y, z] = r.positive;
+            write!(out, " pos_mg={x},{y},{z}")?;
+        }
+        writeln!(out)
+    }
+
+    fn raw(&self, out: &mut dyn Write) -> core::fmt::Result {
+        // Raw and processed channels must refer to exactly the same burst.
+        let (raw, processed, count) =
+            self.with_state(|s| (s.unfiltered, s.readings.motion, s.readings.samples));
+        let (Some(raw), Some(processed)) = (raw, processed) else {
+            return writeln!(out, "mpu=offline");
+        };
+        write!(out, "samples={count}")?;
+        for (name, [x, y, z]) in [
+            ("raw_mg", raw.accel_mg),
+            ("raw_mdps", raw.gyro_mdps),
+            ("accel_mg", processed.accel_mg),
+            ("gyro_mdps", processed.gyro_mdps),
+        ] {
+            write!(out, " {name}={x},{y},{z}")?;
+        }
+        writeln!(out, " temp_centi_c={}", raw.temp_centi_c)
+    }
+
     pub fn command(&self, args: &str, out: &mut dyn Write) {
         let readings = match args.trim() {
             "" | "status" => self.snapshot(),
+            "raw" => {
+                let _ = self.raw(out);
+                return;
+            }
+            arg @ ("cal" | "zero" | "six" | "cancel" | "save") => {
+                let _ = self.calibration(arg, out);
+                return;
+            }
             mode @ ("auto" | "dark" | "light") => self.with_state(|state| {
                 let automatic = mode == "auto";
                 let dark = if automatic {
@@ -228,7 +371,10 @@ impl Sensors {
                 state.readings
             }),
             _ => {
-                let _ = writeln!(out, "Usage: sensors [status|auto|dark|light]");
+                let _ = writeln!(
+                    out,
+                    "Usage: sensors [status|raw|cal|zero|six|cancel|save|auto|dark|light]"
+                );
                 return;
             }
         };
@@ -348,6 +494,7 @@ struct Worker<L> {
     light: L,
     mpu: Mpu6050,
     phase: MotionPhase,
+    restore_attempts: u8,
 }
 
 impl<L: Light> Worker<L> {
@@ -387,6 +534,7 @@ impl<L: Light> SensorTask<L> {
                 light,
                 mpu: Mpu6050::new(MPU_ADDRESS),
                 phase: MotionPhase::Initialize,
+                restore_attempts: 3,
             }),
             bus,
             heartbeat,
@@ -401,6 +549,14 @@ impl<L: Light> PeriodicTask for SensorTask<L> {
 
     fn step(&self, now: u32) {
         self.worker.try_with(|worker| {
+            // Retry a transient EEPROM NACK on the next two releases, while
+            // the MPU wakes. No late load may replace a user's calibration.
+            if worker.restore_attempts != 0 {
+                worker.restore_attempts -= 1;
+                if self.sensors.restore(self.bus) {
+                    worker.restore_attempts = 0;
+                }
+            }
             let light = worker.light.read_raw();
             let motion = worker.motion(now, self.bus);
             self.sensors.record(now, light, motion);
@@ -599,6 +755,28 @@ mod tests {
     }
 
     #[test]
+    fn shell_distinguishes_raw_filtered_and_offline_motion() {
+        let sensors = Sensors::new();
+        assert_eq!(command(&sensors, "zero"), "mpu=offline\n");
+        assert_eq!(command(&sensors, "raw"), "mpu=offline\n");
+        for i in 0..60 {
+            sensors.record(i * PERIOD_TICKS, Ok(1200), Some(Ok(MOTION)));
+        }
+        assert!(command(&sensors, "cal").contains("gyro=ready accel=raw"));
+        let raw = command(&sensors, "raw");
+        assert!(raw.contains("samples=60 raw_mg=1,-2,1000 raw_mdps=3,4,-5"));
+        assert!(raw.contains("accel_mg=1,-2,1000 gyro_mdps=0,0,0"));
+        assert_eq!(command(&sensors, "six"), "six started\n");
+        assert!(command(&sensors, "save").contains("complete six faces"));
+        sensors.record(3000, Ok(1200), Some(Ok(MOTION)));
+        assert_eq!(sensors.snapshot().motion_heading, "CAL 0/6");
+        assert!(command(&sensors, "cancel").contains("cancelled"));
+        sensors.record(3050, Ok(1200), Some(Err(HalError::BusNack)));
+        assert_eq!(command(&sensors, "raw"), "mpu=offline\n");
+        assert_eq!(sensors.snapshot().motion, None);
+    }
+
+    #[test]
     fn worker_uses_the_reserved_board_address_and_publishes_real_burst_samples() {
         struct FakeLight;
         impl Light for FakeLight {
@@ -612,6 +790,7 @@ mod tests {
             online: AtomicBool,
             calls: AtomicU32,
             bursts: AtomicU32,
+            eeprom_reads: AtomicU32,
         }
         struct MockBus {
             counters: &'static Counters,
@@ -647,6 +826,14 @@ mod tests {
                 wr: &[u8],
                 rd: &mut [u8],
             ) -> Result<(), HalError> {
+                if address == 0x50 {
+                    assert!(port::interrupts_enabled());
+                    if self.counters.eeprom_reads.fetch_add(1, Ordering::Relaxed) < 2 {
+                        return Err(HalError::BusNack);
+                    }
+                    rd.fill(0xff);
+                    return Ok(());
+                }
                 self.call(address)?;
                 assert_eq!(wr.len(), 1);
                 if rd.len() > 1 {
@@ -663,6 +850,7 @@ mod tests {
             online: AtomicBool::new(true),
             calls: AtomicU32::new(0),
             bursts: AtomicU32::new(0),
+            eeprom_reads: AtomicU32::new(0),
         }));
         let mut registers = [0; 128];
         registers[0x75] = 0x68;
@@ -686,7 +874,8 @@ mod tests {
         assert!(calls > 0);
         assert_eq!(sensors.snapshot().samples, 0);
         // We can reacquire the bus while the MPU/PLL settles; the worker
-        // performs no hardware transactions before the next eligible sample.
+        // performs no MPU transactions before the next eligible sample.
+        assert!(command(sensors, "cal").contains("store=error"));
         device::with_i2c_request(
             handle,
             IoOptions::new(Owner::GENERAL, Timeout::Immediate),
@@ -697,6 +886,9 @@ mod tests {
         assert_eq!(counters.calls.load(Ordering::Relaxed), calls);
         task.step(start.wrapping_add(100));
         assert_eq!(counters.bursts.load(Ordering::Relaxed), 1);
+        // NACK twice, then read both blank slots before the first sample.
+        assert_eq!(counters.eeprom_reads.load(Ordering::Relaxed), 4);
+        assert!(command(sensors, "cal").contains("store=empty"));
         let r = sensors.snapshot();
         assert_eq!(r.motion.unwrap().accel_mg, [0, 0, 1000]);
         assert_eq!(r.address, Some(0x68));

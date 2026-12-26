@@ -306,6 +306,7 @@ impl Panel {
             automatic: readings.automatic,
             dark: readings.dark,
             motion: readings.motion.map(|m| Motion {
+                heading: readings.motion_heading,
                 accel_mg: m.accel_mg,
                 gyro_mdps: m.gyro_mdps,
                 temp_centi_c: m.temp_centi_c,

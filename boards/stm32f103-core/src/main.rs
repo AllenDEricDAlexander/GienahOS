@@ -56,7 +56,7 @@ fn main() -> ! {
         Err(e) => kwarn!("24C02 offline: {:?}", e),
     }
     gienah_os::runtime::probe();
-    #[cfg(feature = "shell")]
+    #[cfg(all(feature = "shell", not(feature = "panel")))]
     gienah_os::runtime::start_shell().expect("start shell");
     #[cfg(feature = "panel")]
     {

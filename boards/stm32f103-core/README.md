@@ -32,6 +32,10 @@ make firmware BOARD=stm32f103-core PROFILE=panel
 | `panel sos`、`panel off` | 启动循环声光报警、关灯静音 |
 | `stats`、`board keys` | 前者同时显示面板、屏幕和传感器状态，后者显示四键状态，PA0 在串口中写作 `WK_UP` |
 | `sensors`、`sensors status` | 查询光敏原始值、相对亮度、主题、运动数据、芯片温度及采样计数 |
+| `sensors raw` | 同一组样本的原始值（`raw_mg`、`raw_mdps`）和处理结果（`accel_mg`、`gyro_mdps`），单位已换算 |
+| `sensors cal` | 校准阶段、已采面数、当前朝向、连续稳定样本数、三轴零偏和正负端点 |
+| `sensors zero`、`sensors six`、`sensors cancel` | 重新静止校零、启动六面采集、取消正在进行的采集 |
+| `sensors save` | 将整组有效参数写入板载 24C02 并回读校验 |
 | `sensors auto`、`sensors dark`、`sensors light` | 自动模式、强制深色、强制浅色。重启后恢复自动 |
 | `board lcd logo`、`board lcd monitor` | 常驻播放原 Logo 或返回实时状态页 |
 
@@ -47,13 +51,22 @@ make firmware BOARD=stm32f103-core PROFILE=panel
 
 - 顶栏显示相对光照、主题控制方式和系统运行时长。太阳为浅色，月亮为深色。
 - 外设区实心圆代表灯亮或蜂鸣器输出开启，空心圆代表关闭。按键按下时高亮，短按也会保留约 220 ms。下方是本次启动以来的次数。SOS 用红色显示。
-- 六轴区显示 MPU6050 的 X、Y、Z 三轴加速度（g）与角速度（°/s）以及芯片温度（°C）。没有进行零偏或重力校准，陀螺仪显示旋转速度，不能直接当作姿态角度。离线时显示 `--`，任务约每秒尝试重新连接。
+- 六轴区显示 MPU6050 的 X、Y、Z 三轴加速度（g）与角速度（°/s）以及芯片温度（°C）。加速度和角速度使用[校准与滤波](#mpu6050-校准)后的读数。陀螺仪显示旋转速度，不能直接当作姿态角度。离线时显示 `--`，任务约每秒尝试重新连接。
 - 资源区的静态 RAM 包含已预留的内核堆、静态任务栈和全局数据。堆内存单列堆内已分配量，两者有重叠，不应相加。堆占用达到 80% 后变为琥珀色，达到 90% 后变红。Flash 显示应用镜像大小和片内容量。底栏的 NOR 是已识别的外部 Flash 容量。容量按 KiB、MiB 换算。
 - 其余底栏数据来自看门狗、调度器的任务槽和当前时钟。启动时识别的外设和动态采样的外设分开显示。
 
 **光敏 LS1** 经 PF8 接 ADC3_IN6，光越强原始值越低。这里与 `adc 6` 的 PA6 / ADC1 不同。用四次 12 位采样的移动平均值计算相对亮度，范围为 0–100%，没有做 lux 标定。平均值持续 300 ms ≥ 2600 则切深色，持续 300 ms ≤ 1800 则切浅色，中间保留当前主题。光敏失联也保留当前主题。手动选择主题时照常采样。此功能改变配色，背光由 `board lcd on/off` 单独控制。
 
 **MPU6050** 与 24C02 共用 PB6/SCL、PB7/SDA，7 位地址 `0x68`。采用轮询，无需使用 PA15 中断线。[驱动](../../drivers/sensors/mpu6050.rs)先读 `WHO_AM_I`，再设置 ±2 g、±2000 °/s 量程与 50 Hz 芯片采样率。唤醒后释放总线，至少等待 100 ms 再采样，每次连续读取 14 字节。应用每秒读约 20 组，显示数值的刷新间隔约 160 ms。串口中 `accel_mg` 为千分之一 g，`gyro_mdps` 为千分之一度每秒，`temp_centi_c` 为百分之一摄氏度。接线参考《普中 STM32F1xx 开发攻略 V2.1（标准库版）》印刷页 321–324、610 和 [MPU6050 寄存器表](https://invensense.tdk.com/wp-content/uploads/2015/02/MPU-6000-Register-Map.pdf)。
+
+### MPU6050 校准
+
+1. 上电后静放板子。屏幕显示 `GYRO ZERO` 时正在等待静止窗口。连续 60 个稳定样本约需 3 秒，`sensors cal` 报告 `gyro=ready` 后即可使用。首次没有保存值时，启动校零要求各轴角速度绝对值不超过 5 °/s。有保存值时，会先应用它，再检查相对偏差。若温漂或更换传感器造成启动校零一直等待，确保板子静止后运行 `sensors zero`。手动校零放宽到 ±20 °/s，匀速绕重力轴旋转时可能把真实运动当作零偏。
+2. 运行 `sensors six`。屏幕朝上、朝下、四条边分别朝下，顺序不限。每个姿态尽量与水平或竖直方向对齐，用绝缘支撑托稳约 3 秒，避开按键、屏幕和线缆。每面需要连续 40 个稳定样本。看屏幕的 `CAL n/6` 或用 `sensors cal` 查询。重复姿态不增加计数，移动会清掉当前稳定窗口。若端点跨度或横向分量不合理，需重采对应姿态。采集时 `mask` 从低位到高位依次对应 X+、X−、Y+、Y−、Z+、Z−。
+3. `faces=6/6`、`accel=ready` 表示新参数已在 RAM 生效，屏幕恢复 `MPU6050 OK`。将板子放回水平面，用 `sensors raw` 对比同一时刻的两组数据。静止时三轴加速度合成值应接近 1 g，各轴角速度接近 0。转动时应仍能看到角速度变化。完成前可用 `sensors cancel` 放弃本轮采集，原有效参数继续使用。
+4. 确认后执行 `sensors save`，收到 `store=saved` 表示写后回读一致。只在手动保存时使用板载 24C02 的 `0x80–0xBF`，两个 32 字节槽通过序号、CRC32 和最后写入的提交标记切换。避免覆盖其他用途的数据，写入失败时 RAM 参数仍生效。重启后 `store=accel` 表示加速度参数匹配已保存值，陀螺仪已重新校零。无需每次开机都写 EEPROM。
+
+[校准算法](../../app/gienah-panel/src/sensing/motion.rs)用每轴正负向均值的中点计算零偏，用半差计算每 g 的响应，先减去零偏再按响应缩放。可参考 [ADI AN-1057 双点校准](https://www.analog.com/en/resources/app-notes/an-1057.html)。[软件滤波](../../app/gienah-panel/src/sensing/kalman.rs)在校准之后执行，使用六个独立的标量卡尔曼滤波器。静止时平滑噪声，变化较大时提高对新观测的权重。采样中断、长时间缺样或校准完成后重新建立滤波状态。没有将每帧加速度强制归一到 1 g，运动时仍可测量线性加速度。温度保留 MPU6050 芯片读数。
 
 ### 任务和显示服务
 
@@ -65,7 +78,7 @@ make firmware BOARD=stm32f103-core PROFILE=panel
 | `panel_signal` | 5 | 768 B | 每 5 ms 根据当前模式与时间更新两个输出，报警过程中不阻塞等待 |
 | `panel_sense` | 4 | 2048 B | 每 50 ms 独立采集六轴和光照，管理主题与恢复 |
 | `tft_anim` | 3 | 4096 B | 每 40 ms 检查画面，状态页只更新变化区域。屏幕未就绪时跳过此任务 |
-| `os_shell` | 2 | 2304 B | 处理串口命令，接收由 USART1 中断缓冲 |
+| `os_shell` | 2 | 3072 B | 处理串口命令，接收由 USART1 中断缓冲 |
 
 [应用层](../../app/gienah-panel/src/lib.rs)管理消抖、模式和静音优先规则，[显示服务](../../service/interaction/tft-display/mod.rs)管理图案、特效、背光和显示总线访问。[板级适配](src/bsp/hardware.rs)负责物理引脚和总线。灯效任务不持有屏幕锁。启用 `panel` 后不会启动遥测示例或第二个 DS0 闪烁任务。按键和声光功能不依赖 Wi-Fi、HTTP、MQTT 或屏幕在线。
 
@@ -157,9 +170,23 @@ uv run tools/check_stm32_core.py --port /dev/cu.usbserial-123
 
 ## 实板验证
 
-### 实时监测版
+### 六面校准与滤波
 
-本次在四键板上烧录的 `panel` 镜像为 160,112 字节，静态 RAM 为 33,160 字节。USB_TTL 回读与 BIN 一致。串口首次看到 `boot`、`splash`、`monitor` 的时间分别为 196、2,220、5,376 tick。动画计时为 3,000 ms，串口采样还包含首次整页绘制与查询间隔。
+四键板的校准版固件为 168,928 字节，静态 RAM 为 33,440 字节。经 USB_TTL 逐页写入、回读并和构建产物比对。该板在 ±2、±4、±8、±16 g 四档量程下，平放时原始合加速度都约为 0.852 g。下表为本次实板的六面采集结果，参数由这块板自行测得，其他板卡应单独校准。
+
+| 轴 | 正向均值 mg | 负向均值 mg | 零偏 mg | 灵敏度 mg/g |
+| --- | ---: | ---: | ---: | ---: |
+| X | 1018 | −977 | +20.5 | 997.5 |
+| Y | 974 | −1012 | −19.0 | 993.0 |
+| Z | 851 | −1160 | −154.5 | 1005.5 |
+
+正反面数据表明 Z 轴偏差主要来自零偏，灵敏度只比标称值高约 0.55%。[MPU6050 规格书第 13 页](https://invensense.tdk.com/wp-content/uploads/2015/02/MPU-6000-Datasheet.pdf#page=13)列出的 Z 轴初始零偏典型值为 ±80 mg。仅凭本板的六面结果无法判断偏移的具体物理成因。
+
+板载 24C02 的校准区写入前已确认空白，保存后独立回读校验 CRC32。复位后六个端点全部恢复，陀螺仪再次自动校零。屏幕朝上静置 37 秒，共记录 294 组同帧串口快照。平均合加速度从 0.854 g 校正到 1.002 g，三轴角速度均值分别为 −0.003、−0.013、+0.004 °/s。相较原始读数，各轴加速度标准差下降 56%–78%，角速度标准差下降 74%–80%。结果来自同一块板的静态实测，未使用精密转台验证动态精度。
+
+### 实时监测版（校准前）
+
+校准前的四键板 `panel` 镜像为 160,112 字节，静态 RAM 为 33,160 字节。USB_TTL 回读与 BIN 一致。串口首次看到 `boot`、`splash`、`monitor` 的时间分别为 196、2,220、5,376 tick。动画计时为 3,000 ms，串口采样还包含首次整页绘制与查询间隔。
 
 MPU6050 的 `WHO_AM_I` 为 `0x68`。59.5 秒内收到 1,190 组运动样本。实物遮挡和移开 LS1 时，原始值范围为 1,574–3,214，相对光照为 22%–62%，深浅主题均成功自动切换。倾斜时观测到单轴角速度绝对值最高约 67°/s。这些数据仅记录当时的实验条件，未作传感器校准。
 
@@ -185,7 +212,7 @@ MPU6050 的 `WHO_AM_I` 为 `0x68`。59.5 秒内收到 1,190 组运动样本。�
 | 独立看门狗 | 停止心跳后，喂狗计数停止增长，约 8.05 秒后自动重启，串口报告 `reset=IWDG` |
 | TFT | 静态画面 480×320 共 153,600 个像素逐个比对通过。动态画面连续读回 256 帧及回绕后的两帧，逐帧显存校验值与主机渲染一致。穿插 SRAM 抽检后画面保持，关闭特效后恢复静态画面 |
 
-`core`、`files` 的引导和外部 NOR 文件写入由构建、主机测试及仿真覆盖。本次未在实板上擦写外部 NOR 或写入 EEPROM，也未进行物理断电试验。
+`core`、`files` 的引导和外部 NOR 文件写入由构建、主机测试及仿真覆盖。该轮诊断未在实板上擦写外部 NOR 或写入 EEPROM，也未进行物理断电试验。
 
 ## 目标配置和连线
 
@@ -213,7 +240,7 @@ python3 tools/test_qemu_stress.py stm32-core stm32-files
 make qemu BOARD=stm32f103-core PROFILE=diagnostics
 ```
 
-常规回归使用原版 QEMU 的 `lm3s6965evb`，运行 Cortex-M3 指令、SysTick、异常和任务切换，串口为 PL011。引脚检查、PWM 参数计算及 SPI NOR 驱动与实板共用，电平、ADC、I²C 应答、SPI 对端均为模拟数据。`core` 模拟 W25Q128，`diagnostics`、`files` 和 `panel` 模拟实测的 GD25Q128。可用 `board key0 down`、`board key0 up`、`board wk_up down`、`board wk_up up` 注入按键。`panel` 还接受 `board key1 down`、`board key1 up`、`board key2 down`、`board key2 up`。只注入原始按键电平，消抖和模式切换由实际应用执行。可用 `board light 3500`、`board light 1200`、`board light off` 模拟暗、亮及光敏离线。`board mpu off`、`board mpu on` 验证离线和重新识别。模拟 TFT 检查绘制区域和刷新帧数。实板不支持按键注入。仿真里的 `board sram` 返回 `Unsupported`。
+常规回归使用原版 QEMU 的 `lm3s6965evb`，运行 Cortex-M3 指令、SysTick、异常和任务切换，串口为 PL011。引脚检查、PWM 参数计算及 SPI NOR 驱动与实板共用，电平、ADC、I²C 应答、SPI 对端均为模拟数据。`core` 模拟 W25Q128，`diagnostics`、`files` 和 `panel` 模拟实测的 GD25Q128。可用 `board key0 down`、`board key0 up`、`board wk_up down`、`board wk_up up` 注入按键。`panel` 还接受 `board key1 down`、`board key1 up`、`board key2 down`、`board key2 up`。只注入原始按键电平，消抖和模式切换由实际应用执行。可用 `board light 3500`、`board light 1200`、`board light off` 模拟暗、亮及光敏离线。`board mpu off`、`board mpu on` 验证离线和重新识别。用 `board mpu z+` 等命令模拟带偏置的六个静止面（`x+`、`x-`、`y+`、`y-`、`z+`、`z-`），可完成静止校零、六面采集、滤波和校准区写入回读。模拟 EEPROM 的数据只在当前仿真进程内保留。模拟 TFT 检查绘制区域和刷新帧数。实板不支持按键注入。仿真里的 `board sram` 返回 `Unsupported`。
 
 ### 可选的硬件镜像回归
 

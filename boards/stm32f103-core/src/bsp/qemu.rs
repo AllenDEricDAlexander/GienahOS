@@ -88,33 +88,32 @@ impl gienah_panel::sensing::Light for Light {
 #[cfg(feature = "panel")]
 static MPU_LINK: AtomicU32 = AtomicU32::new(1);
 
+// Initial motion sample (0) preserves the existing driver fixture. The six
+// remaining poses are static, with deliberate zero-g offsets and scale error.
+#[cfg(feature = "panel")]
+static MPU_POSE: AtomicU8 = AtomicU8::new(0);
+
 #[cfg(feature = "panel")]
 struct PanelI2cBus {
     peers: VirtualI2cBus,
     mpu: [u8; 0x80],
     mpu_link: u32,
     mpu_pointer: usize,
+    eeprom_calibration: [u8; 64],
+    eeprom_pointer: u8,
 }
 
 #[cfg(feature = "panel")]
 impl PanelI2cBus {
     const MPU_ADDRESS: u8 = 0x68;
+    const EEPROM_ADDRESS: u8 = 0x50;
+    const CALIBRATION_START: u8 = 0x80;
 
     const fn reset_mpu() -> [u8; 0x80] {
         let mut registers = [0; 0x80];
         registers[0x75] = Self::MPU_ADDRESS; // WHO_AM_I
         registers[0x6b] = 0x40; // PWR_MGMT_1: sleep after reset
 
-        // ACCEL XYZ ±2 g, temperature, GYRO XYZ ±2000 deg/s.
-        // The real driver decodes this burst as signed big-endian values.
-        let sample = [8192_i16, -4096, 16384, 340, 164, -82, 41];
-        let mut i = 0;
-        while i < sample.len() {
-            let bytes = sample[i].to_be_bytes();
-            registers[0x3b + i * 2] = bytes[0];
-            registers[0x3c + i * 2] = bytes[1];
-            i += 1;
-        }
         registers
     }
 
@@ -124,6 +123,8 @@ impl PanelI2cBus {
             mpu: Self::reset_mpu(),
             mpu_link: 1,
             mpu_pointer: 0,
+            eeprom_calibration: [0xff; 64],
+            eeprom_pointer: 0,
         }
     }
 
@@ -139,11 +140,64 @@ impl PanelI2cBus {
         }
         Ok(())
     }
+
+    fn refresh_measurements(&mut self) {
+        // ACCEL XYZ ±2 g, temperature, GYRO XYZ ±2000 deg/s. The static
+        // offset is approximately (+24, -35, -150) mg, scale factors
+        // (0.98, 1.03, 1.0), and gyro bias (-2317, -427, -1220) mdps.
+        let sample: [i16; 7] = match MPU_POSE.load(Ordering::Relaxed) {
+            1 => [16450, -573, -2458, 340, -38, -7, -20],  // +X
+            2 => [-15663, -573, -2458, 340, -38, -7, -20], // -X
+            3 => [393, 16302, -2458, 340, -38, -7, -20],   // +Y
+            4 => [393, -17449, -2458, 340, -38, -7, -20],  // -Y
+            5 => [393, -573, 13926, 340, -38, -7, -20],    // +Z
+            6 => [393, -573, -18842, 340, -38, -7, -20],   // -Z
+            _ => [8192, -4096, 16384, 340, 164, -82, 41],
+        };
+        for (registers, value) in self.mpu[0x3b..0x49].chunks_exact_mut(2).zip(sample) {
+            registers.copy_from_slice(&value.to_be_bytes());
+        }
+    }
+
+    fn eeprom_index(offset: u8) -> Option<usize> {
+        offset
+            .checked_sub(Self::CALIBRATION_START)
+            .map(usize::from)
+            .filter(|&index| index < 64)
+    }
+
+    fn write_eeprom(&mut self, bytes: &[u8]) -> Result<(), HalError> {
+        match bytes {
+            [] => Ok(()),
+            [offset] => {
+                self.eeprom_pointer = *offset;
+                Ok(())
+            }
+            [offset, value] => {
+                let index = Self::eeprom_index(*offset).ok_or(HalError::BusNack)?;
+                self.eeprom_calibration[index] = *value;
+                self.eeprom_pointer = offset.wrapping_add(1);
+                Ok(())
+            }
+            _ => Err(HalError::BusNack),
+        }
+    }
+
+    fn read_eeprom(&mut self, data: &mut [u8]) {
+        for value in data {
+            *value = Self::eeprom_index(self.eeprom_pointer)
+                .map_or(0xff, |index| self.eeprom_calibration[index]);
+            self.eeprom_pointer = self.eeprom_pointer.wrapping_add(1);
+        }
+    }
 }
 
 #[cfg(feature = "panel")]
 impl I2cBus for PanelI2cBus {
     fn write(&mut self, addr7: u8, bytes: &[u8]) -> Result<(), HalError> {
+        if addr7 == Self::EEPROM_ADDRESS {
+            return self.write_eeprom(bytes);
+        }
         if addr7 != Self::MPU_ADDRESS {
             return self.peers.write(addr7, bytes);
         }
@@ -166,6 +220,10 @@ impl I2cBus for PanelI2cBus {
     }
 
     fn read(&mut self, addr7: u8, data: &mut [u8]) -> Result<(), HalError> {
+        if addr7 == Self::EEPROM_ADDRESS {
+            self.read_eeprom(data);
+            return Ok(());
+        }
         if addr7 != Self::MPU_ADDRESS {
             return self.peers.read(addr7, data);
         }
@@ -184,6 +242,7 @@ impl I2cBus for PanelI2cBus {
         {
             return Err(HalError::ProtocolError);
         }
+        self.refresh_measurements();
         let end = self
             .mpu_pointer
             .checked_add(data.len())
@@ -198,7 +257,7 @@ impl I2cBus for PanelI2cBus {
     }
 
     fn write_read(&mut self, addr7: u8, write: &[u8], read: &mut [u8]) -> Result<(), HalError> {
-        if addr7 != Self::MPU_ADDRESS {
+        if addr7 != Self::MPU_ADDRESS && addr7 != Self::EEPROM_ADDRESS {
             return self.peers.write_read(addr7, write, read);
         }
         self.write(addr7, write)?;
@@ -250,8 +309,14 @@ pub(super) fn inject_key(args: &str, out: &mut dyn core::fmt::Write) -> bool {
         match level {
             "on" => MPU_LINK.store(link | 1, Ordering::Relaxed),
             "off" => MPU_LINK.store(link.wrapping_add(2) & !1, Ordering::Relaxed),
+            "x+" => MPU_POSE.store(1, Ordering::Relaxed),
+            "x-" => MPU_POSE.store(2, Ordering::Relaxed),
+            "y+" => MPU_POSE.store(3, Ordering::Relaxed),
+            "y-" => MPU_POSE.store(4, Ordering::Relaxed),
+            "z+" => MPU_POSE.store(5, Ordering::Relaxed),
+            "z-" => MPU_POSE.store(6, Ordering::Relaxed),
             _ => {
-                let _ = writeln!(out, "Usage: board mpu <on|off>");
+                let _ = writeln!(out, "Usage: board mpu <on|off|x+|x-|y+|y-|z+|z->");
                 return true;
             }
         }

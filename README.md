@@ -162,6 +162,8 @@ make firmware BOARD=stm32f103-core PROFILE=panel
 
 接上兼容的 3.5 寸 TFT，`panel` 在 72 MHz 下先显示启动检查结果，接着播放 3 秒欧泊流光与星尘动画。状态页显示 DS0、DS1、蜂鸣器、四个按键和次数、三轴加速度、三轴角速度、芯片温度、光照、运行时长、内存、Flash 和看门狗状态。光线暗时自动进入深色模式，亮时切回浅色。
 
+上电后将板子静放约 3 秒，陀螺仪会自动校零。加速度和角速度各轴独立做卡尔曼滤波。首次使用可通过 `sensors six` 完成[六面校准](boards/stm32f103-core/README.md#mpu6050-校准)，检查结果后执行 `sensors save` 保存到本板的 24C02。
+
 通过板载 **USB_TTL** 以 **115200、8N1** 打开串口。`sensors` 查看读数，`sensors dark` 和 `sensors light` 手动切换，`sensors auto` 恢复自动。`board lcd logo` 可常驻播放原动画，`board lcd monitor` 返回状态页。无屏时仍可使用按键和串口。接线与实测见[上板指南](boards/stm32f103-core/README.md)。
 
 ### ESP8266
@@ -195,6 +197,7 @@ ESP8266 的配置构建在缓存目录创建独立的 [Xtensa Cargo 工作区](t
 | `gpio mode`、`gpio set`、`pwm set`、`pwm off`、`adc`、`i2c scan` | 按板级引脚和总线保留关系访问外设 |
 | `board keys`、`board led1 on`、`board lcd`、`board eeprom 0`、`board sram` | ZET6 的按键、LED、TFT、EEPROM 和外部 SRAM 检查。SRAM 抽检由 `diagnostics` 和 `panel` 提供 |
 | `panel status`、`panel next`、`panel prev`、`panel sos`、`panel off` | Z400 的模式、灯光和蜂鸣器控制。`panel sos` 会循环发声，使用 `panel off` 关灯静音 |
+| `sensors raw`、`sensors cal`、`sensors zero`、`sensors six`、`sensors cancel`、`sensors save` | Z400 同帧数据对比、校准状态、静止校零、六面采集、取消采集、保存标定值 |
 | `disp text 1 Hello`、`wifi status`、`ble status` | 使用已挂载的显示和无线外设 |
 | `parts`、`fs info`、`fs write /state hello`、`fs cat /state`、`fs ls`、`fs rm /state` | 查看分区与可选小文件卷。还支持 `sync`、`mount`、`unmount` |
 | `iot status`、`iot wifi <ssid> <password>`、`iot mqtt <IPv4> [port]`、`iot scan`、`iot selftest` | 配置与诊断 IoT 服务。Shell 会遮蔽密码回显，串口链路仍传输明文 |

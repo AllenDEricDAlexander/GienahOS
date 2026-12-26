@@ -29,6 +29,7 @@ const FIXTURE: Snapshot = Snapshot {
     automatic: true,
     dark: false,
     motion: Some(Motion {
+        heading: "MPU6050",
         accel_mg: [28, -31, 851],
         gyro_mdps: [-2378, -427, -1220],
         temp_centi_c: 2127,
@@ -176,6 +177,14 @@ fn boot_splash_and_live_dirty_rectangles_match_full_repaints() {
             s.pressed = 1 << (i % 4);
             s.light = Some((i * 13) as u8);
             s.motion = Some(Motion {
+                heading: [
+                    "GYRO ZERO",
+                    "CAL 0/6",
+                    "CAL 1/6",
+                    "CAL 4/6",
+                    "CAL 5/6",
+                    "MPU6050 OK",
+                ][i],
                 accel_mg: [-2000, 1999, 0],
                 gyro_mdps: [-1998049, 1997988, 0],
                 temp_centi_c: -1250,

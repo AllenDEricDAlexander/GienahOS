@@ -28,6 +28,8 @@ pub struct BoardInfo {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Motion {
+    /// Sensor name or short calibration progress label from the application.
+    pub heading: &'static str,
     pub accel_mg: [i32; 3],
     pub gyro_mdps: [i32; 3],
     pub temp_centi_c: i32,
@@ -296,6 +298,9 @@ impl Monitor {
                         if old.motion.is_some() != next.motion.is_some() {
                             a.add(rect(228, 45, 252, 150));
                         } else if let (Some(a0), Some(a1)) = (old.motion, next.motion) {
+                            if a0.heading != a1.heading {
+                                a.add(rect(254, 50, 119, 27));
+                            }
                             if a0.temp_centi_c / 10 != a1.temp_centi_c / 10 {
                                 a.add(rect(373, 50, 103, 27));
                             }

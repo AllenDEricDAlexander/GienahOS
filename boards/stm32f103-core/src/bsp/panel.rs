@@ -58,6 +58,10 @@ pub fn board_info(flash: &FlashStatus, eeprom: bool, reset: &'static str) -> Boa
 }
 
 pub fn start(pins: Pins) -> Result<(), KernelError> {
+    // EEPROM readback and calibration reporting need more stack than the
+    // generic ARM Shell. This stack comes from the existing panel heap.
+    gienah_os::runtime::diagnostics()?;
+    shell::spawn_shell_task(2, 3072)?;
     let heartbeat = || -> Result<_, KernelError> {
         if cfg!(feature = "watchdog") {
             Ok(Some(watchdog::subscribe(1000)?))
@@ -76,9 +80,11 @@ pub fn start(pins: Pins) -> Result<(), KernelError> {
     let sensor = SensorTask::new(&SENSORS, pins.light, bus, heartbeat()?);
     let task = singleton!(: SensorTask<platform::Light> = sensor).unwrap();
     task.start(singleton!(: [u8; 2048] = [0; 2048]).unwrap())?;
-    shell::register_command("sensors", "status | auto | dark | light", |args, out| {
-        SENSORS.command(args, out)
-    })?;
+    shell::register_command(
+        "sensors",
+        "status|raw|cal|zero|six|cancel|save|auto|dark|light",
+        |args, out| SENSORS.command(args, out),
+    )?;
     shell::register_command(
         "panel",
         "status | slow | fast | double | on | off | sos | next | prev",

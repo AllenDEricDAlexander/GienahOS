@@ -359,7 +359,13 @@ fn motion(c: &mut Canvas, p: Palette, s: &Snapshot) {
             4,
             if s.motion.is_some() { p.accent } else { p.warn },
         );
-        c.text(259, 70, Label, p.text, "MPU6050");
+        c.text(
+            259,
+            70,
+            Label,
+            p.text,
+            s.motion.map_or("MPU6050", |m| m.heading),
+        );
         if let Some(m) = s.motion {
             let t = m.temp_centi_c;
             let n = t.unsigned_abs();

@@ -221,14 +221,14 @@ class Profiles(unittest.TestCase):
                 p.task_stacks,
                 {
                     "IDLE": 1024,
-                    "os_shell": 2304,
+                    "os_shell": 3072,
                     "panel_keys": 768,
                     "panel_signal": 768,
                     "panel_sense": 2048,
                     "tft_anim": 4096,
                 },
             )
-            self.assertEqual(p.heap_min_bytes, load("core", STM32_CORE, qemu).heap_min_bytes)
+            self.assertEqual(p.heap_min_bytes, 3584)
         base = {"app": {"name": GIENAH_PANEL}}
         for board in (ARM, ESP, SDK):
             with self.assertRaises(ValueError):

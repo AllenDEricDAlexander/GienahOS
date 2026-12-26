@@ -257,6 +257,40 @@ def exercise_panel(s):
     s.cmd("board lcd logo", "view=logo")
     s.cmd("board lcd monitor", "view=monitor")
     s.cmd("sensors invalid", "Usage:")
+
+    def settled_motion(expected):
+        # The real filter must settle after a step between static poses.
+        # Verify the reported physical values, not just calibration flags.
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            response = s.cmd("sensors", "mpu=online")
+            accel = re.search(r"\baccel_mg=(-?\d+),(-?\d+),(-?\d+)", response)
+            gyro = re.search(r"\bgyro_mdps=(-?\d+),(-?\d+),(-?\d+)", response)
+            check(accel and gyro, response)
+            values = tuple(map(int, accel.groups()))
+            if all(abs(a - b) <= 30 for a, b in zip(values, expected)) and all(
+                abs(v) <= 150 for v in map(int, gyro.groups())
+            ):
+                return
+            time.sleep(0.09)
+        raise AssertionError(f"Corrected motion did not settle to {expected}")
+
+    s.cmd("board mpu z+", "Simulated mpu z+")
+    s.cmd("sensors zero", "zero started")
+    s.until("sensors cal", r"\bgyro=ready\b", timeout=6)
+    s.cmd("sensors six", "six started")
+    s.until("sensors cal", r"\bfaces=1/6\b", timeout=6)
+    for count, pose in enumerate(("y-", "x+", "y+", "x-", "z-"), start=2):
+        s.cmd(f"board mpu {pose}", f"Simulated mpu {pose}")
+        s.until("sensors cal", rf"\bfaces={count}/6\b", timeout=6)
+    s.until("sensors cal", r"\baccel=ready\b", timeout=6)
+    settled_motion((0, 0, -1000))
+    s.cmd("board mpu x+", "Simulated mpu x+")
+    settled_motion((1000, 0, 0))
+    s.cmd("board mpu y-", "Simulated mpu y-")
+    settled_motion((0, -1000, 0))
+    s.cmd("sensors save", "store=saved")
+    s.cmd("board eeprom 0", "24C02[0]=0xFF")
     if s.plan.watchdog:
         s.cmd("sys", "Watchdog enabled=true clients=4", "expired=false")
 

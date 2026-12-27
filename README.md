@@ -4,7 +4,7 @@ GienahOS 是面向单核 MCU 的 Rust `no_std` 实时操作系统。应用、驱
 
 目前支持 ESP8266、STM32F103C8 BluePill 和 [STM32F103ZET6 核心板 V1.3、普中 F103-Z400](boards/stm32f103-core/README.md)。ZET6 版支持 3.5 寸 TFT 动画、SPI Flash 持久化文件和 1 MiB 外部 SRAM。Z400 的 `panel` 固件上电后逐行显示启动信息，播放 3 秒流光动画，再进入随环境光切换深浅主题的触屏面板。可查看六轴和双温度、调节 5×5 点阵与八路灯效、设置时钟与闹钟。四个实体键可以切换 DS0 灯效、启动和静音 SOS。
 
-[STM32 + ESP8266 双机版](boards/stm32f103-core/docs/esp8266-wifi.md) 通过独立 UART 连接两块板。STM32 负责实时采集、TFT 与点阵，ESP8266 负责 Wi-Fi、本地 Web 和 MQTT。Server 保存传感器历史、通信事件和控制回执。执行 `make qemu-paired` 可以在本机体验完整链路。
+[STM32 + ESP8266 双机版](boards/stm32f103-core/docs/esp8266-wifi.md) 通过 USART3 连接两块板。STM32 负责实时采集、TFT 与点阵，ESP8266 负责 Wi-Fi、本地 Web 和 MQTT。Server 保存传感器历史、通信事件和控制回执。Wi-Fi 或 Server 中断时，STM32 在当前串口会话中保留最近 120 条采样。恢复后优先上报实时值，再逐条补传。执行 `make qemu-paired` 可以在本机体验完整链路。
 
 ## 先运行一块板
 
@@ -228,6 +228,7 @@ ESP8266 的配置构建在缓存目录创建独立的 [Xtensa Cargo 工作区](t
 make test-panel-link        # 两个协议测试镜像，分片、坏帧、丢包、单向断线及重启
 make test-paired            # 两个产品镜像、虚拟 UART、真实 TCP/MQTT、HTTP、SQLite 和 TFT 像素
 make test-paired-ui         # 加上两套页面的实际浏览器验收，需要 uv 和本机 Chrome
+python3 -B tools/test_paired_system.py --outage-seconds 83  # 按面板时钟断网，检查补传和丢包重试
 make qemu-paired            # 临时双机和 Server，打印回环 URL 及临时账号，Ctrl+C 退出
 make firmware PROFILE=panel-paired
 make firmware PROFILE=node-gateway

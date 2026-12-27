@@ -35,11 +35,12 @@ SERVER = ROOT / "server/backend"
 FRONTEND = ROOT / "server/frontend"
 EVIDENCE = OUTPUT.parent / "paired-qemu"
 HOST = "127.0.0.1"
+PANEL_PROFILES = ("panel-paired", "panel-paired-pf", "panel-paired-pg")
 
 
-def build_qemu(reuse=False):
+def build_qemu(reuse=False, panel_profile="panel-paired"):
     images = {}
-    for key, name in ((ARM_SIDE, "panel-paired"), (ESP_SIDE, "node-gateway")):
+    for key, name in ((ARM_SIDE, panel_profile), (ESP_SIDE, "node-gateway")):
         plan = load(name, qemu=True)
         check(
             plan.qemu and plan.paired and "qemu-link" not in plan.features,
@@ -55,11 +56,11 @@ def build_qemu(reuse=False):
     return images
 
 
-def prepare(*, browser, reuse=False):
+def prepare(*, browser, reuse=False, panel_profile="panel-paired"):
     subprocess.run(["cargo", "build", "--locked"], cwd=SERVER, check=True)
     if browser:
         subprocess.run(["npm", "run", "build"], cwd=FRONTEND, check=True)
-    return build_qemu(reuse)
+    return build_qemu(reuse, panel_profile)
 
 
 def free_port():
@@ -534,8 +535,10 @@ def preview():
     parser.add_argument(
         "--reuse", action="store_true", help="Verify and reuse existing QEMU images"
     )
+    parser.add_argument("--panel-profile", choices=PANEL_PROFILES, default=PANEL_PROFILES[0])
     args = parser.parse_args()
-    with System(prepare(browser=True, reuse=args.reuse), EVIDENCE / "preview") as r:
+    images = prepare(browser=True, reuse=args.reuse, panel_profile=args.panel_profile)
+    with System(images, EVIDENCE / "preview") as r:
         r.login()
         r.connect()
         print(f"Server  {r.server.url}\nGateway {r.node.url}/login")

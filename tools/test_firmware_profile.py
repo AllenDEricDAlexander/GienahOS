@@ -227,6 +227,30 @@ class Profiles(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "reserves"):
             resolve(data, SDK, "invalid")
 
+    def test_panel_gpio_link_preserves_sdio_and_both_external_usarts(self):
+        for route in ("pf", "pg"):
+            name = f"panel-paired-{route}"
+            for qemu in (False, True):
+                p = load(name, qemu=qemu)
+                self.assertTrue(p.panel and p.paired and p.shell and p.watchdog)
+                self.assertNotIn("usart3", p.drivers)
+                self.assertNotIn("usart2", p.drivers)
+                self.assertIn("panel-gpio", p.features)
+                self.assertEqual("panel-gpio-pg" in p.features, route == "pg")
+                hardware = {"sdio", "fat", "tim6", "tim8", "dma2-ch1", "dma2-ch3", f"gpio-uart-{route}"}
+                if qemu:
+                    self.assertFalse(hardware.intersection(p.drivers))
+                    self.assertIn("pl011-uart1", p.drivers)
+                else:
+                    self.assertTrue(hardware.issubset(p.drivers))
+                    self.assertEqual(p.boot, "stm32-loader")
+                self.assertEqual(p.task_stacks, load("panel-paired", qemu=qemu).task_stacks)
+        for name in ("panel", "node-gateway", "panel-paired-pg"):
+            data = tomllib.loads(PROFILES[name].read_text())
+            data.setdefault("drivers", {}).setdefault("enabled", []).append("gpio-uart-pf")
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "GPIO UART"):
+                resolve(data, None, name)
+
     def test_panel_is_a_single_offline_application_with_static_workers(self):
         for qemu in (False, True):
             p = load("panel", qemu=qemu)

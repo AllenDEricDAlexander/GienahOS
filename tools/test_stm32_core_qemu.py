@@ -92,7 +92,16 @@ def exercise(exe, profile, reuse):
                 s.until("panel status", r"mode=DOUBLE .*beep=off .*led_edges=[3-9]\d*")
             else:
                 s.until("stats", r"heartbeats=[1-9]\d*s, packets=[1-9]\d*, led_toggles=[1-9]")
-        clients = 5 if plan.panel else 1
+        if plan.paired:
+            routes = {"usart3": (26, 27), "gpio-uart-pf": (86, 87), "gpio-uart-pg": (110, 111)}
+            check(len(routes.keys() & set(plan.drivers)) == 1, "ambiguous panel link")
+            for route, pair in routes.items():
+                for pin in pair:
+                    expected = "reserved" if route in plan.drivers else "unsupported"
+                    s.cmd(f"gpio get {pin}", expected)
+            s.cmd("tf info", "TF probe failed: Unsupported")
+            s.cmd("link status", "uart=offline", "wifi=unknown")
+        clients = 6 if plan.paired else 5 if plan.panel else 1
         s.until("sys", rf"Watchdog enabled=true clients={clients} feeds=[1-9]\d* expired=false")
         # The optional animation task must not start without the panel.
         s.cmd("ps", *(t for t in plan.task_stacks if t != "tft_anim"), absent=("tft_anim",))
@@ -100,7 +109,7 @@ def exercise(exe, profile, reuse):
         end = s.clock()
         check(all(a > b for a, b in zip(end, start)), "Ticks or context switches stopped")
 
-    if profile in ("core", "panel-boot"):
+    if plan.boot == "stm32-loader":
         # Fault injection uses only a disposable copy. Exercise the physical
         # loader's CRC checks at 0x08004000 and journal at 0x0807f000.
         with tempfile.TemporaryDirectory() as temp:
@@ -127,5 +136,6 @@ if __name__ == "__main__":
     )
     parser.add_argument("--reuse", action="store_true", help="Test existing hardware artifacts")
     args = parser.parse_args()
-    for name in ("diagnostics", "core", "files", "panel", "panel-boot"):
+    for name in ("diagnostics", "core", "files", "panel", "panel-boot", "panel-paired",
+                 "panel-paired-pf", "panel-paired-pg"):
         exercise(args.qemu, name, args.reuse)

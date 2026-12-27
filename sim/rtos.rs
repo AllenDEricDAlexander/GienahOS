@@ -1,12 +1,12 @@
 //! Guest-side checks using the actual interrupt controller, scheduler and
 //! allocator. Compiled only into the QEMU diagnostic shell without IoT/demo.
-use crate::{power, EventGroup, EventWaitMode};
+use crate::{cell::SyncCell, notification, power, timer, EventGroup, EventWaitMode, TimerMode};
 use core::fmt::Write;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use gienah_kernel::{
-    current_task_id, delay_ticks, spawn, task_info, tick_count, KernelError, Mutex, Queue, Timeout,
-    SYSTEM_HEAP,
+    current_task_id, delay_ticks, spawn, task_info, tick_count, KernelError, Mutex, Queue, TaskId,
+    Timeout, SYSTEM_HEAP,
 };
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -15,7 +15,37 @@ static LOCK: Mutex<u8> = Mutex::new(0);
 static OTHER: Mutex<u8> = Mutex::new(0);
 static FLAGS: EventGroup = EventGroup::new(0);
 static RESULTS: Queue<u32, 4> = Queue::new();
+static SIGNAL_TARGET: SyncCell<Option<TaskId>> = SyncCell::new(None);
 const STACK: usize = 1408;
+
+fn timer_irq(_: *mut ()) {
+    if gienah_kernel::port::in_interrupt() {
+        if let Some(Some(id)) = SIGNAL_TARGET.try_with(|slot| *slot) {
+            let _ = notification::notify_from_isr(id, 1);
+        }
+    }
+}
+
+fn check_notifications(me: TaskId) -> Result<(), KernelError> {
+    let alarm = timer::create("notify", 4, TimerMode::OneShot, timer_irq, null_mut())?;
+    let result = (|| {
+        SIGNAL_TARGET
+            .try_with(|slot| *slot = Some(me))
+            .ok_or(KernelError::WouldBlock)?;
+        notification::notify(me, 2)?;
+        timer::start(alarm)?;
+        if notification::wait(1, Timeout::Ticks(100))? != 1
+            || notification::wait(2, Timeout::Immediate)? != 2
+            || notification::wait(1, Timeout::Ticks(2)) != Err(KernelError::Timeout)
+        {
+            return Err(KernelError::Timeout);
+        }
+        Ok(())
+    })();
+    timer::delete(alarm)?;
+    SIGNAL_TARGET.try_with(|slot| *slot = None);
+    result
+}
 
 fn high(_: *mut ()) {
     let start = tick_count();
@@ -110,6 +140,7 @@ fn check() -> Result<(u32, u32, u32), KernelError> {
     }
     drop(lock);
     delay_ticks(3);
+    check_notifications(me)?;
     let reaped = gienah_kernel::task_resource_stats()
         .reaped_tasks
         .wrapping_sub(before.reaped_tasks);
@@ -127,7 +158,7 @@ pub fn command(_: &str, out: &mut dyn Write) {
         Ok((elapsed, spins, reaped)) => {
             let _ = writeln!(
                 out,
-                "RT PASS ticks={} spins={} mutex=10 flags=2 reaped={} idle=ok heap=restored",
+                "RT PASS ticks={} spins={} mutex=10 flags=2 reaped={} idle=ok heap=restored notify=irq timeout=ok",
                 elapsed, spins, reaped
             );
         }

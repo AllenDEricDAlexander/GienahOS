@@ -318,6 +318,11 @@ def exercise_panel(s):
         s.cmd("board log tail 1", "#3 tick=", "imu_centi_c=", "heap=", "tasks=")
     if s.plan.watchdog:
         s.cmd("sys", "Watchdog enabled=true clients=5", "expired=false")
+        s.cmd("sys watchdog", "panel_keys age_ticks=", "os_shell age_ticks=",
+              "budget_ticks=1000", "Watchdog clients=5 expired=false")
+    timings = s.cmd("sys periodic", "skipped=", "max_start_delay_ticks=", "max_elapsed_ticks=")
+    for name in ("panel_keys", "panel_signal", "panel_sense", "panel_io"):
+        check(re.search(rf"^{name} runs=[1-9]\d* ", timings, re.MULTILINE), timings)
 
 
 
@@ -678,7 +683,13 @@ def test_plan(plan, image):
             s.cmd("stats", "Unknown command")
         if plan.profile == "core":
             for _ in range(2):
-                s.cmd("rt-test", "RT PASS", "mutex=10 flags=2 reaped=5 idle=ok heap=restored")
+                s.cmd("rt-test", "RT PASS", "mutex=10 flags=2 reaped=5 idle=ok heap=restored",
+                      "notify=irq timeout=ok")
+            s.cmd("sys timers", "registered=0 active=0 dispatching=0 callbacks=2 missed=0")
+            s.cmd("sys periodic", "Periodic tasks=0")
+            s.cmd("sys watchdog", "os_shell age_ticks=", "budget_ticks=10000",
+                  "Watchdog clients=1 expired=false")
+            s.cmd("sys invalid", "Usage: sys [timers|periodic|watchdog]")
         if network:
             exercise_network(s, web, mqtt, ota)
         else:

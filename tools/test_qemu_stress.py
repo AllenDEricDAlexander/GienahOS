@@ -37,13 +37,15 @@ def exercise(s, profile):
     if profile == "core":
         ticks = []
         for i in range(100):
-            line = s.cmd("rt-test", "RT PASS", "mutex=10 flags=2 reaped=5 idle=ok heap=restored")
+            line = s.cmd("rt-test", "RT PASS", "mutex=10 flags=2 reaped=5 idle=ok heap=restored",
+                         "notify=irq timeout=ok")
             sample = re.search(r"RT PASS ticks=(\d+) spins=(\d+)", line)
             check(sample and int(sample[1]) >= 25 and int(sample[2]) > 0, line)
             ticks.append(int(sample[1]))
             if (i + 1) % 10 == 0:
                 s.cmd("free", "Tasks=2/6", f"reaped={(i + 1) * 5}", "active_allocs=1", "failed=0")
                 s.cmd("sys", "expired=false")
+                s.cmd("sys timers", f"registered=0 active=0 dispatching=0 callbacks={i + 1} missed=0")
         summary.update(rounds=100, reaped=500, min_tick=min(ticks), max_tick=max(ticks))
     elif profile == "files":
         for i in range(100):

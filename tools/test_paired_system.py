@@ -668,6 +668,14 @@ def run(images, options):
             report["tasks"] = r.shell("ps")
             report["watchdog"] = r.shell("sys")
             check("expired=false" in report["watchdog"], "watchdog expired")
+            report["heartbeats"] = r.shell("sys watchdog")
+            report["periodic"] = r.shell("sys periodic")
+            report["timers"] = r.shell("sys timers")
+            check("Watchdog clients=6 expired=false" in report["heartbeats"], "heartbeat loss")
+            check("panel_link age_ticks=" in report["heartbeats"], "missing link heartbeat")
+            for name in ("panel_keys", "panel_signal", "panel_sense", "panel_io"):
+                check(f"{name} runs=" in report["periodic"], f"missing {name} timing")
+            check("max_late_ticks=" in report["timers"], "missing timer diagnostics")
         report["status"] = "PASS"
     except Exception as exc:
         report["error"] = str(exc)

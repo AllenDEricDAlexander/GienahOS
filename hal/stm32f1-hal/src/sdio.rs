@@ -61,8 +61,8 @@ impl CardInfo {
 #[cfg(all(target_arch = "arm", not(feature = "qemu")))]
 mod hardware {
     use super::{CardInfo, SECTOR_BYTES};
-    use crate::stm32f1xx_hal::pac;
     use crate::{config_crl_crh, reg_read, reg_write, GpioPort, Stm32Clock};
+    use crate::{dma2::SdioChannel, stm32f1xx_hal::pac};
     use core::sync::atomic::{compiler_fence, Ordering};
     use gienah_hal::HalError;
 
@@ -124,7 +124,7 @@ mod hardware {
 
     pub struct Stm32Sdio {
         _sdio: pac::SDIO,
-        _dma2: pac::DMA2,
+        _dma2: SdioChannel,
         // Stable, word-aligned SRAM storage; DMA is quiescent when a method returns.
         scratch: &'static mut [u32; 128],
         clock: Stm32Clock,
@@ -141,7 +141,7 @@ mod hardware {
         /// callbacks must use milliseconds and continue advancing during I/O.
         pub fn new(
             sdio: pac::SDIO,
-            dma2: pac::DMA2,
+            dma2: impl Into<SdioChannel>,
             clock: Stm32Clock,
             scratch: &'static mut [u32; 128],
             now_ms: fn() -> u32,
@@ -149,7 +149,7 @@ mod hardware {
         ) -> Self {
             Self {
                 _sdio: sdio,
-                _dma2: dma2,
+                _dma2: dma2.into(),
                 scratch,
                 clock,
                 now_ms,

@@ -21,7 +21,7 @@ use gienah_service::tft::monitor::{
     hit_test_with_link, Action, Controls, DateTime, InputMode, Page, Theme,
 };
 use lights::Lights;
-use preferences::Preferences;
+use preferences::{BrightnessStorage, Preferences};
 use remote::{Key, Remote};
 use touch::{Calibration, Gesture, Mapping, Press};
 
@@ -60,7 +60,9 @@ struct Runtime<B: ClockBackend, I, T, L> {
     calibration_source: &'static str,
     loading: u8,
     loading_preferences: u8,
-    saving: Option<storage::TouchSave>,
+    saving: Option<storage::IncrementalSave>,
+    pending_touch_save: Option<[(u16, u16); 4]>,
+    brightness_storage: BrightnessStorage,
     press: Press,
     last_raw: Option<(u16, u16)>,
     last_pixel: Option<(u16, u16)>,
@@ -168,6 +170,8 @@ impl<B: ClockBackend, I: ExtraInputs, T: TouchScreen, L: LightOutputs> Periphera
                     loading: 3,
                     loading_preferences: 3,
                     saving: None,
+                    pending_touch_save: None,
+                    brightness_storage: BrightnessStorage::default(),
                     press,
                     last_raw: None,
                     last_pixel: None,
@@ -241,15 +245,20 @@ impl<B: ClockBackend, I: ExtraInputs, T: TouchScreen, L: LightOutputs> Runtime<B
                 self.view.running = true;
             }
             Action::AdjustBrightness(amount) => {
-                self.view.knob_linked = false;
-                self.view.brightness = self.view.brightness.saturating_add_signed(amount).min(100);
+                let value = self.view.brightness.saturating_add_signed(amount).min(100);
+                let _ = self.manual_brightness(value, now);
             }
             Action::ToggleRun => self.view.running = !self.view.running,
             Action::ToggleKnob => {
                 if self.inputs.pa1_mode() == Pa1Mode::Potentiometer {
                     self.view.knob_linked = !self.view.knob_linked;
-                    if let Some(pct) = self.view.potentiometer.filter(|_| self.view.knob_linked) {
-                        self.view.brightness = pct;
+                    if self.view.knob_linked {
+                        self.brightness_storage.cancel_pending();
+                        if let Some(pct) = self.view.potentiometer {
+                            self.view.brightness = pct;
+                        }
+                    } else {
+                        self.brightness_storage.changed(self.view.brightness, now);
                     }
                 }
             }
@@ -260,7 +269,8 @@ impl<B: ClockBackend, I: ExtraInputs, T: TouchScreen, L: LightOutputs> Runtime<B
                     Theme::Light => Some(false),
                 });
             }
-            Action::StartCalibration if self.saving.is_some() => {}
+            Action::StartCalibration
+                if self.saving.is_some() || self.pending_touch_save.is_some() => {}
             Action::StartCalibration => {
                 self.press.inhibit();
                 self.calibration = Some(Calibration::started(now));
@@ -344,15 +354,9 @@ impl<B: ClockBackend, I: ExtraInputs, T: TouchScreen, L: LightOutputs> Runtime<B
                 if let Some(map) = Mapping::fit(points) {
                     self.mapping = map;
                     // Persist only an explicit, complete and valid four-point
-                    // calibration. No EEPROM writes at boot or during normal use.
-                    self.calibration_source = match storage::TouchSave::start(self.bus, points) {
-                        Ok(Some(save)) => {
-                            self.saving = Some(save);
-                            "saving"
-                        }
-                        Ok(None) => "eeprom",
-                        Err(_) => "ram",
-                    };
+                    // calibration. Queue if the shared EEPROM has a writer.
+                    self.pending_touch_save = Some(points);
+                    self.calibration_source = "saving";
                 } else {
                     self.calibration_source = "rejected";
                 }
@@ -481,9 +485,27 @@ impl<B: ClockBackend + 'static, I: ExtraInputs, T: TouchScreen, L: LightOutputs>
                         rt.loading_preferences = 0;
                         // Decode has already validated all preferences.
                         let _ = rt.apply_preferences(preferences, self.panel, self.sensors);
+                        rt.brightness_storage.restore(Some(preferences.brightness));
                     }
                     Ok(None) | Err(HalError::ProtocolError) => rt.loading_preferences = 0,
                     Err(_) => {} // Retry transient bus failures at the next release.
+                }
+            }
+            if let Some(points) = rt.pending_touch_save {
+                match storage::IncrementalSave::start_touch(rt.bus, points) {
+                    Ok(Some(save)) => {
+                        rt.saving = Some(save);
+                        rt.pending_touch_save = None;
+                    }
+                    Ok(None) => {
+                        rt.calibration_source = "eeprom";
+                        rt.pending_touch_save = None;
+                    }
+                    Err(HalError::Busy) => {}
+                    Err(_) => {
+                        rt.calibration_source = "ram";
+                        rt.pending_touch_save = None;
+                    }
                 }
             }
             if let Some(save) = rt.saving.as_mut() {
@@ -516,6 +538,14 @@ impl<B: ClockBackend + 'static, I: ExtraInputs, T: TouchScreen, L: LightOutputs>
             }
             let visible = (self.accepts_touch)(rt.view.page, rt.calibration.map(|c| c.index));
             rt.scan_touch(now, visible, self.panel, self.sensors);
+            if rt.brightness_storage.busy()
+                || (rt.loading_preferences == 0
+                    && rt.saving.is_none()
+                    && rt.pending_touch_save.is_none()
+                    && rt.calibration.is_none())
+            {
+                rt.brightness_storage.poll(rt.bus, now);
+            }
             let signals = self.panel.signals();
             rt.view.pending_alarm = signals.1;
             rt.view.calibration = rt.calibration.map(|c| c.index);

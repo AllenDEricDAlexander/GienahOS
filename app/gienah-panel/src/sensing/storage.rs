@@ -410,22 +410,42 @@ fn save_payload(media: &mut impl Media, format: Format, payload: Payload) -> Res
     Ok(())
 }
 
-/// Step the automatic touch save from panel_io; no sleeps on that path.
-pub(crate) struct TouchSave {
+/// Step automatic saves from panel_io; no sleeps on that path.
+pub(crate) struct IncrementalSave {
     _writer: Writer,
     plan: WritePlan,
     last_write: Option<u32>,
 }
-impl TouchSave {
-    pub(crate) fn start(bus: DeviceHandle, points: TouchPoints) -> Result<Option<Self>, HalError> {
+impl IncrementalSave {
+    pub(crate) fn start_touch(
+        bus: DeviceHandle,
+        points: TouchPoints,
+    ) -> Result<Option<Self>, HalError> {
         let writer = Writer::acquire()?;
         let plan = WritePlan::prepare(&mut Eeprom(bus), Format::Touch, encode_points(points))?;
-        Ok(plan.map(|plan| Self {
+        Ok(Self::with_plan(writer, plan))
+    }
+
+    pub(crate) fn start_brightness(
+        bus: DeviceHandle,
+        brightness: u8,
+    ) -> Result<Option<Self>, HalError> {
+        let writer = Writer::acquire()?;
+        let mut media = Eeprom(bus);
+        // Merge only the explicitly changed brightness into the last
+        // committed record, while excluding other concurrent writers.
+        let plan = prepare_brightness(&mut media, brightness)?;
+        Ok(Self::with_plan(writer, plan))
+    }
+
+    fn with_plan(writer: Writer, plan: Option<WritePlan>) -> Option<Self> {
+        plan.map(|plan| Self {
             _writer: writer,
             plan,
             last_write: None,
-        }))
+        })
     }
+
     pub(crate) fn poll(&mut self, bus: DeviceHandle, now: u32) -> Result<bool, HalError> {
         if self
             .last_write
@@ -463,6 +483,15 @@ fn load_preferences_from(media: &mut impl Media) -> Result<Option<Preferences>, 
     Ok(load_payload(media, Format::Preferences)?
         .as_ref()
         .and_then(Preferences::decode))
+}
+
+fn prepare_brightness(media: &mut impl Media, value: u8) -> Result<Option<WritePlan>, HalError> {
+    let saved = load_preferences_from(media)?.unwrap_or(Preferences::DEFAULT);
+    WritePlan::prepare(
+        media,
+        Format::Preferences,
+        saved.with_brightness(value).encode(),
+    )
 }
 
 fn save_preferences_to(media: &mut impl Media, preferences: Preferences) -> Result<(), HalError> {
@@ -928,6 +957,47 @@ mod tests {
     }
 
     #[test]
+    fn brightness_patch_preserves_other_preferences_and_every_calibration() {
+        let mut media = Mock::new();
+        let before = panel_preferences(2, 30);
+        let after = before.with_brightness(12);
+        save_to(&mut media, FIRST).unwrap();
+        save_touch_to(&mut media, TOUCH_FIRST).unwrap();
+        save_preferences_to(&mut media, before).unwrap();
+        let calibration = media.bytes[0x40..].to_vec();
+        let mut reference = media.clone();
+        let mut plan = prepare_brightness(&mut reference, 12).unwrap().unwrap();
+        while !plan.step(&mut reference).unwrap() {}
+        let writes = reference.writes - media.writes;
+        assert_eq!(load_preferences_from(&mut reference), Ok(Some(after)));
+
+        // Every interrupted byte leaves the previous committed setpoint
+        // available, and a successful retry can recover the new target.
+        for cut in 0..writes {
+            let mut torn = media.clone();
+            torn.fail_after = Some(media.writes + cut);
+            let mut plan = prepare_brightness(&mut torn, 12).unwrap().unwrap();
+            loop {
+                match plan.step(&mut torn) {
+                    Ok(false) => {}
+                    Err(HalError::Timeout) => break,
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            assert_eq!(load_preferences_from(&mut torn), Ok(Some(before)));
+            assert_eq!(&torn.bytes[0x40..], calibration.as_slice());
+            torn.fail_after = None;
+            let mut retry = prepare_brightness(&mut torn, 12).unwrap().unwrap();
+            while !retry.step(&mut torn).unwrap() {}
+            assert_eq!(load_preferences_from(&mut torn), Ok(Some(after)));
+            let committed = torn.bytes;
+            assert!(prepare_brightness(&mut torn, 12).unwrap().is_none());
+            assert_eq!(torn.bytes, committed);
+            assert_eq!(&torn.bytes[0x40..], calibration.as_slice());
+        }
+    }
+
+    #[test]
     fn panel_shell_save_and_boot_restore_use_same_preference_record() {
         use crate::{
             inputs::{CpuTemperature, ExtraInputs, IrFrame, Pa1Mode},
@@ -1061,6 +1131,51 @@ mod tests {
         assert!(sensors.snapshot().dark && !sensors.snapshot().automatic);
         assert!(rtc(&rebooted, "status").contains("alarm=07:30:15 enabled=on"));
         assert!(io(&rebooted, "status").contains("touch=eeprom"));
+        assert_eq!(load(bus), Ok(Some(FIRST)));
+        assert_eq!(load_touch(bus), Ok(Some(TOUCH_FIRST)));
+
+        // A local shell setpoint and a newer remote command use the same
+        // deferred save. Uncommitted local mode changes must stay in RAM.
+        let original = load_preferences(bus).unwrap().unwrap();
+        io(&rebooted, "mode on");
+        io(&rebooted, "brightness 42");
+        assert_eq!(rebooted.set_brightness(12), Ok(12));
+        assert!(io(&rebooted, "status").contains("brightness_store=pending"));
+        let now = gienah_os_core::kernel::tick_count();
+        for elapsed in (0..1000).step_by(10) {
+            rebooted.step(now.wrapping_add(elapsed));
+        }
+        assert_eq!(load_preferences(bus), Ok(Some(original)));
+        for elapsed in (1000..1600).step_by(10) {
+            rebooted.step(now.wrapping_add(elapsed));
+        }
+        assert_eq!(
+            load_preferences(bus),
+            Ok(Some(original.with_brightness(12)))
+        );
+        assert!(io(&rebooted, "status").contains("brightness_store=saved"));
+        let (again, _) = boot(bus);
+        assert!(io(&again, "config status").contains("mode=3 brightness=12"));
+
+        // The continuously sampled potentiometer does not wear EEPROM.
+        io(&rebooted, "knob on");
+        for elapsed in (2000..7000).step_by(10) {
+            rebooted.step(now.wrapping_add(elapsed));
+        }
+        assert!(io(&rebooted, "status").contains("brightness_store=knob-live"));
+        assert_eq!(
+            load_preferences(bus),
+            Ok(Some(original.with_brightness(12)))
+        );
+        // Disabling follow turns its current value into a fixed preference.
+        io(&rebooted, "knob off");
+        for elapsed in (7000..7600).step_by(10) {
+            rebooted.step(now.wrapping_add(elapsed));
+        }
+        assert_eq!(
+            load_preferences(bus),
+            Ok(Some(original.with_brightness(25)))
+        );
         assert_eq!(load(bus), Ok(Some(FIRST)));
         assert_eq!(load_touch(bus), Ok(Some(TOUCH_FIRST)));
         device::detach(bus, Timeout::Immediate).unwrap();

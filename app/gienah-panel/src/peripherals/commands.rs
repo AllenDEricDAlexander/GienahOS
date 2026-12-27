@@ -25,6 +25,7 @@ struct Report {
     taps: u32,
     diagnostics: TouchDiagnostics,
     source: &'static str,
+    brightness_store: (&'static str, Option<HalError>),
 }
 
 impl Report {
@@ -48,6 +49,11 @@ impl Report {
             out,
             "page={page} mode={mode} brightness={} running={} knob={} alarm_ringing={}",
             v.brightness, v.running, v.knob_linked, v.pending_alarm
+        )?;
+        writeln!(
+            out,
+            "brightness_store={} error={:?}",
+            self.brightness_store.0, self.brightness_store.1
         )?;
         writeln!(
             out,
@@ -97,10 +103,14 @@ impl Report {
 const HELP: &str = "Usage: io [status|config status/save/load/defaults|page overview/lights/clock|mode off/on/chase/breathe/pattern|brightness 0..100|pause|run|knob on/off|bar follow/chase/level/0xNN|layout snake/rows|pa1 pot/touch/off|touch cal/cancel/save|ir learn next/prev/play/up/down/mute|ir reset]";
 
 impl<B: ClockBackend, I: ExtraInputs, T: TouchScreen, L: LightOutputs> Runtime<B, I, T, L> {
-    fn manual_brightness(&mut self, value: u8) -> Result<u8, HalError> {
+    pub(super) fn manual_brightness(&mut self, value: u8, now: u32) -> Result<u8, HalError> {
         if value > 100 {
             return Err(HalError::InvalidChannel);
         }
+        if self.loading_preferences != 0 {
+            return Err(HalError::Busy);
+        }
+        self.brightness_storage.changed(value, now);
         self.view.brightness = value;
         self.view.knob_linked = false;
         Ok(self.view.brightness)
@@ -127,6 +137,9 @@ impl<B: ClockBackend, I: ExtraInputs, T: TouchScreen, L: LightOutputs> Runtime<B
             taps: self.taps,
             diagnostics: self.touch_diagnostics,
             source: self.calibration_source,
+            brightness_store: self
+                .brightness_storage
+                .status(self.view.brightness, self.view.knob_linked),
         }
     }
 
@@ -193,6 +206,7 @@ impl<B: ClockBackend, I: ExtraInputs, T: TouchScreen, L: LightOutputs> Runtime<B
                         if let Some(value) = args.strip_prefix("brightness ") {
                             self.manual_brightness(
                                 value.parse().map_err(|_| HalError::InvalidChannel)?,
+                                now,
                             )?;
                         } else if let Some(mask) =
                             args.strip_prefix("bar 0x").filter(|m| m.len() == 2)
@@ -225,10 +239,7 @@ impl<B: ClockBackend, I: ExtraInputs, T: TouchScreen, L: LightOutputs> Periphera
         self.runtime
             .try_with(|slot| {
                 let rt = slot.as_mut().ok_or(HalError::NotAttached)?;
-                if rt.loading_preferences != 0 {
-                    return Err(HalError::Busy);
-                }
-                let actual = rt.manual_brightness(value)?;
+                let actual = rt.manual_brightness(value, tick_count())?;
                 self.panel.with_state(|s| {
                     s.controls.brightness = actual;
                     s.controls.knob_linked = false;
@@ -243,7 +254,7 @@ impl<B: ClockBackend, I: ExtraInputs, T: TouchScreen, L: LightOutputs> Periphera
             .runtime
             .try_with(|slot| {
                 let rt = slot.as_ref().ok_or(HalError::NotAttached)?;
-                if rt.loading_preferences != 0 {
+                if rt.loading_preferences != 0 || rt.brightness_storage.busy() {
                     return Err(HalError::Busy);
                 }
                 Ok((rt.bus, rt.preferences(self.sensors)))
@@ -263,6 +274,11 @@ impl<B: ClockBackend, I: ExtraInputs, T: TouchScreen, L: LightOutputs> Periphera
             }
             "save" => {
                 storage::save_preferences(bus, current)?;
+                let _ = self.runtime.try_with(|slot| {
+                    if let Some(rt) = slot {
+                        rt.brightness_storage.mark_saved(current.brightness);
+                    }
+                });
                 return Ok(("saved", current));
             }
             "load" => match storage::load_preferences(bus)? {
@@ -275,7 +291,17 @@ impl<B: ClockBackend, I: ExtraInputs, T: TouchScreen, L: LightOutputs> Periphera
         self.runtime
             .try_with(|slot| {
                 let rt = slot.as_mut().ok_or(HalError::NotAttached)?;
-                rt.apply_preferences(preferences, self.panel, self.sensors)
+                if rt.brightness_storage.busy() {
+                    return Err(HalError::Busy);
+                }
+                rt.apply_preferences(preferences, self.panel, self.sensors)?;
+                if store == "loaded" {
+                    rt.brightness_storage.restore(Some(preferences.brightness));
+                } else {
+                    // Defaults are explicitly RAM-only.
+                    rt.brightness_storage.cancel_pending();
+                }
+                Ok(())
             })
             .ok_or(HalError::Busy)??;
         Ok((store, preferences))

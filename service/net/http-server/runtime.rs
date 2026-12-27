@@ -4,7 +4,7 @@
 //! server. This module owns the listener, accepted socket, I/O deadlines and
 //! response cursor. Product routes, authentication and HTML are independent.
 
-use core::ptr;
+pub use gienah_os_core::memory::flash::FlashAsset;
 
 use gienah_hal::{HalError, SocketId};
 use gienah_os_core::{device, kwarn};
@@ -25,40 +25,6 @@ const BIND_RETRY_MS: u32 = 1_000;
 pub type HeaderBuffer = FixedStr<768>;
 pub type BodyBuffer = FixedStr<896>;
 
-/// An immutable word-aligned byte stream, suitable for Flash-XIP data.
-/// The final word may contain padding after byte_len.
-pub struct FlashAsset {
-    pub words: &'static [u32],
-    pub byte_len: usize,
-}
-
-impl FlashAsset {
-    fn valid(&self) -> bool {
-        self.byte_len <= self.words.len().saturating_mul(4)
-    }
-
-    /// Copy up to out.len() bytes from the requested offset. Only aligned
-    /// 32-bit reads touch the underlying Flash storage.
-    pub fn read_chunk(&self, offset: usize, out: &mut [u8]) -> usize {
-        if !self.valid() || offset >= self.byte_len || out.is_empty() {
-            return 0;
-        }
-        let to_copy = (self.byte_len - offset).min(out.len());
-        let mut pos = 0;
-        while pos < to_copy {
-            let abs = offset + pos;
-            let lane = abs % 4;
-            // The slice and index enforce the alignment and bounds.
-            let word = unsafe { ptr::read_volatile(&self.words[abs / 4]) };
-            let bytes = word.to_le_bytes();
-            let take = (4 - lane).min(to_copy - pos);
-            out[pos..pos + take].copy_from_slice(&bytes[lane..lane + take]);
-            pos += take;
-        }
-        to_copy
-    }
-}
-
 /// Where the response body bytes are read. FlashPair permits a shared
 /// compressed page header and individual body without allocating the whole
 /// document. The handler supplies any required Content-Encoding header.
@@ -74,7 +40,7 @@ impl ResponseBody {
         match self {
             Self::Empty => Some(0),
             Self::Buffer => Some(buffers.body.as_bytes().len()),
-            Self::FlashPair(first, second) if first.valid() && second.valid() => {
+            Self::FlashPair(first, second) if first.is_valid() && second.is_valid() => {
                 first.byte_len.checked_add(second.byte_len)
             }
             Self::FlashPair(_, _) => None,

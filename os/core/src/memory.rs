@@ -2,6 +2,7 @@
 //! added to static RAM usage twice. An SDK may provide its own independent
 //! allocator through SystemControl.
 pub mod external;
+pub mod flash;
 
 use crate::device;
 use gienah_hal::PlatformHeap;

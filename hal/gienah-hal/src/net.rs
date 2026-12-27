@@ -215,6 +215,14 @@ pub trait NetStack {
     /// Check whether `sock` is currently open/connected.
     fn tcp_is_connected(&mut self, sock: SocketId) -> bool;
 
+    /// Status of an outbound connection attempt. Drivers that distinguish a
+    /// pending handshake from a failed connection should return
+    /// `Err(HalError::NotAttached)` when the socket can no longer connect.
+    /// Legacy drivers can continue reporting false for either condition.
+    fn tcp_connection_status(&mut self, sock: SocketId) -> Result<bool, HalError> {
+        Ok(self.tcp_is_connected(sock))
+    }
+
     /// Non-blocking write of `data` bytes to `sock`.
     fn tcp_send(&mut self, sock: SocketId, data: &[u8]) -> Result<usize, HalError>;
 
@@ -223,4 +231,10 @@ pub trait NetStack {
 
     /// Close `sock` and release its link slot.
     fn tcp_close(&mut self, sock: SocketId) -> Result<(), HalError>;
+
+    /// Abandon a failed connection and discard pending I/O where supported.
+    /// Unlike a graceful close, no pending transmission needs to be delivered.
+    fn tcp_abort(&mut self, sock: SocketId) -> Result<(), HalError> {
+        self.tcp_close(sock)
+    }
 }

@@ -1662,15 +1662,23 @@ int32_t gienah_sdk_tcp_connect(const uint8_t *ip4, uint16_t port) {
     return idx;
 }
 
-int32_t gienah_sdk_tcp_is_connected(uint8_t sock) {
+/* Preserve the slot tombstone on failure until its Rust owner releases it.
+ * Zero means the PCB still has a pending handshake; a negative result means
+ * the caller should abandon the attempt now. */
+int32_t gienah_sdk_tcp_connection_status(uint8_t sock) {
     if (sock >= MAX_SOCKETS) {
-        return 0;
+        return SOCK_INVALID;
     }
     LwipSockSlot *s = &s_socks[sock];
-    if (!s->in_use || s->closing || !s->connected || s->pcb == NULL) {
-        return 0;
+    if (!s->in_use || s->closing || s->pcb == NULL ||
+        (s->peer_fin && !s->inbound && s->rx == NULL)) {
+        return SOCK_CLOSED;
     }
-    return (!s->peer_fin || s->inbound || s->rx != NULL) ? 1 : 0;
+    return s->connected ? 1 : 0;
+}
+
+int32_t gienah_sdk_tcp_is_connected(uint8_t sock) {
+    return gienah_sdk_tcp_connection_status(sock) == 1;
 }
 
 int32_t gienah_sdk_tcp_send(uint8_t sock, const uint8_t *data, size_t len) {
@@ -1755,6 +1763,20 @@ int32_t gienah_sdk_tcp_close(uint8_t sock) {
     s->since_us = system_get_time();
     sock_release_rx(s, true);
     sock_try_close(s);
+    return 0;
+}
+
+/* A failed MQTT session cannot use a graceful close waiting for ACKs that
+ * may never arrive. Abort the raw PCB and release its pbuf and slot at once.
+ * This function is called by the socket owner, outside lwIP callbacks. */
+int32_t gienah_sdk_tcp_abort(uint8_t sock) {
+    if (sock >= MAX_SOCKETS) {
+        return SOCK_INVALID;
+    }
+    LwipSockSlot *s = &s_socks[sock];
+    if (s->in_use) {
+        sock_abort(s);
+    }
     return 0;
 }
 

@@ -56,7 +56,7 @@ static struct tcp_pcb pcbs[32];
 static unsigned pcb_count, abort_count, close_count;
 static unsigned pbuf_live;
 static uint32_t fake_time;
-static bool write_mem, output_mem, close_mem;
+static bool write_mem, output_mem, close_mem, defer_connect;
 
 static uint32_t system_get_time(void) { return fake_time; }
 
@@ -90,8 +90,7 @@ static struct tcp_pcb *tcp_listen_with_backlog(struct tcp_pcb *pcb, unsigned bac
 }
 static err_t tcp_connect(struct tcp_pcb *pcb, const ip_addr_t *ip, uint16_t port, connect_cb cb) {
     assert(pcb->alive && ip && port && cb);
-    // This fake completes connection immediately.
-    return cb(pcb->arg, pcb, ERR_OK);
+    return defer_connect ? ERR_OK : cb(pcb->arg, pcb, ERR_OK);
 }
 static err_t tcp_close(struct tcp_pcb *pcb) {
     assert(pcb->alive);
@@ -270,10 +269,51 @@ int main(void) {
     err_fn(err_arg, ERR_RST);
     assert(s_socks[mqtt].in_use && s_socks[mqtt].pcb == NULL && pbuf_live == 0);
     assert(gienah_sdk_tcp_recv((uint8_t)mqtt, output, 1) == SOCK_CLOSED);
+    assert(gienah_sdk_tcp_connection_status((uint8_t)mqtt) == SOCK_CLOSED);
     int other = gienah_sdk_tcp_connect(ip, 9999);
     assert(other >= 0 && other != mqtt);
     assert(gienah_sdk_tcp_close((uint8_t)mqtt) == 0 && !s_socks[mqtt].in_use);
     assert(gienah_sdk_tcp_close((uint8_t)other) == 0);
+    assert(gienah_sdk_tcp_close((uint8_t)ota) == 0);
+
+    // A SYN handshake can still be in progress. Failure tombstones are
+    // distinct from pending sockets and may be released immediately.
+    defer_connect = true;
+    int pending = gienah_sdk_tcp_connect(ip, 1883);
+    assert(pending >= 0);
+    struct tcp_pcb *p = s_socks[pending].pcb;
+    assert(gienah_sdk_tcp_connection_status((uint8_t)pending) == 0);
+    assert(!gienah_sdk_tcp_is_connected((uint8_t)pending));
+    err_fn = p->errfn;
+    err_arg = p->arg;
+    p->alive = false;
+    err_fn(err_arg, ERR_RST);
+    assert(gienah_sdk_tcp_connection_status((uint8_t)pending) == SOCK_CLOSED);
+    assert(gienah_sdk_tcp_abort((uint8_t)pending) == 0 && !s_socks[pending].in_use);
+    defer_connect = false;
+
+    // Abandon an established session with unacknowledged outgoing data and
+    // buffered incoming bytes. Its next owner can reconnect without waiting
+    // for the old graceful-close deadline. HTTP and OTA are unaffected.
+    mqtt = gienah_sdk_tcp_connect(ip, 1883);
+    ota = gienah_sdk_tcp_connect(ip, 8080);
+    http = incoming();
+    h = gienah_sdk_tcp_accept();
+    assert(mqtt == pending && ota >= 0 && h >= 0);
+    m = s_socks[mqtt].pcb;
+    assert(gienah_sdk_tcp_connection_status((uint8_t)mqtt) == 1);
+    assert(gienah_sdk_tcp_send((uint8_t)mqtt, input, 500) == 500);
+    assert(m->recv(m->arg, m, chain(input, 21, 11), ERR_OK) == ERR_OK);
+    assert(pbuf_live == 2 && s_socks[mqtt].tx_inflight == 500);
+    unsigned old_aborts = abort_count;
+    assert(gienah_sdk_tcp_abort((uint8_t)mqtt) == 0);
+    assert(!m->alive && !s_socks[mqtt].in_use && abort_count == old_aborts + 1);
+    assert(pbuf_live == 0);
+    assert(gienah_sdk_tcp_connection_status((uint8_t)h) == 1);
+    assert(gienah_sdk_tcp_connection_status((uint8_t)ota) == 1);
+    assert(gienah_sdk_tcp_connect(ip, 1883) == mqtt);
+    assert(gienah_sdk_tcp_close((uint8_t)mqtt) == 0);
+    assert(gienah_sdk_tcp_close((uint8_t)h) == 0);
     assert(gienah_sdk_tcp_close((uint8_t)ota) == 0);
 
     // An unaccepted client cannot pin the only inbound slot indefinitely.

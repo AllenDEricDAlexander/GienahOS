@@ -124,9 +124,11 @@ extern "C" {
     fn gienah_sdk_tcp_accept() -> i32;
     fn gienah_sdk_tcp_connect(ip4: *const u8, port: u16) -> i32;
     fn gienah_sdk_tcp_is_connected(sock: u8) -> i32;
+    fn gienah_sdk_tcp_connection_status(sock: u8) -> i32;
     fn gienah_sdk_tcp_send(sock: u8, data: *const u8, len: usize) -> i32;
     fn gienah_sdk_tcp_recv(sock: u8, buf: *mut u8, max_len: usize) -> i32;
     fn gienah_sdk_tcp_close(sock: u8) -> i32;
+    fn gienah_sdk_tcp_abort(sock: u8) -> i32;
 
     fn gienah_sdk_flash_read(addr: u32, dst: *mut u32, size: u32) -> i32;
     fn gienah_sdk_flash_write(addr: u32, src: *const u32, size: u32) -> i32;
@@ -304,6 +306,10 @@ impl NetStack for OnboardWifiNetStack {
         unsafe { gienah_sdk_tcp_is_connected(sock) != 0 }
     }
 
+    fn tcp_connection_status(&mut self, sock: SocketId) -> Result<bool, HalError> {
+        sdk_socket_result(unsafe { gienah_sdk_tcp_connection_status(sock) }).map(|s| s == 1)
+    }
+
     fn tcp_send(&mut self, sock: SocketId, data: &[u8]) -> Result<usize, HalError> {
         if data.is_empty() {
             return Ok(0);
@@ -320,6 +326,10 @@ impl NetStack for OnboardWifiNetStack {
 
     fn tcp_close(&mut self, sock: SocketId) -> Result<(), HalError> {
         sdk_socket_result(unsafe { gienah_sdk_tcp_close(sock) }).map(|_| ())
+    }
+
+    fn tcp_abort(&mut self, sock: SocketId) -> Result<(), HalError> {
+        sdk_socket_result(unsafe { gienah_sdk_tcp_abort(sock) }).map(|_| ())
     }
 }
 

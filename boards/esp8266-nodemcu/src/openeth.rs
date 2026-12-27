@@ -514,6 +514,20 @@ impl NetStack for OpenEthNet {
                 || tcp.can_recv())
     }
 
+    fn tcp_connection_status(&mut self, sock: SocketId) -> Result<bool, HalError> {
+        let index = self.active_index(sock)?;
+        if !self.link_up {
+            return Err(HalError::NotAttached);
+        }
+        if self.tcp_is_connected(sock) {
+            return Ok(true);
+        }
+        match self.socket(index).state() {
+            State::SynSent | State::SynReceived => Ok(false),
+            _ => Err(HalError::NotAttached),
+        }
+    }
+
     fn tcp_send(&mut self, sock: SocketId, data: &[u8]) -> Result<usize, HalError> {
         if data.is_empty() {
             return Ok(0);
@@ -571,6 +585,20 @@ impl NetStack for OpenEthNet {
             None => return Err(HalError::InvalidChannel),
         }
         self.maintain_listener()
+    }
+
+    fn tcp_abort(&mut self, sock: SocketId) -> Result<(), HalError> {
+        let index = usize::from(sock);
+        match self.slots.get(index) {
+            Some(Slot::Inbound | Slot::Outbound) => {
+                self.socket_mut(index).abort();
+                // Allow the next network poll to send the RST before reuse.
+                self.slots[index] = Slot::Closing(tick_count());
+            }
+            Some(_) => return Ok(()),
+            None => return Err(HalError::InvalidChannel),
+        }
+        Ok(())
     }
 }
 

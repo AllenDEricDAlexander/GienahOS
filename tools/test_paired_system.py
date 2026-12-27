@@ -113,7 +113,10 @@ def check_telemetry(r):
     # axes stay null throughout this interval, never a synthetic zero.
     state = r.wait(
         lambda: r.api("panel"),
-        lambda x: x["online"] and x["sample"]["accelMg"] is not None,
+        lambda x: (
+            x["online"]
+            and (r.factory_qemu is not None or x["sample"]["accelMg"] is not None)
+        ),
     )
     s = state["sample"]
     check(state["online"] and not state["stale"], "paired device stale")
@@ -127,6 +130,16 @@ def check_telemetry(r):
         "accelMg": [500, -250, 1000],
         "gyroMdps": [10000, -5000, 2500],
     }
+    if r.factory_qemu:
+        # No TFT worker, ADC or MPU6050 on the memory-sized F100 model.
+        exact.update(
+            tasks=7,
+            lightPct=None,
+            mcuCentiC=None,
+            mpuCentiC=None,
+            accelMg=None,
+            gyroMdps=None,
+        )
     check(
         all(s[k] == v for k, v in exact.items()),
         f"unexpected emulated sensor snapshot: {s}",
@@ -149,12 +162,22 @@ def check_telemetry(r):
     )
     check(link["metrics"]["panel"]["rxFrames"] > 0, "missing peer metrics")
     minutes = r.api("panel/history/minute?limit=60")["items"]
-    check(
-        any(m["sampleCount"] and m["lightPct"]["avg"] == 71 for m in minutes),
-        "minute history is missing the measured light level",
-    )
+    light = [m["lightPct"] for m in minutes if m["sampleCount"]]
+    if r.factory_qemu:
+        check(light and all(x is None for x in light), "absent sensor was aggregated")
+    else:
+        check(any(x and x["avg"] == 71 for x in light), "missing light measurement")
     check("expired=false" in r.shell("sys"), "watchdog expired")
     r.passed(sample=s, metrics=link["metrics"], minuteRows=len(minutes))
+
+    if r.factory_qemu:
+        r.case("factory_boot_and_usart3")
+        check("TFT offline" in r.shell("board lcd"), "unexpected TFT on F100")
+        check("active=A" in r.shell("boot"), "loader did not confirm slot A")
+        check("panel_link" in r.shell("ps"), "missing link task")
+        check("clients=6" in r.shell("sys"), "unexpected watchdog client count")
+        r.passed(panelBoot=r.panel_boot, tft=False)
+        return
 
     r.case("tft_framebuffer_from_guest")
     r.shell("board lcd monitor")
@@ -382,8 +405,13 @@ def network_recovery(r, outage_seconds=0):
             "an expired report was treated as fresh",
         )
         r.api("panel/brightness", {"value": 92}, expected=409)
+        # The factory test deliberately omits the 24C02. Verify that the
+        # panel exposes the failed write rather than claiming it persisted.
+        expected_store = "error" if r.factory_qemu else "saved"
         r.wait(
-            lambda: r.shell("io status"), lambda s: "brightness_store=saved" in s, 18
+            lambda: r.shell("io status"),
+            lambda s: f"brightness_store={expected_store}" in s,
+            18,
         )
         offline = r.capture("communication", "network-down")
         if outage_seconds:
@@ -577,11 +605,14 @@ def server_recovery(r):
 def panel_recovery(r):
     """Keep the same gateway, testing normal restart and lost backup power."""
     original = r.panel_boot
-    for name, boot, value in (
+    boots = (
         ("restart", original + 1, 51),
         ("reused_boot_id", original, 46),
         ("same_boot_id", original, 48),
-    ):
+    )
+    # The factory image derives its boot ID from a fixed emulated UID and
+    # absent backup registers. It cannot use a loader-injected test ID.
+    for name, boot, value in boots[-1:] if r.factory_qemu else boots:
         r.case("panel_" + name)
         before = r.api("panel")
         offset = len(r.link.records)
@@ -618,17 +649,19 @@ def panel_recovery(r):
             staleHttpBlocked=True,
             **remote(r, value),
         )
-    r.shell("board lcd monitor")
-    r.capture("communication", "restarted")
+    if not r.factory_qemu:
+        r.shell("board lcd monitor")
+        r.capture("communication", "restarted")
 
 
 def run(images, options):
     dest = options.output
     dest.mkdir(parents=True, exist_ok=True)
-    system = System(images, dest)
+    system = System(images, dest, factory_qemu=options.stm32_factory_qemu)
     report = {
         "status": "FAIL",
         "scope": "QEMU Cortex-M3 + LX106 OpenCores Ethernet, loopback Axum/MQTT/SQLite",
+        "panelImage": "factory.bin / USART3" if system.factory_qemu else "LM3S / PL011",
         "images": {
             side: hashlib.sha256(path.read_bytes()).hexdigest()
             for side, (_, path) in images.items()
@@ -687,7 +720,13 @@ def main():
         action="store_true",
         help="Verify existing QEMU images instead of rebuilding",
     )
-    ap.add_argument("--output", type=Path, default=EVIDENCE)
+    ap.add_argument("--output", type=Path)
+    ap.add_argument(
+        "--stm32-factory-qemu",
+        type=Path,
+        metavar="EXE",
+        help="Run the existing STM32 factory.bin on the enlarged F100 QEMU with UID ROM",
+    )
     ap.add_argument(
         "--outage-seconds",
         type=int,
@@ -697,7 +736,15 @@ def main():
     options = ap.parse_args()
     if not 0 <= options.outage_seconds <= 95:
         ap.error("--outage-seconds must be in 0..95")
-    run(prepare(browser=options.browser, reuse=options.reuse), options)
+    factory = options.stm32_factory_qemu is not None
+    if options.output is None:
+        options.output = (
+            EVIDENCE.with_name("paired-qemu-factory") if factory else EVIDENCE
+        )
+    run(
+        prepare(browser=options.browser, reuse=options.reuse, stm32_factory=factory),
+        options,
+    )
 
 
 if __name__ == "__main__":

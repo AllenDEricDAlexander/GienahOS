@@ -1,0 +1,31 @@
+--- a/include/hw/arm/stm32f100_soc.h
++++ b/include/hw/arm/stm32f100_soc.h
+@@ -39,7 +39,7 @@
+
+ #define FLASH_BASE_ADDRESS 0x08000000
+-#define FLASH_SIZE (128 * 1024)
++#define FLASH_SIZE (512 * 1024)
+ #define SRAM_BASE_ADDRESS 0x20000000
+-#define SRAM_SIZE (8 * 1024)
++#define SRAM_SIZE (64 * 1024)
+
+ struct STM32F100State {
+@@ -54,4 +54,5 @@
+     MemoryRegion flash;
+     MemoryRegion flash_alias;
++    MemoryRegion uid;
+
+     Clock *sysclk;
+--- a/hw/arm/stm32f100_soc.c
++++ b/hw/arm/stm32f100_soc.c
+@@ -107,4 +107,10 @@
+     memory_region_add_subregion(system_memory, FLASH_BASE_ADDRESS, &s->flash);
+     memory_region_add_subregion(system_memory, 0, &s->flash_alias);
++
++    /* Test fixture: the application's three read-only STM32F103 UID words. */
++    memory_region_init_rom(&s->uid, OBJECT(dev_soc), "STM32F103.uid",
++                           12, &error_fatal);
++    memcpy(memory_region_get_ram_ptr(&s->uid), "GienahOS_QA1", 12);
++    memory_region_add_subregion(system_memory, 0x1ffff7e8, &s->uid);
+
+     /* Init SRAM region */

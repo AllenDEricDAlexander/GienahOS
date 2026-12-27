@@ -47,9 +47,20 @@ EVIDENCE = OUTPUT.parent / "paired-qemu"
 HOST = "127.0.0.1"
 
 
-def build_qemu(reuse=False):
+def build_qemu(reuse=False, *, stm32_factory=False):
     images = {}
     for key, name in ((ARM_SIDE, "panel-paired"), (ESP_SIDE, "node-gateway")):
+        if key == ARM_SIDE and stm32_factory:
+            # Only open an already built, verified image. This path never
+            # calls a hardware builder, flasher or serial port.
+            plan = load(name)
+            check(plan.paired and "usart3" in plan.drivers, "expected a USART3 panel")
+            image = (
+                OUTPUT / plan.board / name / "hardware" / plan.boot / startup_file(plan)
+            )
+            verify(plan, image)
+            images[key] = (plan, image)
+            continue
         plan = load(name, qemu=True)
         check(
             plan.qemu and plan.paired and "qemu-link" not in plan.features,
@@ -65,11 +76,11 @@ def build_qemu(reuse=False):
     return images
 
 
-def prepare(*, browser, reuse=False):
+def prepare(*, browser, reuse=False, stm32_factory=False):
     subprocess.run(["cargo", "build", "--locked"], cwd=SERVER, check=True)
     if browser:
         subprocess.run(["npm", "run", "build"], cwd=FRONTEND, check=True)
-    return build_qemu(reuse)
+    return build_qemu(reuse, stm32_factory=stm32_factory)
 
 
 def free_port():
@@ -258,8 +269,12 @@ class Cable:
 class System:
     """Context manager owning just the two child emulators and a throwaway Server."""
 
-    def __init__(self, images, directory=EVIDENCE):
+    def __init__(self, images, directory=EVIDENCE, *, factory_qemu=None):
         self.images = images
+        self.factory_qemu = factory_qemu
+        check(
+            images[ARM_SIDE][0].qemu == (factory_qemu is None), "mismatched panel model"
+        )
         self.directory = directory
         self.directory.mkdir(exist_ok=True, parents=True)
         self.resources = contextlib.ExitStack()
@@ -287,7 +302,17 @@ class System:
             streams = {side: self.start_guest(side) for side in (ARM_SIDE, ESP_SIDE)}
             self.link = Cable(self.directory, streams)
             self.resources.callback(self.link.close)
-            self.shell_read()
+            banner = self.shell_read()
+            if self.factory_qemu:
+                check(
+                    "BOOT CONFIRMED A" in banner and "STM32F103ZET6" in banner,
+                    "paired hardware image did not boot",
+                )
+                boot = re.search(
+                    r"panel_boot=0x([0-9A-Fa-f]+)", self.shell("link status")
+                )
+                check(boot, "missing panel boot ID")
+                self.panel_boot = int(boot[1], 16)
             return self
         except BaseException:
             self.resources.close()
@@ -336,11 +361,57 @@ class System:
         raise RuntimeError(f"Server startup failed: {log}")
 
     def start_guest(self, side):
-        plan, image = self.images[side]
         n = self.starts[side]
         self.starts[side] += 1
         suffix = f"-{n}" if n else ""
         path = self.temp / f"{side}{suffix}.sock"
+        cmd = self.guest_command(side, path, suffix)
+        with (
+            socket.socket(socket.AF_UNIX) as listener,
+            (self.directory / f"{side}{suffix}.stderr.log").open("wb") as log,
+        ):
+            listener.bind(str(path))
+            listener.listen(1)
+            listener.settimeout(10)
+            redirect = subprocess.PIPE if side == ARM_SIDE else subprocess.DEVNULL
+            guest = subprocess.Popen(
+                cmd,
+                stdin=redirect,
+                stdout=redirect,
+                stderr=log,
+                bufsize=0,
+                start_new_session=True,
+            )
+            self.resources.callback(stop, guest)
+            self.guest[side] = guest
+            stream, _ = listener.accept()
+        self.resources.callback(stream.close)
+        stream.settimeout(2)
+        return stream
+
+    def guest_command(self, side, path, suffix):
+        plan, image = self.images[side]
+        if side == ARM_SIDE and self.factory_qemu:
+            # The factory image runs its own bootloader and IRQ handlers.
+            # USART1 is the shell, USART2 is unused and USART3 is the cable.
+            return [
+                self.factory_qemu,
+                "-M",
+                "stm32vldiscovery",
+                "-display",
+                "none",
+                "-monitor",
+                "none",
+                "-no-reboot",
+                "-kernel",
+                str(image),
+                "-serial",
+                "stdio",
+                "-serial",
+                "null",
+                "-serial",
+                f"unix:{path}",
+            ]
         cmd = qemu_command(plan, image)
         at = cmd.index("-nographic")
         cmd[at : at + 1] = ["-display", "none"]
@@ -368,28 +439,7 @@ class System:
             # UART2 carries lossless pixels from the actual TFT draw task.
             self.tft_wire = self.directory / f"tft-wire{suffix}.bin"
             cmd += ["-serial", f"file:{self.tft_wire}"]
-        with (
-            socket.socket(socket.AF_UNIX) as listener,
-            (self.directory / f"{side}{suffix}.stderr.log").open("wb") as log,
-        ):
-            listener.bind(str(path))
-            listener.listen(1)
-            listener.settimeout(10)
-            redirect = subprocess.PIPE if side == ARM_SIDE else subprocess.DEVNULL
-            guest = subprocess.Popen(
-                cmd,
-                stdin=redirect,
-                stdout=redirect,
-                stderr=log,
-                bufsize=0,
-                start_new_session=True,
-            )
-            self.resources.callback(stop, guest)
-            self.guest[side] = guest
-            stream, _ = listener.accept()
-        self.resources.callback(stream.close)
-        stream.settimeout(2)
-        return stream
+        return cmd
 
     def restart_panel(self, boot_id):
         """Power-cycle only the Cortex-M3, preserving the live LX106 and TCP session."""
@@ -478,6 +528,8 @@ class System:
         return self.shell_read()
 
     def capture(self, page, name):
+        if self.factory_qemu:
+            return None  # stm32vldiscovery has no TFT or capture UART
         check(f"page={page} " in self.shell(f"io page {page}"), "wrong TFT page")
         offset = self.tft_wire.stat().st_size
         # The display task may still own the LCD while painting a page

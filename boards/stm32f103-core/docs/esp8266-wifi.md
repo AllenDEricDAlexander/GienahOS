@@ -184,3 +184,18 @@ Server 会分别判断网关是否连接、UART 是否正常和最近采样是�
 - 故障覆盖虚拟网卡断开与恢复、丢弃首条历史应答、带活动网页的 Server 重启、坏 CRC、单次与连续丢回执、双向和单向断线、面板重启及启动 ID 复用、离线调光、回执丢失但读数变化、日志过滤与导出。在回环 Broker 始终可用的场景中，测试要求从虚拟网卡恢复到 MQTT 重连少于一个握手超时周期（2.5 秒）。此值仅用于仿真回归。传感器由仿真外设提供。另用主机 SDK 模型测试接收溢出、复位、配网和 TCP 背压。
 - 实板 STM32 使用单槽引导，应用起点 `0x08004000`，工厂镜像起点 `0x08000000`。仿真 LM3S 只有 256 KiB Flash，配对的 QEMU 镜像直启。ESP8266 实板使用 4 MiB 布局和 eboot。实板只使用各自 `hardware` 目录的产物，按 `manifest.json` 核对板卡和 SHA-256。更换板卡前核对容量与原有分区。
 - 上板时应分别核对 GPIO15 复位电平、两端接收峰值及错误计数、点阵刷新和 Flash 操作期间的串口表现、真实 Wi-Fi 重连、SDK 最小空闲堆与回调栈余量。再核对 TFT 触摸、LED 实际亮度、同时供电和断电恢复。QEMU 测试不替代这些检查。
+
+### 可选：用 STM32 实板镜像验证 USART3
+
+完成标准双机测试和 `panel-paired` 硬件构建后，可以把这份 `factory.bin` 原样交给独立的 QEMU。用干净的 QEMU 11.2.0 源码和 [配对测试补丁](../../../tools/qemu-stm32f103-paired.patch) 构建本地程序。补丁已包含扩容，给 `stm32vldiscovery` 提供 512 KiB Flash、64 KiB SRAM 和 12 字节只读测试 UID。只扩容的旧模型没有 UID 区，运行配对镜像时会在读取 `0x1FFFF7E8` 时触发总线错误。
+
+```sh
+# 从 GienahOS 仓库根目录运行。QEMU_SRC 指向 QEMU 11.2.0 源码目录。
+patch -d "$QEMU_SRC" -p1 < tools/qemu-stm32f103-paired.patch
+mkdir -p "$QEMU_SRC/build-paired"
+(cd "$QEMU_SRC/build-paired" && ../configure --target-list=arm-softmmu --disable-docs && ninja qemu-system-arm)
+uv run --with playwright python -B tools/test_paired_system.py --browser --reuse \
+  --stm32-factory-qemu "$QEMU_SRC/build-paired/qemu-system-arm"
+```
+
+此路径校验已有镜像的清单和散列，使用真实引导器、USART1 Shell、USART3 中断和串口队列。网关仍是 LX106 仿真镜像。该模型没有 24C02、TFT、MPU6050 和有效的 ADC 读数，测试会检查保存失败、缺测值和重启复用启动 ID 的处理。TFT 像素、亮度保存成功及不同启动 ID 由标准回归覆盖。两套结果分别存入 `target/paired-qemu-factory/` 和 `target/paired-qemu/`，不访问实板。

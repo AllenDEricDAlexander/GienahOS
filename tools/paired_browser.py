@@ -64,8 +64,12 @@ def verify_ui(r):
             reading = web.locator("#panelReading")
             post = web.locator("#panelApply")
             expect(reading).to_have_text("74%", timeout=18000)
-            expect(web.locator("#panelMcu")).to_contain_text("30.13")
-            expect(web.locator("#panelMpu")).to_contain_text("37.53")
+            expect(web.locator("#panelMcu")).to_contain_text(
+                "—" if r.factory_qemu else "30.13"
+            )
+            expect(web.locator("#panelMpu")).to_contain_text(
+                "—" if r.factory_qemu else "37.53"
+            )
             expect(web.locator("#panelFrames")).not_to_have_text("—", timeout=12000)
             expect(web.locator("#wifiPill")).to_have_text("QEMU 有线")
             expect(web.locator("#panelWifi")).to_have_text("QEMU 有线网络")
@@ -241,7 +245,9 @@ def verify_ui(r):
             expect(spa.get_by_role("heading", name="STM32 · 系统运行")).to_be_visible()
             capture(spa, "server-sensors")
             spa.get_by_role("button", name="分钟历史", exact=True).click()
-            expect(spa.locator(".minute-table-wrap tbody")).to_contain_text("30.13")
+            expect(spa.locator(".minute-table-wrap tbody")).to_contain_text(
+                "无有效读数" if r.factory_qemu else "30.13"
+            )
             capture(spa, "server-minutes")
             spa.get_by_role("button", name="Wi-Fi 探针", exact=True).click()
             expect(spa.get_by_role("heading", name="QEMU 有线网络")).to_be_visible()

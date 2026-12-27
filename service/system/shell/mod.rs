@@ -133,9 +133,6 @@ impl fmt::Write for ConsoleWriter {
     }
 }
 
-// Keep the dispatcher out of the RX loop's stack frame. With LTO the
-// LX106 backend otherwise runs out of spill slots in shell_task_main.
-#[cfg_attr(target_arch = "xtensa", inline(never))]
 pub fn execute_line(line: &str) {
     let mut out = ConsoleWriter;
     execute_line_to(line, &mut out);
@@ -149,33 +146,37 @@ pub fn execute_line_to(line: &str, out: &mut dyn Write) {
 
     let (cmd, rest) = split_first_word(trimmed);
 
-    match cmd {
-        "help" | "?" => cmd_help(out),
-        "ps" => cmd_ps(out),
-        "free" => cmd_free(out),
-        "uptime" => cmd_uptime(out),
-        "dev" => cmd_dev(rest, out),
-        "gpio" => cmd_gpio(rest, out),
-        "pwm" => cmd_pwm(rest, out),
-        "adc" => cmd_adc(rest, out),
-        "i2c" => cmd_i2c(rest, out),
-        "disp" => cmd_disp(rest, out),
-        "wifi" => cmd_wifi(rest, out),
-        "ble" => cmd_ble(rest, out),
-        _ => {
-            let custom = port::with_critical_section(|| unsafe {
-                let reg = &*REGISTRY.0.get();
-                (0..reg.len)
-                    .find(|&i| reg.cmds[i].name == cmd)
-                    .and_then(|i| reg.cmds[i].handler)
-            });
-            match custom {
-                Some(handler) => handler(rest, out),
-                None => {
-                    let _ = writeln!(out, "Unknown command '{}'. Type 'help' for commands.", cmd);
-                }
-            }
+    match resolve_command(cmd) {
+        Some(handler) => handler(rest, out),
+        None => {
+            let _ = writeln!(out, "Unknown command '{}'. Type 'help' for commands.", cmd);
         }
+    }
+}
+
+// Give built-ins the same call boundary as registered commands. Inlining
+// every handler into the RX loop exhausts LX106 register spill slots with LTO.
+fn resolve_command(cmd: &str) -> Option<ShellCmdFn> {
+    match cmd {
+        "help" | "?" => Some(cmd_help),
+        "ps" => Some(cmd_ps),
+        "free" => Some(cmd_free),
+        "uptime" => Some(cmd_uptime),
+        "dev" => Some(cmd_dev),
+        "gpio" => Some(cmd_gpio),
+        "pwm" => Some(cmd_pwm),
+        "adc" => Some(cmd_adc),
+        "i2c" => Some(cmd_i2c),
+        "disp" => Some(cmd_disp),
+        "wifi" => Some(cmd_wifi),
+        "ble" => Some(cmd_ble),
+        _ => port::with_critical_section(|| unsafe {
+            let reg = &*REGISTRY.0.get();
+            reg.cmds[..reg.len]
+                .iter()
+                .find(|entry| entry.name == cmd)
+                .and_then(|entry| entry.handler)
+        }),
     }
 }
 
@@ -236,7 +237,7 @@ fn report_hal_err(subsys: &str, err: HalError, out: &mut dyn Write) {
     }
 }
 
-fn cmd_help(out: &mut dyn Write) {
+fn cmd_help(_: &str, out: &mut dyn Write) {
     let _ = writeln!(out, "GienahOS Shell Commands:");
     let _ = writeln!(
         out,
@@ -296,7 +297,7 @@ fn cmd_help(out: &mut dyn Write) {
     }
 }
 
-fn cmd_ps(out: &mut dyn Write) {
+fn cmd_ps(_: &str, out: &mut dyn Write) {
     let _ = writeln!(
         out,
         "SLOT  NAME          STATE      PRIO(B/E)  TICKS     STACK(FREE/SIZE)"
@@ -332,7 +333,7 @@ fn cmd_ps(out: &mut dyn Write) {
     }
 }
 
-fn cmd_free(out: &mut dyn Write) {
+fn cmd_free(_: &str, out: &mut dyn Write) {
     let diag = SYSTEM_HEAP.diagnostics();
     let s = diag.stats;
     let _ = writeln!(
@@ -369,7 +370,7 @@ fn cmd_free(out: &mut dyn Write) {
     }
 }
 
-fn cmd_uptime(out: &mut dyn Write) {
+fn cmd_uptime(_: &str, out: &mut dyn Write) {
     let ticks = tick_count();
     let sw = context_switch_count();
     let _ = writeln!(

@@ -115,11 +115,7 @@ impl CountingSemaphore {
                 return (Err(KernelError::WouldBlock), false);
             }
             s.count += 1;
-            let woken = if let Some(waiter) = s.waiters.pop_highest_priority_locked() {
-                scheduler::unblock_task_locked(waiter)
-            } else {
-                false
-            };
+            let woken = s.waiters.signal_available_locked();
             (Ok(()), woken)
         })
     }
@@ -174,5 +170,37 @@ impl BinarySemaphore {
     #[inline]
     pub fn give_from_isr(&self) -> (Result<(), KernelError>, bool) {
         self.inner.give_from_isr()
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{dummy_task, setup_kernel};
+    use crate::{spawn, task_info, TaskState};
+    use core::ptr;
+
+    #[test]
+    fn a_suspended_consumer_cannot_strand_an_available_token() {
+        let _guard = setup_kernel();
+        let sem = CountingSemaphore::new(0, 1);
+        let high = spawn("high", 9, 512, dummy_task, ptr::null_mut()).unwrap();
+        let low = spawn("low", 5, 512, dummy_task, ptr::null_mut()).unwrap();
+        scheduler::test_start_simulated();
+        for id in [high, low] {
+            port::with_critical_section(|| unsafe {
+                assert_eq!(
+                    (*sem.inner.get()).waiters.block_current_locked(None),
+                    Ok(id)
+                );
+            });
+            scheduler::test_step_switch();
+        }
+        scheduler::suspend_scheduler();
+        port::host_mock::with_interrupt(|| assert_eq!(sem.give_from_isr().0, Ok(())));
+        scheduler::suspend(high).unwrap();
+        scheduler::resume_scheduler();
+        assert_eq!(task_info(low).unwrap().state, TaskState::Running);
+        assert!(sem.try_take());
+        assert!(!sem.try_take());
     }
 }

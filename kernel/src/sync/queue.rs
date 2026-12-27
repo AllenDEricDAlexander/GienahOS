@@ -119,19 +119,10 @@ impl<T, const N: usize> Queue<T, N> {
 
     /// Non-blocking enqueue (`xQueueSend(..., 0)`). Returns `Err(item)` if full.
     pub fn try_send(&self, item: T) -> Result<(), T> {
-        let mut preempt = false;
-        let res = port::with_critical_section(|| unsafe {
-            let q = &mut *self.inner.get();
-            q.push(item)?;
-            if let Some(waiter) = q.rx_waiters.pop_highest_priority_locked() {
-                preempt = scheduler::unblock_task_locked(waiter);
-            }
-            Ok(())
-        });
-        if preempt {
+        if self.send_from_isr(item)? {
             port::yield_cpu();
         }
-        res
+        Ok(())
     }
 
     /// ISR-safe non-blocking enqueue (`xQueueSendFromISR`).
@@ -140,11 +131,7 @@ impl<T, const N: usize> Queue<T, N> {
         port::with_critical_section(|| unsafe {
             let q = &mut *self.inner.get();
             q.push(item)?;
-            let woken = if let Some(waiter) = q.rx_waiters.pop_highest_priority_locked() {
-                scheduler::unblock_task_locked(waiter)
-            } else {
-                false
-            };
+            let woken = q.rx_waiters.signal_available_locked();
             Ok(woken)
         })
     }
@@ -162,12 +149,7 @@ impl<T, const N: usize> Queue<T, N> {
                 let q = &mut *self.inner.get();
                 match q.push(item) {
                     Ok(()) => {
-                        let preempt =
-                            if let Some(waiter) = q.rx_waiters.pop_highest_priority_locked() {
-                                scheduler::unblock_task_locked(waiter)
-                            } else {
-                                false
-                            };
+                        let preempt = q.rx_waiters.signal_available_locked();
                         SendPoll::Sent { preempt }
                     }
                     Err(returned_item) => {
@@ -210,19 +192,11 @@ impl<T, const N: usize> Queue<T, N> {
 
     /// Non-blocking dequeue (`xQueueReceive(..., 0)`).
     pub fn try_receive(&self) -> Option<T> {
-        let mut preempt = false;
-        let out = port::with_critical_section(|| unsafe {
-            let q = &mut *self.inner.get();
-            let item = q.pop()?;
-            if let Some(waiter) = q.tx_waiters.pop_highest_priority_locked() {
-                preempt = scheduler::unblock_task_locked(waiter);
-            }
-            Some(item)
-        });
+        let (item, preempt) = self.receive_from_isr()?;
         if preempt {
             port::yield_cpu();
         }
-        out
+        Some(item)
     }
 
     /// ISR-safe non-blocking dequeue (`xQueueReceiveFromISR`).
@@ -231,11 +205,7 @@ impl<T, const N: usize> Queue<T, N> {
         port::with_critical_section(|| unsafe {
             let q = &mut *self.inner.get();
             let item = q.pop()?;
-            let woken = if let Some(waiter) = q.tx_waiters.pop_highest_priority_locked() {
-                scheduler::unblock_task_locked(waiter)
-            } else {
-                false
-            };
+            let woken = q.tx_waiters.signal_available_locked();
             Some((item, woken))
         })
     }
@@ -251,11 +221,7 @@ impl<T, const N: usize> Queue<T, N> {
             let poll = port::with_critical_section(|| unsafe {
                 let q = &mut *self.inner.get();
                 if let Some(item) = q.pop() {
-                    let preempt = if let Some(waiter) = q.tx_waiters.pop_highest_priority_locked() {
-                        scheduler::unblock_task_locked(waiter)
-                    } else {
-                        false
-                    };
+                    let preempt = q.tx_waiters.signal_available_locked();
                     return RecvPoll::Received { item, preempt };
                 }
 
@@ -309,6 +275,48 @@ mod tests {
     use crate::tests::{dummy_task, setup_kernel};
     use crate::{spawn, task_info, TaskState};
     use core::ptr;
+
+    #[test]
+    fn suspended_first_waiter_cannot_strand_data_or_capacity() {
+        let _guard = setup_kernel();
+        for receiving in [true, false] {
+            scheduler::test_reset_kernel();
+            let queue: Queue<u8, 1> = Queue::new();
+            if !receiving {
+                queue.try_send(3).unwrap();
+            }
+            let high = spawn("high", 9, 512, dummy_task, ptr::null_mut()).unwrap();
+            let low = spawn("low", 5, 512, dummy_task, ptr::null_mut()).unwrap();
+            scheduler::test_start_simulated();
+            for id in [high, low] {
+                port::with_critical_section(|| unsafe {
+                    let q = &mut *queue.inner.get();
+                    let list = if receiving {
+                        &mut q.rx_waiters
+                    } else {
+                        &mut q.tx_waiters
+                    };
+                    assert_eq!(list.block_current_locked(None), Ok(id));
+                });
+                scheduler::test_step_switch();
+            }
+            if receiving {
+                assert_eq!(queue.send_from_isr(9), Ok(true));
+            } else {
+                assert_eq!(queue.receive_from_isr(), Some((3, true)));
+            }
+            scheduler::suspend(high).unwrap();
+            scheduler::test_step_switch();
+            assert_eq!(scheduler::current_task_id(), Some(low));
+            if receiving {
+                assert_eq!(queue.try_receive(), Some(9));
+                assert!(queue.is_empty());
+            } else {
+                queue.try_send(1).unwrap();
+                assert!(queue.is_full());
+            }
+        }
+    }
 
     #[test]
     fn expired_high_priority_receiver_does_not_steal_the_next_wakeup() {

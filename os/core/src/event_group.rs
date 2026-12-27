@@ -101,25 +101,25 @@ impl EventGroup {
 
             // Deliver one shared snapshot before clearing the union of masks.
             // A waiter with a different mask must stay asleep.
-            let mut woken_higher = false;
             let mut clear_mask = 0;
-            while let Some(id) = eg.waiters.pop_matching_locked(|id| {
+            let woken_higher = eg.waiters.wake_matching_locked(|id| {
                 let i = id.slot_index();
-                let mode = if eg.all & (1 << i) != 0 {
+                let flag = 1u32 << i;
+                let mode = if eg.all & flag != 0 {
                     EventWaitMode::All
                 } else {
                     EventWaitMode::Any
                 };
-                Self::matches(cur_bits, eg.values[i], mode)
-            }) {
-                let i = id.slot_index();
-                if eg.clear & (1 << i) != 0 {
+                if !Self::matches(cur_bits, eg.values[i], mode) {
+                    return false;
+                }
+                if eg.clear & flag != 0 {
                     clear_mask |= eg.values[i];
                 }
                 eg.values[i] = cur_bits;
-                eg.delivered |= 1 << i;
-                woken_higher |= scheduler::unblock_task_locked(id);
-            }
+                eg.delivered |= flag;
+                true
+            });
             eg.bits &= !clear_mask;
             (cur_bits, woken_higher)
         })

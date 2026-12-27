@@ -116,6 +116,43 @@ impl WaitQueue {
         self.pop_matching_locked(|_| true)
     }
 
+    /// Signal all matching live waiters in one pass. The ready queues
+    /// select by effective priority and preserve FIFO for equal priorities.
+    /// The predicate may record a delivery but must not reenter the scheduler.
+    ///
+    /// # Safety
+    /// The caller must hold the interrupt-masked critical section protecting
+    /// both this queue and the condition being signalled.
+    pub unsafe fn wake_matching_locked(&mut self, mut matches: impl FnMut(TaskId) -> bool) -> bool {
+        let key = self.key();
+        let mut keep = 0;
+        let mut preempt = false;
+        for idx in 0..self.len {
+            let Some(id) = self.entries[idx] else {
+                continue;
+            };
+            if scheduler::waiter_priority_locked(id, key).is_none() {
+                continue;
+            }
+            if matches(id) {
+                preempt |= scheduler::unblock_task_locked(id);
+            } else {
+                self.entries[keep] = Some(id);
+                keep += 1;
+            }
+        }
+        self.entries[keep..self.len].fill(None);
+        self.len = keep;
+        preempt
+    }
+
+    // Queue space, data and semaphore tokens are not reserved for a woken
+    // task. If it is suspended before consuming, another waiter must still
+    // be able to proceed. Losers retry with their original time budget.
+    unsafe fn signal_available_locked(&mut self) -> bool {
+        self.wake_matching_locked(|_| true)
+    }
+
     /// Select the highest-priority live blocked waiter satisfying a
     /// condition, preserving FIFO tie-breaking and retaining unmatched
     /// waiters. The condition must not mutate scheduler or queue state.

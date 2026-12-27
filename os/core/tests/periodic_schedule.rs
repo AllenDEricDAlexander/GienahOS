@@ -3,7 +3,9 @@
 use gienah_kernel::{
     self as kernel, port, port::host_mock, scheduler, KernelError, TaskId, TaskState,
 };
-use gienah_os_core::periodic::{run_periodic, PeriodicTask};
+use gienah_os_core::periodic::{
+    run_periodic, stats, PeriodicSchedule, PeriodicStats, PeriodicTask,
+};
 use std::panic::{catch_unwind, panic_any};
 use std::sync::{Arc, Mutex};
 
@@ -42,8 +44,24 @@ impl PeriodicTask for Fixture {
             starts.len()
         };
         match call {
-            1 => advance(2),
-            2 => advance(22),
+            1 => {
+                let id = kernel::current_task_id().unwrap();
+                assert_eq!(stats(id), Some(PeriodicStats::default()));
+                advance(2);
+            }
+            2 => {
+                let id = kernel::current_task_id().unwrap();
+                assert_eq!(
+                    stats(id),
+                    Some(PeriodicStats {
+                        completed_runs: 1,
+                        skipped_releases: 0,
+                        max_start_delay_ticks: 0,
+                        max_elapsed_ticks: 2,
+                    })
+                );
+                advance(22);
+            }
             3 => panic_any(Stop), // finish the test's indefinitely running service
             _ => panic!("unexpected catch-up step"),
         }
@@ -106,6 +124,8 @@ fn static_start_and_periodic_loop_use_the_normal_scheduler() {
     assert_eq!(info.base_priority, Fixture::PRIORITY);
     assert_eq!(info.stack_size, 1024);
     assert_eq!(info.state, TaskState::Ready);
+    assert_eq!(stats(low), None);
+    assert_eq!(stats(high), None);
     assert_eq!(scheduler::test_start_simulated(), high);
 
     // Host mock simulates context switches without restoring hardware
@@ -166,5 +186,66 @@ fn static_start_and_periodic_loop_use_the_normal_scheduler() {
     assert!(matches!(result, Err(err) if err.is::<Stop>()));
     assert_eq!(*HIGH.starts.lock().unwrap(), [u32::MAX - 4, 8, 35]);
     assert_eq!(*targets.lock().unwrap(), [5, 5, 35]);
+    assert_eq!(
+        stats(high),
+        Some(PeriodicStats {
+            completed_runs: 2,
+            skipped_releases: 2,
+            max_start_delay_ticks: 3,
+            max_elapsed_ticks: 22,
+        })
+    );
+    assert_eq!(stats(low), None);
+
+    // Retire the old task while keeping its previous slot in the metrics
+    // table. A replacement must never inherit that task's observations.
+    let mut prior_schedule = PeriodicSchedule::new(10).unwrap();
+    assert_eq!(stats(high).unwrap().completed_runs, 2);
+    kernel::try_exit_current_task().unwrap();
+    assert_eq!(stats(high), None);
+    assert_eq!(scheduler::reap_terminated_tasks(), 1);
+    let replacement = HIGH.start(stack()).unwrap();
+    scheduler::test_step_switch();
+    assert_eq!(kernel::current_task_id(), Some(replacement));
+    assert_eq!(replacement.slot_index(), high.slot_index());
+    assert_ne!(replacement.generation(), high.generation());
+    assert_eq!(stats(replacement), None);
+    assert_eq!(
+        prior_schedule.run_step(|_| panic!("another task's schedule must not run")),
+        Err(KernelError::NotInTaskContext)
+    );
+
+    // A hand-written task uses the same phase, blocking and timing accounting.
+    let mut schedule = PeriodicSchedule::new(5).unwrap();
+    assert_eq!(stats(replacement), Some(PeriodicStats::default()));
+    assert_eq!(stats(high), None);
+    host_mock::set_yield_hook(Some(Box::new(move || {
+        assert_eq!(
+            kernel::task_info(replacement).unwrap().state,
+            TaskState::Blocked {
+                wake_tick: Some(45)
+            }
+        );
+        scheduler::test_step_switch();
+        advance(5);
+        scheduler::test_step_switch();
+    })));
+    schedule
+        .run_step(|now| {
+            assert_eq!(now, 35);
+            advance(5); // exactly at the next release, so skip it
+        })
+        .unwrap();
+    host_mock::set_yield_hook(None);
+    assert_eq!(kernel::tick_count(), 45);
+    assert_eq!(
+        stats(replacement),
+        Some(PeriodicStats {
+            completed_runs: 1,
+            skipped_releases: 1,
+            max_start_delay_ticks: 0,
+            max_elapsed_ticks: 5,
+        })
+    );
     scheduler::test_reset_kernel();
 }

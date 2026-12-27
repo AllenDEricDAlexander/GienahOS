@@ -66,7 +66,9 @@ pub struct XtensaContextFrame {
 pub struct CriticalToken(#[allow(dead_code)] u32);
 
 static CYCLES_PER_TICK: AtomicU32 = AtomicU32::new(80_000);
-static NEXT_CCOMPARE0: AtomicU32 = AtomicU32::new(0);
+// Last accounted phase, independent of any safety margin needed when
+// arming CCOMPARE0. Interrupt delivery must occur within a CCOUNT wrap.
+static LAST_TICK_CYCLE: AtomicU32 = AtomicU32::new(0);
 static YIELD_FLAG: AtomicBool = AtomicBool::new(false);
 
 type FaultHandlerFn = fn(&XtensaContextFrame) -> !;
@@ -393,11 +395,20 @@ pub unsafe extern "C" fn __gienah_xtensa_trap_dispatch(saved_sp: *mut u8) -> *mu
 
             if (pending & INT_TIMER0_BIT) != 0 {
                 let delta = CYCLES_PER_TICK.load(Ordering::Relaxed);
-                let target = NEXT_CCOMPARE0.load(Ordering::Relaxed).wrapping_add(delta);
-                let armed = arm_next_ccompare0(target, delta);
-                NEXT_CCOMPARE0.store(armed, Ordering::Relaxed);
+                let last = LAST_TICK_CYCLE.load(Ordering::Relaxed);
+                let span = read_ccount().wrapping_sub(last);
+                // LX106 has no hardware integer division. Only pay for it
+                // when two or more complete intervals actually elapsed.
+                let elapsed = if span < delta.saturating_mul(2) {
+                    1
+                } else {
+                    span / delta
+                };
+                let accounted = last.wrapping_add(elapsed.wrapping_mul(delta));
+                LAST_TICK_CYCLE.store(accounted, Ordering::Relaxed);
+                arm_next_ccompare0(accounted.wrapping_add(delta), delta);
 
-                if crate::scheduler::on_tick_isr() {
+                if crate::scheduler::on_elapsed_ticks_isr(elapsed) {
                     do_switch = true;
                 }
             }
@@ -476,7 +487,7 @@ pub unsafe fn start_first_task(first_sp: *mut u8, cpu_hz: u32, tick_hz: u32) -> 
 
         write_intclear(INT_SOFTWARE_BIT);
         let first_compare = arm_next_ccompare0(read_ccount().wrapping_add(cycles), cycles);
-        NEXT_CCOMPARE0.store(first_compare, Ordering::SeqCst);
+        LAST_TICK_CYCLE.store(first_compare.wrapping_sub(cycles), Ordering::SeqCst);
 
         let cur_en = read_intenable();
         write_intenable(cur_en | INT_TIMER0_BIT | INT_SOFTWARE_BIT);

@@ -55,6 +55,62 @@ fn hook_requested_switch_respects_scheduler_lock() {
 }
 
 #[test]
+fn late_irq_charges_one_task_and_dispatches_the_hook_only_once() {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static CALLS: AtomicU32 = AtomicU32::new(0);
+    let _g = setup_kernel();
+    let a = worker(5);
+    let b = worker(5);
+    test_start_simulated();
+    set_tick_hook(Some(|now| {
+        assert!(port::in_interrupt());
+        assert_eq!(now, 3 * TIME_SLICE_TICKS);
+        CALLS.fetch_add(1, Ordering::Relaxed);
+        false
+    }));
+    suspend_scheduler();
+    assert!(!on_elapsed_ticks_isr(3 * TIME_SLICE_TICKS));
+    assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+    assert_eq!(task_info(a).unwrap().run_ticks, 3 * TIME_SLICE_TICKS);
+    assert_eq!(task_info(b).unwrap().run_ticks, 0);
+    assert_eq!(current_task_id(), Some(a));
+    resume_scheduler();
+    assert_eq!(current_task_id(), Some(b));
+}
+
+#[test]
+fn late_irq_expires_crossed_deadlines_including_full_range_waits() {
+    use crate::{BinarySemaphore, Timeout};
+    static SEM: BinarySemaphore = BinarySemaphore::new();
+    let _g = setup_kernel();
+    set_external_tick_count(u32::MAX - 2);
+    let id = worker(5);
+    test_start_simulated();
+    host_mock::set_yield_hook(Some(Box::new(move || {
+        test_step_switch();
+        assert!(!on_elapsed_ticks_isr(4));
+        assert_eq!(tick_count(), 1);
+        assert!(matches!(
+            task_info(id).unwrap().state,
+            TaskState::Blocked { .. }
+        ));
+        assert!(on_elapsed_ticks_isr(9));
+        assert_eq!(tick_count(), 10);
+        SEM.give_from_isr().0.unwrap();
+    })));
+    assert_eq!(SEM.take(Timeout::Ticks(5)), Err(KernelError::Timeout));
+    assert!(SEM.try_take());
+    host_mock::set_yield_hook(Some(Box::new(|| {
+        test_step_switch();
+        assert!(!on_elapsed_ticks_isr(u32::MAX - 1));
+        assert!(on_tick_isr());
+    })));
+    delay_ticks(u32::MAX);
+    assert_eq!(tick_count(), 9);
+    assert_eq!(current_task_id(), Some(id));
+}
+
+#[test]
 fn task_creation_reclaims_departed_workers_without_waiting_for_idle() {
     let _g = setup_kernel();
     let parent = worker(3);
@@ -72,6 +128,7 @@ fn task_creation_reclaims_departed_workers_without_waiting_for_idle() {
     assert_eq!(SYSTEM_HEAP.stats().free_bytes, baseline.free_bytes);
     assert_eq!(task_resource_stats().reaped_tasks as usize, MAX_TASKS * 2);
 }
+
 #[test]
 fn a_late_producer_cannot_reverse_a_wait_deadline() {
     use crate::{BinarySemaphore, Queue, Timeout};
@@ -121,6 +178,7 @@ fn a_signal_before_timeout_is_valid_even_if_dispatch_is_late() {
     })));
     assert_eq!(SEM.take(Timeout::Ticks(1)), Ok(()));
 }
+
 #[test]
 fn watermark_scan_is_bounded_and_rejects_retired_slots() {
     let _g = setup_kernel();

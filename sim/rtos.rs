@@ -26,6 +26,30 @@ fn timer_irq(_: *mut ()) {
     }
 }
 
+#[cfg(target_arch = "xtensa")]
+fn check_delayed_tick() -> Result<(), KernelError> {
+    use gienah_kernel::port::{with_critical_section, xtensa_lx106::read_ccount};
+    // The QEMU lx60 board drives CCOUNT at 50 MHz. Simulate a late timer
+    // interrupt and require the first dispatch to account for every interval.
+    const INTERVAL: u32 = 50_000_000 / gienah_kernel::config::TICK_RATE_HZ;
+    let before = with_critical_section(|| {
+        let before = tick_count();
+        let start = read_ccount();
+        while read_ccount().wrapping_sub(start) < 6 * INTERVAL {
+            core::hint::spin_loop();
+        }
+        before
+    });
+    let end = read_ccount();
+    while tick_count() == before && read_ccount().wrapping_sub(end) < INTERVAL {
+        core::hint::spin_loop();
+    }
+    if tick_count().wrapping_sub(before) < 6 {
+        return Err(KernelError::Timeout);
+    }
+    Ok(())
+}
+
 fn check_notifications(me: TaskId) -> Result<(), KernelError> {
     let alarm = timer::create("notify", 4, TimerMode::OneShot, timer_irq, null_mut())?;
     let result = (|| {
@@ -141,6 +165,8 @@ fn check() -> Result<(u32, u32, u32), KernelError> {
     drop(lock);
     delay_ticks(3);
     check_notifications(me)?;
+    #[cfg(target_arch = "xtensa")]
+    check_delayed_tick()?;
     let reaped = gienah_kernel::task_resource_stats()
         .reaped_tasks
         .wrapping_sub(before.reaped_tasks);

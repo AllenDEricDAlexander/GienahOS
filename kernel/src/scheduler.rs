@@ -378,6 +378,7 @@ pub fn set_idle_wait_hook(hook: Option<fn() -> bool>) {
 
 /// Register an OS-layer tick extension hook (`vApplicationTickHook`, e.g. for `gienah-os` Software Timers).
 /// The hook receives the updated `tick_count` and returns `true` if a context switch should be requested.
+/// A delayed hardware interrupt may account for multiple ticks in one call.
 pub fn set_tick_hook(hook: Option<TickHook>) {
     port::with_critical_section(|| unsafe {
         state_mut().tick_hook = hook;
@@ -1281,13 +1282,20 @@ pub(crate) fn verify_current_stack_sp(current_sp: *const u8) {
 /// updates round-robin time-slice quantum, dispatches expired software timers,
 /// and returns `true` if a context switch is required.
 pub fn on_tick_isr() -> bool {
-    #[cfg(any(test, feature = "std-mock"))]
-    return port::host_mock::with_interrupt(on_tick_isr_inner);
-    #[cfg(not(any(test, feature = "std-mock")))]
-    return on_tick_isr_inner();
+    on_elapsed_ticks_isr(1)
 }
 
-fn on_tick_isr_inner() -> bool {
+/// Advance the native clock in one bounded pass. A delayed interrupt must
+/// not replay callbacks or context switches for time that already elapsed.
+pub(crate) fn on_elapsed_ticks_isr(elapsed: u32) -> bool {
+    debug_assert_ne!(elapsed, 0);
+    #[cfg(any(test, feature = "std-mock"))]
+    return port::host_mock::with_interrupt(|| on_tick_isr_inner(elapsed));
+    #[cfg(not(any(test, feature = "std-mock")))]
+    return on_tick_isr_inner(elapsed);
+}
+
+fn on_tick_isr_inner(elapsed: u32) -> bool {
     let mut tick_hook_and_now: Option<(TickHook, u32)> = None;
     let mut overflow_alert: Option<(StackOverflowHook, TaskId, &'static str)> = None;
     port::with_critical_section(|| unsafe {
@@ -1295,7 +1303,8 @@ fn on_tick_isr_inner() -> bool {
         if !s.running {
             return;
         }
-        let now = s.tick_count.wrapping_add(1);
+        let previous = s.tick_count;
+        let now = previous.wrapping_add(elapsed);
         s.tick_count = now;
         if let Some(h) = s.tick_hook {
             tick_hook_and_now = Some((h, now));
@@ -1303,10 +1312,9 @@ fn on_tick_isr_inner() -> bool {
 
         if let Some(cur) = s.current_slot {
             let cur_idx = cur as usize;
-            s.tcbs[cur_idx].run_ticks = s.tcbs[cur_idx].run_ticks.wrapping_add(1);
-            if s.tcbs[cur_idx].time_slice_remaining > 0 {
-                s.tcbs[cur_idx].time_slice_remaining -= 1;
-            }
+            let task = &mut s.tcbs[cur_idx];
+            task.run_ticks = task.run_ticks.wrapping_add(elapsed);
+            task.time_slice_remaining = task.time_slice_remaining.saturating_sub(elapsed);
             // Periodic Level-2 16-byte guard check on every tick (catches overflow even without switching!)
             if !s.tcbs[cur_idx].is_canary_intact() {
                 if let Some(hook) = s.stack_overflow_hook {
@@ -1326,9 +1334,10 @@ fn on_tick_isr_inner() -> bool {
                 wake_tick: Some(wake),
             } = s.tcbs[slot].state
             {
-                // The native clock advances one tick at a time. Match the
-                // tick crossed, supporting the full u32 delay range.
-                if wake == now {
+                // Every live deadline was strictly in the future at
+                // previous. This unsigned distance works for full u32
+                // waits, including a batch crossing the counter wrap.
+                if wake.wrapping_sub(previous) <= elapsed {
                     donation_removed |= s.clear_wait(slot);
                     s.expired |= 1 << slot;
                     s.enqueue_ready(slot as u8);

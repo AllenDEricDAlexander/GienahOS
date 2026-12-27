@@ -1,26 +1,29 @@
 //! Start Gienah Node as native RTOS tasks or a single SDK polling callback.
 use gienah_hal::WifiStationStatus;
-use gienah_kernel::{delay_ms, tick_count, KernelError};
+use gienah_kernel::{tick_count, KernelError};
 #[cfg(feature = "web")]
 use gienah_node::web::HttpRuntime;
 use gienah_node::{self as node, Interaction, NetworkRuntime};
-use gienah_os_core::{cell::SyncCell, device};
+use gienah_os_core::{cell::SyncCell, device, periodic::PeriodicSchedule};
+
+// Native workers keep a fixed phase. The SDK callback below continues to
+// use the host clock and must never block on an RTOS task deadline.
+fn periodic(period_ticks: u32, mut step: impl FnMut(u32)) -> ! {
+    let mut schedule = PeriodicSchedule::new(period_ticks).expect("IoT task period");
+    loop {
+        schedule.run_step(&mut step).expect("IoT task context");
+    }
+}
 
 fn led_task(_arg: *mut ()) {
     let mut interaction = Interaction::new();
-    loop {
-        interaction.led(tick_count());
-        delay_ms(25);
-    }
+    periodic(25, |now| interaction.led(now));
 }
 
 fn button_task(_arg: *mut ()) {
     node::initialize_button();
     let mut interaction = Interaction::new();
-    loop {
-        interaction.button(tick_count());
-        delay_ms(50);
-    }
+    periodic(50, |now| interaction.button(now));
 }
 
 fn station_status() -> WifiStationStatus {
@@ -35,13 +38,12 @@ fn station_status() -> WifiStationStatus {
 fn http_task(_arg: *mut ()) {
     let mut server = HttpRuntime::new();
     let heartbeat = service_heartbeat("iot_http");
-    loop {
+    periodic(10, |now| {
         if let Some(client) = &heartbeat {
             client.pulse();
         }
-        server.poll(tick_count(), station_status());
-        delay_ms(10);
-    }
+        server.poll(now, station_status());
+    });
 }
 
 fn service_heartbeat(name: &'static str) -> Option<gienah_os_core::watchdog::Client> {

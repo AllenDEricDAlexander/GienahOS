@@ -692,6 +692,9 @@ def test_plan(plan, image):
             s.cmd("sys invalid", "Usage: sys [timers|periodic|watchdog]")
         if network:
             exercise_network(s, web, mqtt, ota)
+            timings = s.cmd("sys periodic", "iot_led_fx runs=", "iot_btn_rst runs=")
+            check(("iot_http runs=" in timings) == web, timings)
+            check("iot_mqtt runs=" not in timings and "iot_net runs=" not in timings, timings)
         else:
             s.cmd("iot status", "Unknown command")
         if plan.filesystem != "off":

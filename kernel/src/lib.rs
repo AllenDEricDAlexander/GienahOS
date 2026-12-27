@@ -25,10 +25,10 @@ pub use heap::{GienahHeap, HeapDiagnostics, HeapStats, SystemHeapProxy, SYSTEM_H
 pub use scheduler::advance_external_ticks;
 pub use scheduler::{
     context_switch_count, current_task_id, delay_ms, delay_ticks, delay_until, exit_current_task,
-    list_tasks, resume, resume_scheduler, set_external_tick_count, set_idle_hook,
+    list_tasks, notification, resume, resume_scheduler, set_external_tick_count, set_idle_hook,
     set_idle_wait_hook, set_stack_overflow_hook, set_task_priority, set_tick_hook, spawn_static,
-    start_scheduler, suspend, suspend_scheduler, task_info, task_resource_stats, tick_count,
-    try_exit_current_task, yield_now,
+    start_scheduler, suspend, suspend_scheduler, task_info, task_is_alive, task_resource_stats,
+    tick_count, try_exit_current_task, yield_now,
 };
 #[cfg(feature = "alloc")]
 pub use scheduler::{spawn, spawn_closure};

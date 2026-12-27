@@ -162,6 +162,10 @@ pub(crate) struct TaskControlBlock {
     pub wait_owner: Option<TaskId>,
     /// Number of raw mutexes still owned by this task.
     pub owned_mutexes: u16,
+    /// Per-incarnation, coalescing task notifications. Only the target can
+    /// consume bits. A zero mask means it is not waiting for a notification.
+    pub notifications: u32,
+    pub notify_mask: u32,
 }
 
 impl TaskControlBlock {
@@ -183,6 +187,8 @@ impl TaskControlBlock {
             wait_queue: 0,
             wait_owner: None,
             owned_mutexes: 0,
+            notifications: 0,
+            notify_mask: 0,
         }
     }
 

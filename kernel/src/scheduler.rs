@@ -24,6 +24,7 @@ const MIN_STACK_BYTES: usize = 192;
 #[cfg(test)]
 mod tests;
 
+pub mod notification;
 mod ready;
 use ready::ReadyQueues;
 
@@ -201,6 +202,7 @@ impl SchedulerState {
     /// the priority-inheritance graph changed.
     fn clear_wait(&mut self, slot: usize) -> bool {
         self.timed &= !(1 << slot);
+        self.tcbs[slot].notify_mask = 0;
         self.tcbs[slot].wait_queue = 0;
         if self.tcbs[slot].wait_owner.take().is_some() {
             self.mutex_waiters.remove(slot as u8);
@@ -352,9 +354,7 @@ fn ensure_idle_task_created(s: &mut SchedulerState) {
             run_ticks: 0,
             entry_fn: Some(idle_task_main),
             entry_arg: ptr::null_mut(),
-            wait_queue: 0,
-            wait_owner: None,
-            owned_mutexes: 0,
+            ..TaskControlBlock::empty()
         };
         s.enqueue_ready(0);
         s.record_task_usage();
@@ -474,9 +474,7 @@ unsafe fn install_task(
             run_ticks: 0,
             entry_fn: Some(entry),
             entry_arg: arg,
-            wait_queue: 0,
-            wait_owner: None,
-            owned_mutexes: 0,
+            ..TaskControlBlock::empty()
         };
 
         s.enqueue_ready(slot as u8);

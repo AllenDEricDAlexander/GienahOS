@@ -20,11 +20,13 @@ pub mod watchdog;
 pub use event_group::{EventGroup, EventWaitMode};
 pub use gienah_hal as hal;
 pub use gienah_kernel as kernel;
+pub use gienah_kernel::notification;
 pub use timer::{TimerId, TimerMode};
 
 pub mod prelude {
     pub use crate::event_group::{EventGroup, EventWaitMode};
-    pub use crate::periodic::PeriodicTask;
+    pub use crate::notification;
+    pub use crate::periodic::{PeriodicSchedule, PeriodicTask};
     pub use crate::timer::{TimerId, TimerMode};
     pub use crate::{kerror, kinfo, kprint, kprintln, kwarn};
     pub use gienah_hal::{
@@ -35,9 +37,9 @@ pub mod prelude {
     };
     pub use gienah_kernel::{
         context_switch_count, current_task_id, delay_ms, delay_ticks, delay_until, list_tasks,
-        spawn_static, start_scheduler, task_info, tick_count, yield_now, BinarySemaphore,
-        CountingSemaphore, KernelError, Mutex, Priority, Queue, SystemHeapProxy, TaskId, TaskInfo,
-        TaskState, Timeout, SYSTEM_HEAP,
+        spawn_static, start_scheduler, task_info, task_is_alive, tick_count, yield_now,
+        BinarySemaphore, CountingSemaphore, KernelError, Mutex, Priority, Queue, SystemHeapProxy,
+        TaskId, TaskInfo, TaskState, Timeout, SYSTEM_HEAP,
     };
     #[cfg(feature = "alloc")]
     pub use gienah_kernel::{spawn, spawn_closure};

@@ -82,6 +82,7 @@ const eventResources: Record<string, readonly ResourceKey[]> = {
   'wifi-scan': ['wifi', 'status'],
   events: ['events'],
   panel: ['panel', 'history'],
+  'panel-history': ['history'],
   link: ['link'],
   'link-events': ['linkEvents'],
   'panel-command': ['panelCommands', 'panel'],

@@ -51,7 +51,10 @@ export interface PanelAlarm {
 export interface PanelState {
   deviceId: string;
   supported: boolean;
+  /** Current MQTT session presence. Does not imply recent telemetry. */
   gatewayOnline: boolean;
+  gatewayReportAgeMs?: number | null;
+  uartOnline?: boolean | null;
   online: boolean;
   stale: boolean;
   gatewayBoot: number | null;
@@ -69,6 +72,10 @@ export interface PanelState {
 export interface PanelHistoryPoint extends PanelIdentity {
   id: number;
   receivedAt: string;
+  /** Estimated acquisition timestamp (for offline replay) or live sample timestamp. */
+  sampledAt?: string;
+  backfilled?: boolean;
+  transportGap?: boolean;
   gatewayTick: number;
   online: boolean;
   sample: PanelSample | null;
@@ -103,6 +110,10 @@ export interface LinkMetrics extends PanelIdentity {
   rttMs: number | null;
   rttMaxMs: number | null;
   logDrops: number;
+  historyPending?: number;
+  historyCapacity?: number;
+  historyDropped?: number;
+  historyReplayed?: number;
   panel: PanelLinkCounters | null;
 }
 

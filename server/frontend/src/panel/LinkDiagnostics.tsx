@@ -19,11 +19,11 @@ function rate(previous: LinkMetrics | null, current: LinkMetrics | null, field: 
 
 /** The API supplies cumulative counters. Compute only within a single session,
  * and break the trend on reconnect so counter reset cannot imply a negative rate. */
-export function useLinkObservations(link: LinkState | null): LinkPoint[] {
+export function useLinkObservations(link: LinkState | null, stale: boolean): LinkPoint[] {
   const [points, setPoints] = useState<LinkPoint[]>([]);
   useEffect(() => {
     if (!link?.receivedAt) return;
-    const point: LinkPoint = { receivedAt: link.receivedAt, metrics: link.metrics, stale: link.stale || !link.gatewayOnline };
+    const point: LinkPoint = { receivedAt: link.receivedAt, metrics: link.metrics, stale };
     setPoints(previous => {
       const last = previous.at(-1);
       if (last?.receivedAt === point.receivedAt) {
@@ -32,11 +32,11 @@ export function useLinkObservations(link: LinkState | null): LinkPoint[] {
       }
       return [...previous.slice(-119), point];
     });
-  }, [link]);
+  }, [link, stale]);
   return points;
 }
 
-function LinkTrace({ points }: { points: LinkPoint[] }) {
+function LinkTrace({ points, stale }: { points: LinkPoint[]; stale: boolean }) {
   const traces = useMemo(() => {
     const times = points.map(point => Date.parse(point.receivedAt));
     const first = times[0] ?? 0;
@@ -74,7 +74,7 @@ function LinkTrace({ points }: { points: LinkPoint[] }) {
   return <section className="panel-section">
     <div className="panel-section-heading">
       <div><h2>通信趋势</h2><p>当前浏览器会话中采集 · 最多 120 组</p></div>
-      <span className="panel-last-updated">{points.length} 组</span>
+      <span className={stale ? "panel-tone-warn" : "panel-last-updated"}>{stale ? "末次观测 · " : ""}{points.length} 组</span>
     </div>
     {traces.map(trace => <div className="link-trace" key={trace.name}>
       <div>
@@ -115,9 +115,9 @@ export function LinkDiagnostics({ link, points, stale, error }: {
       </Metrics>
     </section>
     <div className="panel-two-col">
-      <LinkTrace points={points}/>
+      <LinkTrace points={points} stale={stale}/>
       <section className="panel-section">
-        <div className="panel-section-heading"><h2>当前会话</h2></div>
+        <div className="panel-section-heading"><h2>{stale ? "末次会话" : "当前会话"}</h2></div>
         <Pairs rows={[
           ['网关 Boot ID', hexId(m?.gatewayBoot)],
           ['面板 Boot ID', hexId(m?.panelBoot)],
@@ -126,6 +126,11 @@ export function LinkDiagnostics({ link, points, stale, error }: {
           ['网关累计 TX 字节', bytes(m?.txBytes)],
           ['网关断开次数', count(m?.disconnects)],
           ['网关日志丢弃数', count(m?.logDrops)],
+          ...(m?.historyCapacity ? [
+            ['待补估计 / 缓存容量', count(m.historyPending) + ' / ' + count(m.historyCapacity)],
+            ['已补传采样', count(m.historyReplayed)],
+            ['无法补传样本（估计）', <span className={(m.historyDropped ?? 0) > 0 ? 'panel-tone-warn' : undefined}>{count(m.historyDropped)}</span>],
+          ] as [string, React.ReactNode][] : []),
         ]}/>
       </section>
     </div>

@@ -1,5 +1,5 @@
 import { memo, useMemo, useState } from 'react';
-import type { PanelHistoryPoint } from './types';
+import { sameSession, type PanelHistoryPoint } from './types';
 import { clock } from './presentation';
 import { TelemetryPlot, type PlotPoint, type PlotSeries } from './TelemetryPlot';
 
@@ -31,6 +31,18 @@ const trends: Record<TrendKey, Trend> = {
   },
 };
 
+const timeOf = (point: PanelHistoryPoint) => Date.parse(point.sampledAt ?? point.receivedAt);
+
+// An outage marker records a transport event, not a missing sensor value
+// once samples immediately on both sides have actually been recovered.
+function keepPoint(point: PanelHistoryPoint, index: number, page: PanelHistoryPoint[]) {
+  if (!point.transportGap) return true;
+  const a = page[index - 1], b = page[index + 1];
+  if (!a?.sample || !b?.sample || !(a.backfilled || b.backfilled)) return true;
+  return !sameSession(a, point) || !sameSession(b, point) ||
+    !(Math.abs(timeOf(a) - timeOf(b)) <= 2000);
+}
+
 export const HistoryChart = memo(function HistoryChart({ history, error, updatedAt, stale }: {
   history: PanelHistoryPoint[];
   error: string | null;
@@ -39,8 +51,8 @@ export const HistoryChart = memo(function HistoryChart({ history, error, updated
 }) {
   const [kind, setKind] = useState<TrendKey>('temperature');
   const trend = trends[kind];
-  const points = useMemo<PlotPoint[]>(() => history.map(point => ({
-    id: point.id, time: Date.parse(point.receivedAt), identity: point, gap: !point.online,
+  const points = useMemo<PlotPoint[]>(() => history.filter(keepPoint).map(point => ({
+    id: point.id, time: timeOf(point), identity: point, gap: !point.online,
     readings: trend.series.map(series => {
       const value = point.online ? series.read(point) : null;
       return value == null ? null : { value };
@@ -48,11 +60,13 @@ export const HistoryChart = memo(function HistoryChart({ history, error, updated
   })).filter(point => Number.isFinite(point.time))
     .sort((a, b) => a.time - b.time || a.id - b.id), [history, trend]);
 
+  const backfilledCount = history.filter(point => point.backfilled && point.sample != null).length;
+
   return <section className="panel-section history-card">
     <div className="panel-section-heading">
       <div>
         <h2>传感器趋势</h2>
-        <p>{points.length ? '最近 ' + points.length + ' 条上报 · ' + trend.unit : '历史采样 · ' + trend.unit}</p>
+        <p>{points.length ? '最近 ' + points.length + ' 条采样 · ' + trend.unit : '历史采样 · ' + trend.unit}</p>
       </div>
       <div className="panel-segmented" aria-label="趋势指标">
         {(Object.keys(trends) as TrendKey[]).map(key => <button key={key} type="button"
@@ -69,7 +83,8 @@ export const HistoryChart = memo(function HistoryChart({ history, error, updated
     <p className="panel-chart-note">
       {points.length > 0 && points.length < 5
         ? '采样刚开始，单点表示一次读数。连续采样后显示趋势。'
-        : '按服务器接收时间绘制，断线、缺采及会话切换处断开。'}
+        : '按采样时间绘制，缺采及会话切换处断开。'}
     </p>
+    {backfilledCount > 0 && <p className="panel-chart-note">本页含 {backfilledCount} 条补传采样，时间根据面板运行时钟估算。</p>}
   </section>;
 });

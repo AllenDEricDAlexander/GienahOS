@@ -131,7 +131,7 @@ export function MinuteHistory({ deviceId, onAuthError }: {
 
   return <section className="panel-section minute-history" aria-label="分钟历史">
     <div className="panel-section-heading">
-      <div><h2>分钟历史</h2><p>服务端按会话聚合 · 最长保留 30 天 · 当前页最多 60 组</p></div>
+      <div><h2>分钟历史</h2><p>按采样时间和会话聚合 · 最长保留 30 天 · 当前页最多 60 组</p></div>
       <button type="button" className="button secondary sm" disabled={loading}
         onClick={() => setReload(value => value + 1)}><RefreshCw size={14}/>刷新历史</button>
     </div>
@@ -146,7 +146,7 @@ export function MinuteHistory({ deviceId, onAuthError }: {
       minimumWindowMs={120000} minimumRange={trend.minimumRange} percentage={trend.percentage}
       label={trend.label + '分钟聚合'} formatTime={formatMinute}
       emptyLabel={loading ? '正在读取分钟历史' : page?.error ? '无法读取分钟历史' : '当前页无有效分钟采样'}/>
-    <p className="panel-chart-note">曲线显示均值，竖线显示当分钟极值。缺测间隔、断采或启动会话变化时不连线。</p>
+    <p className="panel-chart-note">曲线显示均值，竖线显示当分钟极值。补传样本按估算采样时间归入对应分钟。缺测间隔、断采或启动会话变化时不连线。</p>
     {page?.error && <p className="panel-tone-bad" role="alert">{page.error} · 保留已读取记录</p>}
     <div className="minute-summary">
       <span>本页采样 <b>{count(sampleCount)}</b></span>

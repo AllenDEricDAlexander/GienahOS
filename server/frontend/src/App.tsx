@@ -11,6 +11,7 @@ import { OtaTab } from './components/OtaTab';
 import { WifiProbeTab } from './components/WifiProbeTab';
 import { PanelDashboard, type PanelTab } from './panel/PanelDashboard';
 import { useConsoleData } from './useConsoleData';
+import { panelConnection } from './panel/connection';
 import type { AuthMeResponse } from './types';
 import './panel/panel.css';
 
@@ -56,13 +57,36 @@ interface DeviceConsoleProps {
   csrfToken: string;
   onAuthError: (error: unknown) => void;
   onPassword: () => void;
-  onLogout: () => void;
+  onLogout: () => Promise<void>;
 }
 
 function DeviceConsole({
   deviceId, activeTab, onTab, onDevice, csrfToken, onAuthError, onPassword, onLogout,
 }: DeviceConsoleProps) {
   const { resources: r, sseConnected, refresh } = useConsoleData(deviceId, onAuthError);
+  const [logoutError, setLogoutError] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
+  const logout = async () => {
+    setLoggingOut(true);
+    setLogoutError(false);
+    try {
+      await onLogout();
+    } catch {
+      setLogoutError(true);
+    } finally {
+      setLoggingOut(false);
+    }
+  };
+  const [, tick] = useState(0);
+  useEffect(() => {
+    const timer = window.setInterval(() => tick(value => value + 1), 500);
+    return () => window.clearInterval(timer);
+  }, []);
+  const now = performance.now();
+  const connection = panelConnection(r.panel, now);
+  const apiUnavailable = !connection.apiHealthy && (r.panel.fetchedAt != null || !!r.panel.error);
+  const streamLabel = apiUnavailable ? '同步异常' : !connection.apiHealthy ? '连接中' :
+    sseConnected ? '实时同步' : '轮询同步';
   const titleRef = useRef<HTMLHeadingElement>(null);
   useLayoutEffect(() => {
     window.scrollTo(0, 0);
@@ -89,16 +113,17 @@ function DeviceConsole({
               {options.map(id => <option key={id} value={id}>{id}</option>)}
             </select>
           </label>
-          <span className="console-stream" data-connected={sseConnected} title={sseConnected
-            ? '浏览器正在接收服务器实时事件'
-            : '实时事件未连接，正在使用 HTTP 轮询同步'}>
-            <span className="stream-desktop">{sseConnected ? '实时同步' : '轮询同步'}</span>
-            <span className="stream-mobile">{sseConnected ? '实时' : '轮询'}</span>
+          <span className="console-stream" data-connected={sseConnected && connection.apiHealthy} data-unavailable={apiUnavailable}
+            title={apiUnavailable ? 'Server 接口同步失败或数据过期，等待重连' : sseConnected
+              ? '浏览器正在接收服务器实时事件'
+              : '实时事件未连接，正在使用 HTTP 轮询同步'}>
+            <span className="stream-desktop">{streamLabel}</span>
+            <span className="stream-mobile">{apiUnavailable ? '异常' : !connection.apiHealthy ? '连接中' : sseConnected ? '实时' : '轮询'}</span>
           </span>
           <button className="console-icon-button" title="修改密码" aria-label="修改密码" type="button" onClick={onPassword}>
             <KeyRound size={16}/>
           </button>
-          <button className="console-icon-button" title="退出登录" aria-label="退出登录" type="button" onClick={onLogout}>
+          <button className="console-icon-button" title="退出登录" aria-label="退出登录" type="button" disabled={loggingOut} onClick={logout}>
             <LogOut size={16}/>
           </button>
         </div>
@@ -129,6 +154,10 @@ function DeviceConsole({
       </aside>
 
       <main className="console-main">
+        {logoutError && <div className="panel-alert-strip panel-tone-bad" role="alert">
+          服务器未确认退出，当前登录可能仍然有效。
+          <button className="panel-text-button" type="button" onClick={logout}>重试退出</button>
+        </div>}
         <header className="console-page-title">
           <div>
             <div className="console-breadcrumb">设备管理 <span>/</span> {deviceId}</div>
@@ -140,11 +169,14 @@ function DeviceConsole({
         </header>
         <PanelDashboard
           activeTab={activeTab} deviceId={deviceId} csrfToken={csrfToken}
-          resources={r} refresh={refresh} onTab={onTab} onAuthError={onAuthError}
+          resources={r} connection={connection} now={now} refresh={refresh} onTab={onTab} onAuthError={onAuthError}
         />
         {activeTab === 'control' && (
           <ControlTab deviceId={deviceId} csrfToken={csrfToken}
-            status={r.status.error ? null : r.status.value} visits={visits} commands={r.commands.value ?? []}
+            status={r.status.error ? null : r.status.value}
+            canSend={connection.apiHealthy && (r.panel.value?.supported !== true ||
+              connection.gateway === 'online') && !r.status.error && r.status.value?.online === true}
+            visits={visits} commands={r.commands.value ?? []}
             events={r.events.value ?? []} onRefresh={() => refresh()} />
         )}
         {activeTab === 'diag' && (
@@ -206,11 +238,12 @@ export function App() {
   const handleLogout = async () => {
     try {
       await apiRequest('/api/auth/logout', { method: 'POST' }, csrfToken);
-    } finally {
-      setAuthenticated(false);
-      setCsrfToken('');
-      setEditingPassword(false);
+    } catch (error) {
+      if (!(error instanceof ApiClientError && error.status === 401)) throw error;
     }
+    setAuthenticated(false);
+    setCsrfToken('');
+    setEditingPassword(false);
   };
 
   if (booting) {

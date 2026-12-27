@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { Cable, RefreshCw, Radio } from 'lucide-react';
 import type { Refresh, Resources } from '../useConsoleData';
 import { BrightnessControl } from './BrightnessControl';
@@ -11,6 +11,7 @@ import {
   PanelResources, PeripheralSnapshot,
 } from './PanelTelemetry';
 import { clock, temp } from './presentation';
+import { controlUnavailable, type PanelConnection } from './connection';
 import { emptyLogFilters, type LogFilters, type PanelHistoryPoint, type LinkEventRecord, type PanelCommand } from './types';
 
 export type PanelTab = 'overview' | 'sensors' | 'link' | 'logs';
@@ -20,40 +21,28 @@ interface Props {
   deviceId: string;
   csrfToken: string;
   resources: Resources;
+  connection: PanelConnection;
+  now: number;
   refresh: Refresh;
   onTab: (tab: PanelTab | 'control') => void;
   onAuthError: (error: unknown) => void;
-}
-
-function useMonotonicClock(enabled: boolean) {
-  const [, tick] = useState(0);
-  useEffect(() => {
-    if (!enabled) return;
-    const timer = window.setInterval(() => tick(value => value + 1), 500);
-    return () => window.clearInterval(timer);
-  }, [enabled]);
-  return performance.now();
 }
 
 const noHistory: PanelHistoryPoint[] = [];
 const noEvents: LinkEventRecord[] = [];
 const noCommands: PanelCommand[] = [];
 
-export function PanelDashboard({ activeTab, deviceId, csrfToken, resources: r, refresh, onTab, onAuthError }: Props) {
-  const now = useMonotonicClock(activeTab === 'overview' || activeTab === 'sensors' || activeTab === 'link');
+export function PanelDashboard({ activeTab, deviceId, csrfToken, resources: r, connection, now, refresh, onTab, onAuthError }: Props) {
   const [historyMode, setHistoryMode] = useState<'raw' | 'minute'>('raw');
   const [filters, setFilters] = useState<LogFilters>({...emptyLogFilters});
-  const points = useLinkObservations(r.link.value);
   const panel = r.panel.value;
   const sample = panel?.sample;
-  const age = panel?.sampleAgeMs == null || r.panel.fetchedAt == null ? null :
-    panel.sampleAgeMs + Math.max(0, now - r.panel.fetchedAt);
-  const apiHealthy = r.panel.fetchedAt != null && !r.panel.error && now - r.panel.fetchedAt < 5000;
-  const connected = apiHealthy && panel?.online === true && sample != null && age != null && age <= 4000;
-  const metricsStale = !!r.link.error || r.link.value?.stale !== false ||
+  const connected = connection.uart === 'online';
+  const metricsStale = !connection.apiHealthy || connection.gateway !== 'online' ||
+    !!r.link.error || r.link.value?.stale !== false ||
     r.link.value?.gatewayOnline !== true || r.link.fetchedAt == null || now - r.link.fetchedAt > 6000;
-  const unavailableReason = !apiHealthy ? '服务器数据同步异常' : !panel?.gatewayOnline
-    ? '网关不可达' : !panel?.online ? '面板未连接或采样陈旧' : '面板数据已过期';
+  const unavailableReason = controlUnavailable(connection);
+  const points = useLinkObservations(r.link.value, metricsStale);
 
   function openLogs(next: Partial<LogFilters> = {}) {
     setFilters({...emptyLogFilters, ...next});
@@ -79,22 +68,21 @@ export function PanelDashboard({ activeTab, deviceId, csrfToken, resources: r, r
     </section>;
   }
 
-  const alerts = <AlarmList alarms={panel.alarms ?? []} stale={!connected} onOpen={level => openLogs({level: level ?? ''})}/>;
+  const alerts = <AlarmList alarms={panel.alarms ?? []} connection={connection} onOpen={level => openLogs({level: level ?? ''})}/>;
 
   const chart = <HistoryChart history={r.history.value?.items ?? noHistory} error={r.history.error}
     updatedAt={r.history.fetchedAt} stale={!connected}/>;
 
   if (activeTab === 'overview') return <div className="panel-stack">
     <ChainTopology panel={panel} status={r.status.value}
-      link={metricsStale ? null : r.link.value?.metrics ?? null} connected={connected}
-      apiHealthy={apiHealthy} ageMs={age}/>
+      link={metricsStale ? null : r.link.value?.metrics ?? null} connection={connection}/>
     {alerts}
     <div className="panel-two-col panel-overview-grid">
       <div className="panel-stack">
         {chart}
         <section className="panel-section compact-motion">
           <div className="panel-section-heading">
-            <h2>六轴姿态数据</h2>
+            <div><h2>六轴姿态数据</h2>{!connected && sample && <p className="panel-tone-warn">末次采样</p>}</div>
             <button className="panel-text-button" type="button" onClick={() => onTab('sensors')}>全部监测指标</button>
           </div>
           <Axes sample={sample}/>
@@ -129,11 +117,11 @@ export function PanelDashboard({ activeTab, deviceId, csrfToken, resources: r, r
       <span className="panel-last-updated">{historyMode === 'minute' ? '按需读取，支持历史翻页' : '近期原始采样自动同步'}</span>
     </div>
     {historyMode === 'minute' ? <MinuteHistory deviceId={deviceId} onAuthError={onAuthError}/> :
-      <div className="panel-two-col">{chart}<PeripheralSnapshot sample={sample}/></div>}
-    {historyMode === 'minute' && <PeripheralSnapshot sample={sample}/>}
+      <div className="panel-two-col">{chart}<PeripheralSnapshot sample={sample} stale={!connected}/></div>}
+    {historyMode === 'minute' && <PeripheralSnapshot sample={sample} stale={!connected}/>}
     <div className="panel-two-col">
       <PanelResources sample={sample} panel={panel} stale={!connected}/>
-      <GatewayResources status={r.status.value} diag={r.diagnostics.value} online={apiHealthy && panel.gatewayOnline}/>
+      <GatewayResources status={r.status.value} diag={r.diagnostics.value} state={connection.gateway}/>
     </div>
   </div>;
 

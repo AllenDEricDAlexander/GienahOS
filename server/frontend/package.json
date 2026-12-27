@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite --host 0.0.0.0 --port 5174",
     "build": "tsc -b && vite build",
+    "test:panel": "node --test tests/panel-connection.test.mjs",
     "preview": "vite preview --port 4173"
   },
   "dependencies": {

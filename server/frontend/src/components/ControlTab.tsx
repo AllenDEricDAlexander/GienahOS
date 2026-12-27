@@ -19,6 +19,7 @@ import type {
 interface ControlTabProps {
   deviceId: string;
   csrfToken: string;
+  canSend: boolean;
   status: DeviceStatus | null;
   visits: DeviceVisitsResponse | null;
   commands: CommandRecord[];
@@ -38,6 +39,7 @@ const LED_MODES = [
 export function ControlTab({
   deviceId,
   csrfToken,
+  canSend,
   status,
   visits,
   commands,
@@ -152,14 +154,14 @@ export function ControlTab({
           <span className="hinttag">{status?.ledState || '—'}</span>
         </div>
         <p className="subhead">
-          支持常亮、关闭、慢闪、快闪、呼吸与 SOS。网关离线时暂停远程操作。
+          {canSend ? '支持常亮、关闭、慢闪、快闪、呼吸与 SOS。' : '网关状态未确认，暂停远程操作。'}
         </p>
         <div className="btn-row">
           {LED_MODES.map((m) => (
             <button
               key={m.key}
               type="button"
-              disabled={busy || !status?.online}
+              disabled={busy || !canSend}
               className={`button secondary ${status?.ledState === m.key ? 'active' : ''}`}
               onClick={() => sendLed(m.key)}
             >
@@ -171,7 +173,7 @@ export function ControlTab({
           <button
             type="button"
             className="button"
-            disabled={busy || !status?.online}
+            disabled={busy || !canSend}
             onClick={runSelfTest}
           >
             <ShieldAlert size={15} /> 设备自检
@@ -179,7 +181,7 @@ export function ControlTab({
           <button
             type="button"
             className="button secondary"
-            disabled={busy || !status?.online}
+            disabled={busy || !canSend}
             onClick={syncDiagnostics}
           >
             <RefreshCw size={15} /> 刷新诊断
@@ -187,7 +189,7 @@ export function ControlTab({
           <button
             type="button"
             className="button danger"
-            disabled={busy || !status?.online}
+            disabled={busy || !canSend}
             onClick={rebootDevice}
           >
             <Power size={15} /> 远程重启

@@ -222,6 +222,11 @@ body:has(#panelConsole):before,body:has(#panelConsole):after{content:none}
 <div><span>CRC / 格式错</span><strong id="panelCrc">—</strong></div>
 <div><span>重试 / 超时</span><strong id="panelRetries">—</strong></div>
 </div>
+<dl class="pc-pairs" id="panelHistoryCache" hidden aria-label="离线采样缓存">
+<div><dt>待补估计 / 缓存容量</dt><dd id="panelHistoryPending">—</dd></div>
+<div><dt>已补传 / 样本</dt><dd id="panelHistoryReplayed">—</dd></div>
+<div><dt>无法补传 / 估计样本</dt><dd id="panelHistoryDropped">—</dd></div>
+</dl>
 <details id="panelDetails"><summary>查看两端独立计数及会话</summary>
 <div class="pc-scroll" tabindex="0" aria-label="两端通信计数表"><table><thead><tr><th>指标</th><th>ESP8266</th><th>STM32</th></tr></thead><tbody id="panelCounters"></tbody></table></div>
 <dl class="pc-pairs"><div><dt>网关串口累计 RX / TX</dt><dd id="panelLinkBytes">—</dd></div><div><dt>接收队列峰值 / 掉线次数</dt><dd id="panelQueue">—</dd></div><div><dt>往返时间峰值</dt><dd id="panelRttMax">—</dd></div></dl>
@@ -259,7 +264,7 @@ const validId = id => typeof id === 'string' && /^[A-Za-z0-9_-]{1,39}$/.test(id)
 const validCommand = c => c && validId(c.commandId) && knownStatuses.includes(c.status) &&
   validValue(c.requestedValue) && (c.status !== 'APPLIED' || c.actualValue === c.requestedValue);
 const state = {
-  gateway:null, gatewayAt:null, panel:null, panelAt:null, panelError:'',
+  gateway:null, gatewayAt:null, gatewayError:false, panel:null, panelAt:null, panelError:'',
   sample:null, sampleAt:null, sampleClock:null, sampleSession:null,
   metrics:null, metricsAt:null, metricsError:'', rates:null, record:null,
   tracked:null, queued:null, sending:false, draft:false, failure:'', cooldown:0,
@@ -286,10 +291,17 @@ function otaActive(){
   const g = state.gateway;
   return !!g?.otaEnabled && !!g.otaStatus && !['IDLE','FAILED','SUCCESS'].includes(g.otaStatus);
 }
+function gatewayKnown(){
+  return !document.hidden && !state.gatewayError && !!state.gateway &&
+    state.gatewayAt != null && uptimeSince(state.gatewayAt) <= 10000;
+}
+function panelReachable(){
+  return !document.hidden && !state.panelError && state.panelAt != null && uptimeSince(state.panelAt) <= 4000;
+}
 function fresh(){
-  return !state.panelError && state.panel?.online === true && state.panelAt != null &&
+  return panelReachable() && state.panel?.online === true && state.panelAt != null &&
     [state.panel.gatewayBoot,state.panel.panelBoot,state.panel.session].every(n=>Number.isInteger(n) && n>0) &&
-    now() - state.panelAt <= 4000 && state.sampleAt != null && now() - state.sampleAt <= 4000 &&
+    state.sampleAt != null && now() - state.sampleAt <= 4000 &&
     state.sampleSession === identity(state.panel) && validValue(state.sample?.brightness);
 }
 function canSend(){
@@ -297,7 +309,11 @@ function canSend(){
     now() >= state.cooldown && !transportBusy() && !otaActive() && !state.halted;
 }
 window.gienahPanelStatus = value => {
-  if (!value || typeof value !== 'object') return;
+  if (!value || typeof value.wifiConnected !== 'boolean') {
+    state.gatewayError=true;
+    if (state.started) render();
+    return;
+  }
   if (!state.gateway) {
     // The emulated Ethernet interface has neither a scan engine nor a
     // station to configure. Keep the real board’s Wi-Fi form independent.
@@ -311,34 +327,36 @@ window.gienahPanelStatus = value => {
   }
   state.gateway = value;
   state.gatewayAt = now();
+  state.gatewayError=false;
   if (state.started) render();
 };
 function renderGateway() {
   const g = state.gateway;
-  const known = g && uptimeSince(state.gatewayAt) <= 12000;
-  const reachable = state.panelAt != null && !state.panelError && uptimeSince(state.panelAt) <= 4000;
+  const known = gatewayKnown();
+  const reachable = panelReachable() || known;
+  renderNetworkStatus(known ? g : null);
   put('GatewayLabel',g?.deviceId ? g.deviceId + ' · ESP8266' : 'Gienah Node · ESP8266');
   put('GatewayIp',known && g.ip && g.ip !== '0.0.0.0' ? g.ip : '本地连接');
-  tone('Gateway',reachable ? '本地接口可达' : '状态未知',reachable ? 'good' : 'warn');
+  tone('Gateway',reachable ? '本地接口可达' : '本地接口未知',reachable ? 'good' : 'warn');
   const wired = known && (g.networkType==='qemu-ethernet' || g.runtimeMode==='rtos/qemu');
   put('Wifi',!known ? '网络未知' : wired ? 'QEMU 有线网络' : g.wifiConnected ? 'Wi-Fi 已连接' : 'STA 未连接');
-  put('Mqtt',!known ? 'MQTT 未知' : !g.mqttEnabled ? 'MQTT 未启用' : g.mqttConnected ? 'MQTT 已连接' : 'MQTT 未连接');
-  const online = known && g.mqttEnabled && g.mqttConnected;
+  const online = known && g.wifiConnected && g.mqttEnabled && g.mqttConnected;
+  put('Mqtt',!known ? 'MQTT 未知' : !g.mqttEnabled ? 'MQTT 未启用' : online ? 'MQTT 已连接' : 'MQTT 未连接');
   el('MqttHop').dataset.tone = online ? 'good' : known && g.mqttEnabled ? 'warn' : '';
   tone('Server',online ? 'MQTT 会话可达' : known && g.mqttEnabled ? '暂不可达' : '状态未知',online ? 'good' : known && g.mqttEnabled ? 'warn' : '');
   put('Broker',known && g.mqttHost ? g.mqttHost + ':' + g.mqttPort : 'Broker 未知');
   put('Rssi',wired ? '不适用（仿真有线）' : known && g.wifiConnected && number(g.rssi) ? g.rssi + ' dBm' : '—');
   put('Cpu',g ? [number(g.cpuFreqMHz) ? g.cpuFreqMHz + ' MHz' : '—',g.runtimeMode || '—'].join(' / ') : '—');
   put('GatewayHeap',g ? kib(g.freeHeap) + ' / ' + kib(g.maxFreeBlockSize) : '—');
-  put('GatewayBoot',g ? (g.bootId || '—') + ' / ' + fmtTick(g.uptimeMs) : '—');
+  put('GatewayBoot',g ? (g.bootId || '—') + ' / ' + fmtTick(g.uptimeMs) + (known ? '' : '（末次）') : '—');
 }
 function renderSample(isLive){
   const s = state.sample, p = state.panel;
   const age = uptimeSince(state.sampleAt);
-  const online = !state.panelError && state.panelAt != null && uptimeSince(state.panelAt) <= 4000;
+  const online = panelReachable();
   const uartTone = isLive ? 'good' : online && p?.online === false ? 'bad' : 'warn';
-  tone('Node',isLive ? '采样在线' : online && p?.online === false ? '面板未连接' : '状态未知',uartTone);
-  put('Uart',isLive ? '双向通信正常' : online && p?.online === false ? 'UART 失联' : '同步未知');
+  tone('Node',isLive ? '采样在线' : online ? (p?.online===false ? '面板未连接' : '采样陈旧') : '状态未知',uartTone);
+  put('Uart',isLive ? '双向通信正常' : online ? (p?.online===false ? 'UART 失联' : '采样陈旧') : '同步未知');
   el('UartHop').dataset.tone = uartTone;
   const fromPrior = !!s && state.sampleSession !== identity(p);
   tone('Fresh',isLive ? '采样 ' + fmtAge(age) : s ? (fromPrior ? '上次会话 · ' : '末次采样 · ') + fmtAge(age) : '等待采样',isLive ? 'good' : 'warn');
@@ -405,7 +423,7 @@ function renderCommand(isLive){
 }
 function renderMetrics(isLive){
   const m = state.metrics, lag = uptimeSince(state.metricsAt);
-  const metricLive = !state.metricsError && lag != null && lag <= 10000;
+  const metricLive = !state.metricsError && lag != null && lag <= 10000 && identity(m) === identity(state.panel);
   put('Rtt',isLive && metricLive && number(m?.rttMs) ? m.rttMs + ' ms' : '—');
   put('Errors',m ? 'CRC ' + fmt(m.crcErrors) + ' · 重试 ' + fmt(m.retries) : '等待诊断');
   put('LinkAge',state.metricsError ? '同步失败 · 保留历史' : m ? (metricLive ? '更新 ' : '末次上报 ') + fmtAge(lag) : '等待读取');
@@ -418,6 +436,10 @@ function renderMetrics(isLive){
   put('LinkBytes',m ? kib(m.rxBytes) + ' / ' + kib(m.txBytes) : '—');
   put('Queue',m ? fmt(m.rxHighWater) + ' / ' + fmt(m.disconnects) : '—');
   put('RttMax',number(m?.rttMaxMs) ? m.rttMaxMs + ' ms' : '—');
+  el('HistoryCache').hidden = !(m?.historyCapacity > 0);
+  put('HistoryPending',number(m?.historyPending) ? fmt(m.historyPending) + ' / ' + fmt(m.historyCapacity) : '—');
+  put('HistoryReplayed',fmt(m?.historyReplayed));
+  tone('HistoryDropped',fmt(m?.historyDropped),(m?.historyDropped ?? 0)>0 ? 'warn' : '');
   Array.from(el('Counters').rows).forEach((row,i) => {
     const [,g,p] = counterFields[i];
     text(row.cells[1],fmt(g && m ? m[g] : null));
@@ -431,8 +453,13 @@ function render(){
   if (otaActive() || transportBusy()) warnings.push('网关维护中，暂停额外通信请求');
   if (state.panelError) warnings.push('面板状态同步失败');
   else if (!live && state.panel) warnings.push('UART 不可达或采样过期，本地控制暂停');
+  if (!gatewayKnown()) warnings.push('网关网络状态等待有效上报');
+  else if (state.gateway.mqttEnabled && (!state.gateway.wifiConnected || !state.gateway.mqttConnected)) {
+    warnings.push(live ? 'MQTT 暂不可达，UART 本地控制可用' : 'MQTT 暂不可达');
+  }
   if (live && state.sample?.watchdog === false) warnings.push('STM32 看门狗异常');
   if (state.metrics?.rxOverflow || state.metrics?.panel?.rxOverflow) warnings.push('串口接收溢出累计非零');
+  if (state.metrics?.historyDropped) warnings.push('离线缓存存在无法补传的采样记录');
   if (state.record?.status === 'UNKNOWN') warnings.push('上次命令结果未确认');
   put('Warning',warnings.join(' · ')); el('Warning').hidden = !warnings.length;
   el('Refresh').disabled = transportBusy() || otaActive() || state.halted;
@@ -499,7 +526,7 @@ async function request(path, options={}){
     const res = await fetch(path,{cache:'no-store',credentials:'same-origin',...options,signal});
     if (res.status === 401 || res.status === 403) {
       state.halted=true;
-      location.replace(res.status === 401 ? '/login' : '/change-password');
+      location.replace(res.status === 401 ? '/login#expired' : '/change-password');
       throw Error('登录状态已变更');
     }
     const data = await res.json().catch(() => null);
@@ -556,7 +583,7 @@ async function pollPanel(){
     if (state.tracked) unknownLocal('网关已重启，原命令结果未确认');
     else if (pending(state.record)) state.record={...state.record,status:'UNKNOWN',actualValue:null};
     state.metrics=null; state.metricsAt=null; state.rates=null;
-    state.items=[]; state.eventAt=null; state.nextBefore=null; state.cursors=[null]; state.eventRequest=null;
+    state.items=[]; state.eventAt=null; state.eventDrops=null; state.nextBefore=null; state.cursors=[null]; state.eventRequest=null;
     state.due.events=0; state.due.link=0; renderEvents();
   }
   state.panel=data; state.panelAt=started; state.panelError='';
@@ -714,16 +741,22 @@ function init(){
     el('LogSource').value=el('LogLevel').value=''; el('LogText').value=state.traceId;
     renderEvents(); requestEvents([null]); el('EventSection').scrollIntoView({block:'start'});
   });
+  // Freshness must be reevaluated even while a bounded HTTP job is pending.
+  setInterval(() => { if (!document.hidden && !state.halted) render(); }, 1000);
+  function refreshVisible(){
+    state.gatewayAt=state.panelAt=state.metricsAt=null;
+    state.due.status=state.due.panel=state.due.link=state.due.events=state.due.command=0;
+    render(); kick();
+  }
   document.addEventListener('visibilitychange',() => {
     if(document.hidden) {
       clearTimeout(state.timer);
       if(state.queued){state.queued=null;state.draft=false;state.failure='页面转入后台，已取消待发送请求。';}
       return;
     }
-    state.due.status=state.due.panel=state.due.link=state.due.events=state.due.command=0;
-    render(); kick();
+    refreshVisible();
   });
-  window.addEventListener('pageshow',() => {if(!document.hidden){render();kick();}});
+  window.addEventListener('pageshow',event => {if(!document.hidden){if(event.persisted)refreshVisible();else{render();kick();}}});
   renderEvents(); kick();
 }
 if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',init,{once:true});

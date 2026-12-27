@@ -1,6 +1,6 @@
 </head><body><div class="container">
 <header class="topbar"><div class="logo"><span class="logo-mark">◈</span><span>Gienah Node <span class="muted">/ Console</span></span></div>
-<div class="toplinks"><span id="wifiPill" class="pill">Wi-Fi</span><!-- @if panel-link --><button id="gatewayJump" type="button" aria-controls="gatewaySettings">网关设置</button><!-- @endif --><button id="logout" title="退出登录">退出登录</button></div></header>
+<div class="toplinks"><span id="wifiPill" class="pill unknown" role="status">网络未知</span><!-- @if panel-link --><button id="gatewayJump" type="button" aria-controls="gatewaySettings">网关设置</button><!-- @endif --><button id="logout" title="退出登录">退出登录</button></div></header>
 <!-- @if panel-link --><!-- PANEL_FRAGMENT -->
 <details id="gatewaySettings">
 <summary>网关设置 <span>Wi-Fi · MQTT · 固件与设备信息</span></summary>
@@ -15,7 +15,7 @@
 <div class="grid"><section class="card">
 <div class="card-title"><span>实时连接状态</span><span class="lineicon">⌁</span></div>
 <!-- @if mqtt --><div class="stat-row"><span class="key">MQTT Broker</span><span class="val" id="broker">未配置</span></div>
-<div class="stat-row"><span class="key">MQTT 连接</span><span class="val" id="mqttPill"><span class="pill off">离线</span></span></div>
+<div class="stat-row"><span class="key">MQTT 连接</span><span class="val" id="mqttPill"><span class="pill unknown">状态未知</span></span></div>
 <!-- @endif --><div class="stat-row"><span class="key">设备标识</span><span class="val" id="deviceId">—</span></div>
 <div class="stat-row"><span class="key">启动标识</span><span class="val tiny" id="bootId">—</span></div>
 <div class="stat-row"><span class="key">CPU 主频 / 运行模式</span><span class="val" id="cpuInfo">—</span></div>
@@ -76,20 +76,36 @@ function setMsg(id,text,ok){const el=$(id);el.textContent=text;el.className='mes
 function syncLedBtns(st){$('ledBadge').textContent=st;['ledOn','ledOff','ledSlow','ledFast','ledBreathe','ledSos'].forEach(id=>$(id)&&$(id).classList.remove('active'));const m={ON:'ledOn',OFF:'ledOff',SLOW_BLINK:'ledSlow',FAST_BLINK:'ledFast',BREATHE:'ledBreathe',SOS:'ledSos'};if(m[st]&&$(m[st]))$(m[st]).classList.add('active');}
 async function setLed(action){try{const r=await fetch('/api/led',{method:'POST',headers:{'X-CSRF-Token':csrf},body:new URLSearchParams({action})});const j=await r.json();if(!r.ok)throw Error(j.error||'控制失败');syncLedBtns(j.ledState);setMsg('ledMsg','LED 已切换为 '+j.ledState,true);}catch(e){setMsg('ledMsg',e.message,false);}}
 async function triggerScan(){$('scanBtn').disabled=true;try{const r=await fetch('/api/wifi/scan',{method:'POST',headers:{'X-CSRF-Token':csrf}});const j=await r.json();if(!r.ok)throw Error(j.error||'扫描启动失败');setMsg('probeMsg',/* @if mqtt */'异步扫描已启动，结果将通过 MQTT 上报。'/* @else */'异步扫描已启动，请等待设备状态刷新。'/* @endif */,true);}catch(e){setMsg('probeMsg',e.message,false);}finally{$('scanBtn').disabled=false;}}
-async function load(signal){try{const r=await fetch('/api/status',{cache:'no-store',signal});if(r.status===401){location.replace('/login');return;}if(r.status===403){location.replace('/change-password');return;}if(!r.ok)throw Error('状态读取失败');const x=await r.json();
-    /* @if panel-link */window.gienahPanelStatus?.(x);/* @endif */
-    $('count').textContent=x.count.toLocaleString();$('localIp').textContent=x.ip;$('uptime').textContent=fmtTime(x.uptimeMs);/* @if mqtt */$('broker').textContent=x.mqttHost?x.mqttHost+':'+x.mqttPort:'未配置';/* @endif */$('deviceId').textContent=x.deviceId;$('bootId').textContent=x.bootId;$('cpuInfo').textContent=(x.cpuFreqMHz||'—')+' MHz · '+((x.runtimeMode||'rtos').toUpperCase())+(x.chipId?' ('+x.chipId+')':'');$('heap').textContent=(x.freeHeap/1024).toFixed(1)+' KB / '+((x.heapTotal||x.maxFreeBlockSize||x.freeHeap)/1024).toFixed(1)+' KB / '+(x.heapFragmentation??0)+'%';$('resetInfo').textContent=x.resetReason||'—';$('flashInfo').textContent=((x.sketchSize||0)/1024).toFixed(0)/* @if ota */+' KB / '+((x.freeSketchSpace||0)/1024).toFixed(0)+' KB'/* @else */+' KB'/* @endif */;$('fwInfo').textContent=(x.firmwareVersion||'—')+' ('+(x.firmwareTag||/* @if mqtt *//* @if ota */'IOT-FULL'/* @else */'GIENAH-RUST-IOT'/* @endif *//* @else */'GIENAH-RUST-IOT'/* @endif */)/* @if ota */+') · '+(x.otaStatus||'IDLE')/* @else */+')'/* @endif */;$('probeCount').textContent=x.wifiScanCount>=0?x.wifiScanCount+' 个':'—';$('probeInterval').textContent=(x.wifiProbeEnabled?x.wifiProbeInterval+'s':'已暂停');$('probeBadge').textContent=x.wifiScanning?'扫描中':'就绪';syncLedBtns(x.ledState||'OFF');/* @if mqtt */$('mqttPill').innerHTML=x.mqttConnected?'<span class="pill">已连接</span>':'<span class="pill off">未连接</span>';/* @endif */
-    const wired=x.networkType==='qemu-ethernet';
-    const radio=!wired && x.wifiConnected && Number.isFinite(x.rssi);
-    $('wifiPill').textContent=wired?'QEMU 有线':x.wifiConnected?'Wi-Fi 在线':'Wi-Fi 离线';
-    $('wifiPill').className='pill'+(x.wifiConnected?'':' off');
+// Only successful, recent status responses can describe current networking.
+function renderNetworkStatus(x){
+    const wired=x && (x.networkType==='qemu-ethernet' || x.runtimeMode==='rtos/qemu');
+    const connected=x?.wifiConnected===true;
+    const radio=x && !wired && connected && Number.isFinite(x.rssi);
+    const wifi=$('wifiPill');
+    const label=!x?'网络未知':wired?(connected?'QEMU 有线':'QEMU 有线未连接'):(connected?'Wi-Fi 在线':'Wi-Fi 离线');
+    if(wifi.textContent!==label)wifi.textContent=label;
+    wifi.className='pill'+(!x?' unknown':connected?'':' off');
     $('rssiLabel').textContent=wired?'不适用':radio?x.rssi+' dBm':'—';
     $('signalBar').style.width=(radio?Math.max(0,Math.min(100,2*(x.rssi+100))):0)+'%';
+    /* @if mqtt */
+    const mqttOnline=!!x && connected && x.mqttEnabled!==false && x.mqttConnected===true;
+    const broker=!x?'状态未知':x.mqttEnabled===false?'未启用':mqttOnline?'已连接':'未连接';
+    const content='<span class="pill'+(!x || x.mqttEnabled===false?' unknown':mqttOnline?'':' off')+'">'+broker+'</span>';
+    if($('mqttPill').innerHTML!==content)$('mqttPill').innerHTML=content;
+    /* @endif */
+}
+async function load(signal){try{const r=await fetch('/api/status',{cache:'no-store',signal});if(r.status===401){location.replace('/login#expired');return;}if(r.status===403){location.replace('/change-password');return;}if(!r.ok)throw Error('状态读取失败');const x=await r.json();
+    if(typeof x?.wifiConnected!=='boolean')throw Error('状态格式错误');
+    /* @if panel-link */window.gienahPanelStatus?.(x);/* @else */renderNetworkStatus(x);/* @endif */
+    $('count').textContent=x.count.toLocaleString();$('localIp').textContent=x.ip;$('uptime').textContent=fmtTime(x.uptimeMs);/* @if mqtt */$('broker').textContent=x.mqttHost?x.mqttHost+':'+x.mqttPort:'未配置';/* @endif */$('deviceId').textContent=x.deviceId;$('bootId').textContent=x.bootId;$('cpuInfo').textContent=(x.cpuFreqMHz||'—')+' MHz · '+((x.runtimeMode||'rtos').toUpperCase())+(x.chipId?' ('+x.chipId+')':'');$('heap').textContent=(x.freeHeap/1024).toFixed(1)+' KB / '+((x.heapTotal||x.maxFreeBlockSize||x.freeHeap)/1024).toFixed(1)+' KB / '+(x.heapFragmentation??0)+'%';$('resetInfo').textContent=x.resetReason||'—';$('flashInfo').textContent=((x.sketchSize||0)/1024).toFixed(0)/* @if ota */+' KB / '+((x.freeSketchSpace||0)/1024).toFixed(0)+' KB'/* @else */+' KB'/* @endif */;$('fwInfo').textContent=(x.firmwareVersion||'—')+' ('+(x.firmwareTag||/* @if mqtt *//* @if ota */'IOT-FULL'/* @else */'GIENAH-RUST-IOT'/* @endif *//* @else */'GIENAH-RUST-IOT'/* @endif */)/* @if ota */+') · '+(x.otaStatus||'IDLE')/* @else */+')'/* @endif */;$('probeCount').textContent=x.wifiScanCount>=0?x.wifiScanCount+' 个':'—';$('probeInterval').textContent=(x.wifiProbeEnabled?x.wifiProbeInterval+'s':'已暂停');$('probeBadge').textContent=x.wifiScanning?'扫描中':'就绪';syncLedBtns(x.ledState||'OFF');
     /* @if mqtt */if(!mqttDraft && document.activeElement?.form!==$('mqttForm')){
         $('mqttHost').value=x.mqttHost||'';
         $('mqttPort').value=x.mqttPort||1883;
     }/* @endif */
-}catch(e){console.warn(e);}}
+}catch(e){
+    /* @if panel-link */window.gienahPanelStatus?.(null);/* @else */renderNetworkStatus(null);/* @endif */
+    console.warn(e);
+}}
 function wifiUtf8Length(value){return encodeURIComponent(value).replace(/%[0-9A-F]{2}/gi,'x').length;}
 $('wifiForm').addEventListener('submit',async e=>{
     e.preventDefault();

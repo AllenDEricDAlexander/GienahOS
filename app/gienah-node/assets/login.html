@@ -7,6 +7,9 @@
 <div class="separator"></div><div class="auth-foot">GienahOS · ESP8266</div></div></div>
 <script>
 const f=document.getElementById('loginForm'),m=document.getElementById('msg'),b=document.getElementById('submitBtn');
+if(location.hash==='#expired'){
+  document.querySelector('.subhead').textContent='设备登录已失效，请重新登录。网关重启或会话到期后需要重新验证。';
+}
 f.addEventListener('submit',async e=>{e.preventDefault();m.classList.remove('show');b.disabled=true;try{const r=await fetch('/api/login',{method:'POST',body:new URLSearchParams(new FormData(f)),cache:'no-store'});const j=await r.json();if(!r.ok)throw Error(j.error||'登录失败');location.replace(j.redirect||'/');}catch(e){m.textContent=e.message;m.classList.add('show');}finally{b.disabled=false;}});
 </script>
 </body></html>

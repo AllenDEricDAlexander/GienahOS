@@ -1,5 +1,6 @@
 """The paired console is one self-contained, opt-in Flash asset."""
 
+import json
 import re
 import shutil
 import subprocess
@@ -30,6 +31,18 @@ class PairedConsole(unittest.TestCase):
             b"gatewaySettings",
         ):
             self.assertNotIn(marker, simple)
+
+    @unittest.skipUnless(shutil.which("node"), "optional host JavaScript runtime")
+    def test_http_uart_mqtt_status_and_background_refresh(self):
+        page = Page(dashboard({"mqtt", "ota", "panel-link"}))
+        result = subprocess.run(
+            ["node", str(ASSET_DIR / "test_paired_status.js")],
+            input=json.dumps({"ids": page.ids, "scripts": page.scripts}),
+            text=True,
+            capture_output=True,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_paired_page_is_complete_with_or_without_ota(self):
         for features in ({"mqtt", "panel-link"}, {"mqtt", "ota", "panel-link"}):

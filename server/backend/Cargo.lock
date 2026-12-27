@@ -455,6 +455,8 @@ dependencies = [
  "chrono",
  "crc32fast",
  "hex",
+ "hyper",
+ "hyper-util",
  "md-5",
  "parking_lot",
  "rand 0.8.8",

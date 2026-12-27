@@ -7,6 +7,7 @@
 use crate::mqtt_codec::{decode_packet, encode_packet, topic_matches, MqttPacket, PublishPacket};
 use crate::panel::{device_topic, gateway_client, panel_topic};
 use crate::services::{ApiError, AppState, CommandPublisher};
+use crate::{wait_for_shutdown, CONNECTION_GRACE};
 use bytes::{Bytes, BytesMut};
 use parking_lot::RwLock;
 use serde::Deserialize;
@@ -19,6 +20,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,6 +98,7 @@ pub struct EmbeddedMqttBroker {
     next_conn_id: AtomicU64,
     next_pkid: AtomicU16,
     state: Arc<AppState>,
+    shutdown: watch::Receiver<bool>,
 }
 
 impl EmbeddedMqttBroker {
@@ -112,35 +115,65 @@ impl EmbeddedMqttBroker {
             next_conn_id: AtomicU64::new(1),
             next_pkid: AtomicU16::new(1),
             state,
+            shutdown: shutdown_rx.clone(),
         });
 
         info!("Embedded MQTT 3.1.1 Broker listening on {}", actual_addr);
         let broker_loop = Arc::clone(&broker);
         let handle = tokio::spawn(async move {
+            let mut connections = JoinSet::new();
             loop {
                 tokio::select! {
+                    biased;
+                    _ = wait_for_shutdown(&mut shutdown_rx) => {
+                        info!("Embedded MQTT Broker shutting down");
+                        break;
+                    }
+                    result = connections.join_next(), if !connections.is_empty() => {
+                        if let Some(Err(error)) = result {
+                            warn!("[Broker] Connection task failed: {error}");
+                        }
+                    }
                     accept_res = listener.accept() => {
                         match accept_res {
                             Ok((stream, peer)) => {
                                 let _ = stream.set_nodelay(true);
                                 let b = Arc::clone(&broker_loop);
                                 let kill_rx = shutdown_rx.clone();
-                                tokio::spawn(async move {
+                                connections.spawn(async move {
                                     b.handle_connection(stream, peer, kill_rx).await;
                                 });
                             }
                             Err(e) => {
                                 warn!("[Broker] TCP accept error: {}", e);
+                                tokio::select! {
+                                    _ = wait_for_shutdown(&mut shutdown_rx) => break,
+                                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                                }
                             }
                         }
                     }
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
-                            info!("Embedded MQTT Broker shutting down");
-                            break;
-                        }
+                }
+            }
+            drop(listener);
+            if tokio::time::timeout(CONNECTION_GRACE, async {
+                while let Some(result) = connections.join_next().await {
+                    if let Err(error) = result {
+                        warn!("[Broker] Connection task failed: {error}");
                     }
                 }
+            })
+            .await
+            .is_err()
+            {
+                warn!("[Broker] Aborting remaining connection tasks after shutdown grace period");
+                connections.shutdown().await;
+            }
+            let leftover = std::mem::take(&mut *broker_loop.sessions.write());
+            for (conn_id, session) in leftover {
+                broker_loop
+                    .state
+                    .on_mqtt_client_disconnected(&session.client_id, conn_id);
             }
         });
 
@@ -149,7 +182,11 @@ impl EmbeddedMqttBroker {
 
     fn alloc_pkid(&self) -> u16 {
         let id = self.next_pkid.fetch_add(1, Ordering::Relaxed);
-        if id == 0 { 1 } else { id }
+        if id == 0 {
+            1
+        } else {
+            id
+        }
     }
 
     fn route_publish(&self, topic: &str, payload: Bytes, retain: bool) {
@@ -189,7 +226,11 @@ impl EmbeddedMqttBroker {
             if let Some(qos) = matched_qos {
                 let pkt = MqttPacket::Publish(PublishPacket {
                     topic: topic.to_string(),
-                    pkid: if qos > 0 { Some(self.alloc_pkid()) } else { None },
+                    pkid: if qos > 0 {
+                        Some(self.alloc_pkid())
+                    } else {
+                        None
+                    },
                     payload: payload.clone(),
                     qos,
                     retain: false,
@@ -271,15 +312,24 @@ impl EmbeddedMqttBroker {
                 Ok(Some(_)) => return,
                 Err(_) => {
                     encode_packet(&MqttPacket::ConnAck { return_code: 0x01 }, &mut tx_buf);
-                    let _ = stream.write_all(&tx_buf).await;
+                    tokio::select! {
+                        biased;
+                        _ = wait_for_shutdown(&mut shutdown_rx) => {}
+                        _ = stream.write_all(&tx_buf) => {}
+                    }
                     return;
                 }
                 Ok(None) => {}
             }
-            match tokio::time::timeout(Duration::from_secs(10), stream.read_buf(&mut rx_buf)).await
-            {
-                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
-                Ok(Ok(_)) => {}
+            tokio::select! {
+                biased;
+                _ = wait_for_shutdown(&mut shutdown_rx) => return,
+                result = tokio::time::timeout(Duration::from_secs(10), stream.read_buf(&mut rx_buf)) => {
+                    match result {
+                        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
+                        Ok(Ok(_)) => {}
+                    }
+                }
             }
         };
 
@@ -309,7 +359,12 @@ impl EmbeddedMqttBroker {
         // Send CONNACK
         tx_buf.clear();
         encode_packet(&MqttPacket::ConnAck { return_code: 0x00 }, &mut tx_buf);
-        if stream.write_all(&tx_buf).await.is_err() {
+        let acknowledged = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown_rx) => false,
+            result = stream.write_all(&tx_buf) => result.is_ok(),
+        };
+        if !acknowledged {
             self.sessions.write().remove(&conn_id);
             return;
         }
@@ -326,14 +381,20 @@ impl EmbeddedMqttBroker {
         let mut clean_disconnect = false;
 
         'conn: loop {
+            if *shutdown_rx.borrow() {
+                clean_disconnect = true;
+                break 'conn;
+            }
             // Process any already-buffered packets first
             loop {
                 match decode_packet(&mut rx_buf) {
                     Ok(Some(pkt)) => {
-                        if !self
-                            .handle_client_packet(conn_id, &client_id, pkt, &mut stream, &mut tx_buf)
-                            .await
-                        {
+                        let keep_open = tokio::select! {
+                            biased;
+                            _ = wait_for_shutdown(&mut shutdown_rx) => false,
+                            result = self.handle_client_packet(conn_id, &client_id, pkt, &mut stream, &mut tx_buf) => result,
+                        };
+                        if !keep_open {
                             clean_disconnect = true;
                             break 'conn;
                         }
@@ -347,6 +408,10 @@ impl EmbeddedMqttBroker {
             }
 
             tokio::select! {
+                _ = wait_for_shutdown(&mut shutdown_rx) => {
+                    clean_disconnect = true;
+                    break 'conn;
+                }
                 read_res = tokio::time::timeout(idle_timeout, stream.read_buf(&mut rx_buf)) => {
                     match read_res {
                         Ok(Ok(0)) => break 'conn,
@@ -365,14 +430,17 @@ impl EmbeddedMqttBroker {
                     let Some(outbound) = outbound else { break 'conn; };
                     tx_buf.clear();
                     encode_packet(&outbound, &mut tx_buf);
-                    if stream.write_all(&tx_buf).await.is_err() {
-                        break 'conn;
-                    }
-                }
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
-                        clean_disconnect = true;
-                        break 'conn;
+                    tokio::select! {
+                        biased;
+                        _ = wait_for_shutdown(&mut shutdown_rx) => {
+                            clean_disconnect = true;
+                            break 'conn;
+                        }
+                        result = stream.write_all(&tx_buf) => {
+                            if result.is_err() {
+                                break 'conn;
+                            }
+                        }
                     }
                 }
             }
@@ -380,7 +448,7 @@ impl EmbeddedMqttBroker {
 
         let removed = self.sessions.write().remove(&conn_id).is_some();
         if removed {
-            if clean_disconnect {
+            if clean_disconnect || *self.shutdown.borrow() {
                 info!("[Broker] Client disconnected cleanly: {}", client_id);
             } else {
                 warn!("[Broker] Client connection lost: {}", client_id);
@@ -492,7 +560,11 @@ impl EmbeddedMqttBroker {
                     encode_packet(
                         &MqttPacket::Publish(PublishPacket {
                             topic,
-                            pkid: if qos > 0 { Some(self.alloc_pkid()) } else { None },
+                            pkid: if qos > 0 {
+                                Some(self.alloc_pkid())
+                            } else {
+                                None
+                            },
                             payload,
                             qos,
                             retain: true,
@@ -529,6 +601,9 @@ impl EmbeddedMqttBroker {
 
 impl CommandPublisher for EmbeddedMqttBroker {
     fn publish_command(&self, topic: &str, payload: Bytes) -> Result<(), ApiError> {
+        if *self.shutdown.borrow() {
+            return Err(ApiError::Conflict("MQTT 服务正在停止".into()));
+        }
         if device_topic(topic).is_some_and(|(_, suffix)| suffix == "commands")
             && !valid_legacy_command(&payload)
         {
@@ -545,6 +620,9 @@ impl CommandPublisher for EmbeddedMqttBroker {
         command_id: &str,
         payload: Bytes,
     ) -> Result<(), ApiError> {
+        if *self.shutdown.borrow() {
+            return Err(ApiError::Conflict("MQTT 服务正在停止".into()));
+        }
         let topic = format!("iot/devices/{device}/commands");
         let sessions = self.sessions.read();
         let session = sessions

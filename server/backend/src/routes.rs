@@ -1,4 +1,4 @@
-use crate::auth::{extract_cookie_value, LoginOutcome, SESSION_COOKIE};
+use crate::auth::{extract_cookie_value, LoginOutcome, PasswordChangeError, SESSION_COOKIE};
 use crate::models::{
     ChangePasswordRequest, CommandRecord, DeviceStatus, DeviceVisitsResponse, DiagnosticsSnapshot,
     EventRecord, FirmwareSummary, LedControlRequest, LoginRequest, OtaJobView, OtaUpgradeRequest,
@@ -10,7 +10,7 @@ use crate::panel::models::{
 };
 use crate::services::{resolve_lan_base_url, ApiError, AppState};
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Extension, Multipart, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -24,12 +24,17 @@ use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio_stream::wrappers::BroadcastStream;
+use tokio::sync::watch;
+use tokio_stream::wrappers::{BroadcastStream, WatchStream};
 use tokio_stream::StreamExt;
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 
-pub fn build_router(state: Arc<AppState>, frontend_dist_dir: Option<PathBuf>) -> Router {
+pub fn build_router(
+    state: Arc<AppState>,
+    frontend_dist_dir: Option<PathBuf>,
+    shutdown: watch::Receiver<bool>,
+) -> Router {
     let cors = CorsLayer::new()
         .allow_origin([
             HeaderValue::from_static("http://localhost:5173"),
@@ -119,7 +124,7 @@ pub fn build_router(state: Arc<AppState>, frontend_dist_dir: Option<PathBuf>) ->
         api
     };
 
-    router.layer(cors)
+    router.layer(Extension(shutdown)).layer(cors)
 }
 
 async fn auth_guard(
@@ -147,27 +152,25 @@ async fn auth_guard(
         .and_then(|v| v.to_str().ok());
     let session_id = extract_cookie_value(cookie_hdr, SESSION_COOKIE).map(str::to_string);
 
-    if state.auth.get_session(session_id.as_deref()).is_none() {
+    let Some(session) = state.auth.get_session(session_id.as_deref()) else {
         return Err(ApiError::Unauthorized("请先登录".to_string()));
-    }
+    };
 
-    if !state.auth.is_password_changed()
-        && path != "/api/auth/password"
-        && path != "/api/auth/logout"
-    {
+    if !session.password_changed && path != "/api/auth/password" && path != "/api/auth/logout" {
         return Err(ApiError::Forbidden("请先修改默认密码".to_string()));
     }
 
-    let safe_method = matches!(req.method(), &Method::GET | &Method::HEAD | &Method::OPTIONS);
+    let safe_method = matches!(
+        req.method(),
+        &Method::GET | &Method::HEAD | &Method::OPTIONS
+    );
     if !safe_method {
         let csrf = req
             .headers()
             .get("X-CSRF-Token")
             .and_then(|v| v.to_str().ok());
         if !state.auth.is_valid_csrf(session_id.as_deref(), csrf) {
-            return Err(ApiError::Forbidden(
-                "安全校验失败，请刷新页面".to_string(),
-            ));
+            return Err(ApiError::Forbidden("安全校验失败，请刷新页面".to_string()));
         }
     }
 
@@ -182,23 +185,19 @@ async fn health() -> Json<Value> {
     Json(json!({ "status": "UP", "engine": "axum-tokio-rust" }))
 }
 
-async fn auth_me(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> Json<Value> {
+async fn auth_me(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Json<Value> {
     let cookie_hdr = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
     let session_id = extract_cookie_value(cookie_hdr, SESSION_COOKIE);
-    let password_changed = state.auth.is_password_changed();
     if let Some(sess) = state.auth.get_session(session_id) {
         Json(json!({
             "authenticated": true,
-            "passwordChanged": password_changed,
+            "passwordChanged": sess.password_changed,
             "csrfToken": sess.csrf_token,
         }))
     } else {
         Json(json!({
             "authenticated": false,
-            "passwordChanged": password_changed,
+            "passwordChanged": state.auth.is_password_changed(),
         }))
     }
 }
@@ -214,6 +213,9 @@ async fn auth_login(
         LoginOutcome::Locked => Err(ApiError::TooManyRequests(
             "登录失败次数过多，请一分钟后再试".to_string(),
         )),
+        LoginOutcome::StorageUnavailable => {
+            Err(ApiError::Internal("认证存储暂不可用，请重试".into()))
+        }
         LoginOutcome::InvalidCredentials => {
             Err(ApiError::Unauthorized("账号或密码不正确".to_string()))
         }
@@ -243,26 +245,41 @@ async fn auth_login(
 
 async fn auth_change_password(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(body): Json<ChangePasswordRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    let cookie_hdr = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
+    let session_id = extract_cookie_value(cookie_hdr, SESSION_COOKIE);
     state
         .auth
         .change_password(
+            session_id,
             body.old_password.as_deref(),
             body.new_password.as_deref(),
             body.confirm_password.as_deref(),
         )
-        .map_err(ApiError::BadRequest)?;
+        .map_err(|error| match error {
+            PasswordChangeError::Invalid(message) => ApiError::BadRequest(message),
+            PasswordChangeError::SessionExpired => {
+                ApiError::Unauthorized("登录会话已失效，请重新登录".into())
+            }
+            PasswordChangeError::StorageUnavailable => {
+                ApiError::Internal("认证存储暂不可用，请重试".into())
+            }
+        })?;
     Ok(Json(json!({ "ok": true, "redirect": "/" })))
 }
 
 async fn auth_logout(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-) -> Response {
+) -> Result<Response, ApiError> {
     let cookie_hdr = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
     let session_id = extract_cookie_value(cookie_hdr, SESSION_COOKIE);
-    state.auth.logout(session_id);
+    state
+        .auth
+        .logout(session_id)
+        .map_err(|_| ApiError::Internal("注销未能保存，请重试".into()))?;
 
     let clear_cookie = format!(
         "{}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict",
@@ -272,7 +289,7 @@ async fn auth_logout(
     if let Ok(val) = HeaderValue::from_str(&clear_cookie) {
         resp.headers_mut().insert(header::SET_COOKIE, val);
     }
-    resp
+    Ok(resp)
 }
 
 // ============================================================================
@@ -281,14 +298,38 @@ async fn auth_logout(
 
 async fn sse_events(
     State(state): State<Arc<AppState>>,
+    Extension(shutdown): Extension<watch::Receiver<bool>>,
+    headers: HeaderMap,
 ) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
     let rx = state.sse_tx.subscribe();
-    let stream = BroadcastStream::new(rx).filter_map(|item| match item {
+    let sid = extract_cookie_value(
+        headers.get(header::COOKIE).and_then(|v| v.to_str().ok()),
+        SESSION_COOKIE,
+    )
+    .map(str::to_owned);
+    let events = BroadcastStream::new(rx).filter_map(|item| match item {
         Ok(ev) => serde_json::to_string(&ev)
             .ok()
             .map(|data| Ok(Event::default().event("iot-update").data(data))),
         Err(_) => None,
     });
+    // Keep-alive comments must stop too: end the stream as soon as the
+    // shared shutdown signal arrives, even without any device broadcasts.
+    let stop = WatchStream::new(shutdown)
+        .filter(|stopped| *stopped)
+        .map(|_| None);
+    let stream = stop
+        .merge(events.map(move |event| {
+            // Logout, expiry and password changes revoke access to subsequent
+            // broadcasts even when an EventSource connection is still open.
+            state
+                .auth
+                .get_session(sid.as_deref())
+                .filter(|session| session.password_changed)
+                .map(|_| event)
+        }))
+        .take_while(Option::is_some)
+        .filter_map(|item| item);
     Sse::new(stream).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(15))

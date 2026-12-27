@@ -67,6 +67,7 @@ impl Connection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PanelTopic {
     Telemetry,
+    History,
     Metrics,
     Events,
     Ack,
@@ -84,6 +85,7 @@ pub fn panel_topic<'a>(topic: &'a str, payload: &[u8]) -> Option<(&'a str, Panel
     let (device, suffix) = device_topic(topic)?;
     let kind = match suffix {
         "panel/telemetry" => PanelTopic::Telemetry,
+        "panel/history" => PanelTopic::History,
         "link/metrics" => PanelTopic::Metrics,
         "link/events" => PanelTopic::Events,
         "ack" => {
@@ -181,6 +183,7 @@ fn same_connection(c: &Connection, conn_id: u64, boot: u32) -> bool {
 
 enum Inbound {
     Telemetry(Telemetry),
+    History(Replay),
     Metrics(LinkMetrics),
     Event(LinkEvent),
     Ack(PanelAck),
@@ -193,6 +196,7 @@ impl Inbound {
         }
         match kind {
             PanelTopic::Telemetry => serde_json::from_slice(payload).ok().map(Self::Telemetry),
+            PanelTopic::History => serde_json::from_slice(payload).ok().map(Self::History),
             PanelTopic::Metrics => serde_json::from_slice(payload).ok().map(Self::Metrics),
             PanelTopic::Events => serde_json::from_slice(payload).ok().map(Self::Event),
             PanelTopic::Ack => serde_json::from_slice(payload).ok().map(Self::Ack),
@@ -202,6 +206,7 @@ impl Inbound {
     fn identity(&self) -> (&str, Identity) {
         match self {
             Self::Telemetry(t) => (&t.device_id, t.identity),
+            Self::History(t) => (&t.device_id, t.identity),
             Self::Metrics(t) => (&t.device_id, t.identity),
             Self::Event(t) => (&t.device_id, t.identity),
             Self::Ack(t) => (&t.device_id, t.identity),
@@ -279,14 +284,26 @@ impl PanelService {
     }
 
     pub fn ingest(&self, device: &str, kind: PanelTopic, conn_id: u64, payload: &[u8]) -> Changes {
+        self.ingest_with_receipt(device, kind, conn_id, payload).0
+    }
+
+    /// The receipt acknowledges SQLite commit, not MQTT transmission. Send
+    /// it only to the originating connection, never to retained subscribers.
+    pub(crate) fn ingest_with_receipt(
+        &self,
+        device: &str,
+        kind: PanelTopic,
+        conn_id: u64,
+        payload: &[u8],
+    ) -> (Changes, Option<Bytes>) {
         let mut changes = Changes::new();
         let Some(msg) = Inbound::parse(kind, payload) else {
             warn!(device, ?kind, "Invalid panel message");
-            return changes;
+            return (changes, None);
         };
         let (claimed, identity) = msg.identity();
         if claimed != device {
-            return changes;
+            return (changes, None);
         }
         let mut core = self.core.lock();
         if !core
@@ -294,12 +311,21 @@ impl PanelService {
             .get(device)
             .is_some_and(|c| same_connection(c, conn_id, identity.gateway_boot))
         {
-            return changes;
+            return (changes, None);
         }
-        if let Err(error) = core.ingest(device, msg, &mut changes) {
-            warn!(%error,device,?kind,"Failed to store panel message");
-        }
-        changes
+        let stored = core.ingest(device, msg, &mut changes);
+        let receipt = match stored {
+            Ok(Some((tick, replay))) => Some(Bytes::from(format!(
+                "{{\"panelStored\":[{},{},{},{},{}]}}",
+                identity.gateway_boot, identity.panel_boot, identity.session, tick, replay
+            ))),
+            Ok(None) => None,
+            Err(error) => {
+                warn!(%error,device,?kind,"Failed to store panel message");
+                None
+            }
+        };
+        (changes, receipt)
     }
 
     pub fn maintain(&self) -> Changes {
@@ -556,33 +582,95 @@ impl Core {
         Ok(())
     }
 
-    fn ingest(&mut self, device: &str, msg: Inbound, changes: &mut Changes) -> DbResult<()> {
+    // Only accepted, committed telemetry yields a receipt. Publication of a
+    // UI change and storage success are deliberately independent outcomes.
+    fn ingest(
+        &mut self,
+        device: &str,
+        msg: Inbound,
+        changes: &mut Changes,
+    ) -> DbResult<Option<(u32, u8)>> {
         match msg {
-            Inbound::Telemetry(t) if t.valid() => self.telemetry(device, t, changes),
-            Inbound::Metrics(m) => self.metrics(device, m, changes),
+            Inbound::Telemetry(t) if t.valid() => {
+                let tick = t.sample.as_ref().map(|s| s.tick_ms);
+                let requested = t.store_ack;
+                if self.telemetry(device, t, changes)? && requested {
+                    return Ok(tick.map(|tick| (tick, 0)));
+                }
+            }
+            Inbound::History(h) => {
+                let tick = h.sample.tick_ms;
+                if self.replay(h, changes)? {
+                    return Ok(Some((tick, 1)));
+                }
+            }
+            Inbound::Metrics(m) => self.metrics(device, m, changes)?,
             Inbound::Event(e) if e.valid() => {
                 if self.store.save_event(&e, Utc::now())? {
                     change(changes, "link-events", device);
                 }
-                Ok(())
             }
-            Inbound::Ack(a) if a.valid() => self.ack(device, a, changes),
-            _ => Ok(()),
+            Inbound::Ack(a) if a.valid() => self.ack(device, a, changes)?,
+            _ => {}
         }
+        Ok(None)
     }
 
-    fn telemetry(&mut self, device: &str, t: Telemetry, changes: &mut Changes) -> DbResult<()> {
+    /// A stored live sample anchors the two wrapping clocks. A late packet
+    /// can only fill history in the same boot/epoch, never renew liveness.
+    fn replay(&mut self, message: Replay, changes: &mut Changes) -> DbResult<bool> {
+        let device = &message.device_id;
+        if !message.identity.bound()
+            || !message.sample.valid()
+            || !self.connections.get(device).is_some_and(Connection::fresh)
+        {
+            return Ok(false);
+        }
+        let Some(anchor) = self.store.latest(device)? else {
+            return Ok(false);
+        };
+        let live = &anchor.value;
+        if live.identity != message.identity || !live.online {
+            return Ok(false);
+        }
+        let Some(current) = live.sample.as_ref() else {
+            return Ok(false);
+        };
+        let delta = current.tick_ms.wrapping_sub(message.sample.tick_ms);
+        // 120 seconds in the STM32 ring plus margin for slow or paused drains.
+        if !(1..=600_000).contains(&delta) {
+            return Ok(false);
+        }
+        let age = delta + live.sample_age_ms.unwrap_or(0);
+        let sampled = anchor.at - TimeDelta::milliseconds(i64::from(age));
+        let point = Telemetry {
+            device_id: device.clone(),
+            identity: message.identity,
+            gateway_tick: live.gateway_tick.wrapping_sub(age),
+            online: true,
+            sample_age_ms: Some(0),
+            sample: Some(message.sample),
+            store_ack: false,
+        };
+        if self.store.save_replay(&point, sampled, Utc::now())? {
+            change(changes, "panel-history", device);
+        }
+        // A repeated packet after a lost receipt is already durable.
+        Ok(true)
+    }
+
+    fn telemetry(&mut self, device: &str, t: Telemetry, changes: &mut Changes) -> DbResult<bool> {
         let latest = self.store.latest(device)?;
         let previous = latest.as_ref().map(|last| &last.value);
         if let Some(last) =
             previous.filter(|last| last.identity.gateway_boot == t.identity.gateway_boot)
         {
             if !newer(last.gateway_tick, t.gateway_tick) {
-                return Ok(());
+                return Ok(false);
             }
         }
         if !self.permits_identity(device, t.identity, previous)? {
-            return Ok(());
+            return Ok(false);
         }
         let now = Utc::now();
         let fresh = t.online && t.sample_age_ms.is_some_and(|age| age <= FRESH_MS);
@@ -617,7 +705,7 @@ impl Core {
             change(changes, "link-events", device);
         }
         change(changes, "panel", device);
-        Ok(())
+        Ok(fresh)
     }
 
     fn permits_identity(

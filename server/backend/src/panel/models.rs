@@ -71,6 +71,18 @@ pub struct Telemetry {
     pub online: bool,
     pub sample_age_ms: Option<u32>,
     pub sample: Option<PanelSample>,
+    /// Opt in per live packet. Stored snapshots cannot solicit receipts.
+    #[serde(default, skip_serializing)]
+    pub store_ack: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Replay {
+    pub device_id: String,
+    #[serde(flatten)]
+    pub identity: Identity,
+    pub sample: PanelSample,
 }
 
 impl Telemetry {
@@ -120,6 +132,14 @@ pub struct LinkMetrics {
     pub rtt_ms: Option<u32>,
     pub rtt_max_ms: Option<u32>,
     pub log_drops: u32,
+    #[serde(default)]
+    pub history_capacity: u32,
+    #[serde(default)]
+    pub history_pending: u32,
+    #[serde(default)]
+    pub history_dropped: u32,
+    #[serde(default)]
+    pub history_replayed: u32,
     pub panel: Option<PanelCounters>,
 }
 
@@ -246,6 +266,9 @@ pub struct PanelCommand {
 pub struct HistoryPoint {
     pub id: i64,
     pub received_at: DateTime<Utc>,
+    pub sampled_at: DateTime<Utc>,
+    pub backfilled: bool,
+    pub transport_gap: bool,
     #[serde(flatten)]
     pub identity: Identity,
     pub gateway_tick: u32,

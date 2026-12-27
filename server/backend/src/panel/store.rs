@@ -18,7 +18,8 @@ CREATE TABLE IF NOT EXISTS panel_sample_latest(
 );
 CREATE TABLE IF NOT EXISTS panel_history(
     id INTEGER PRIMARY KEY AUTOINCREMENT, device TEXT NOT NULL,
-    received_at INTEGER NOT NULL, body TEXT NOT NULL
+    received_at INTEGER NOT NULL, body TEXT NOT NULL,
+    sampled_at INTEGER, origin INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS panel_history_device ON panel_history(device,id);
 CREATE INDEX IF NOT EXISTS panel_history_age ON panel_history(received_at);
@@ -56,6 +57,7 @@ CREATE TABLE IF NOT EXISTS panel_minute_history(
     UNIQUE(device,bucket_start,gateway_boot,panel_boot,session)
 );
 CREATE INDEX IF NOT EXISTS panel_minute_device ON panel_minute_history(device,id);
+CREATE INDEX IF NOT EXISTS panel_minute_order ON panel_minute_history(device,bucket_start,id);
 CREATE INDEX IF NOT EXISTS panel_minute_age ON panel_minute_history(bucket_start);";
 
 pub struct Store {
@@ -65,6 +67,23 @@ pub struct Store {
 pub struct Timed<T> {
     pub at: DateTime<Utc>,
     pub value: T,
+}
+
+#[repr(i64)]
+enum Origin {
+    Report = 0,
+    Backfill = 1,
+    TransportGap = 2,
+}
+
+/// A cursor is a row ID, but late inserts can be older than earlier IDs.
+/// An expired or foreign cursor terminates pagination instead of looping.
+fn cursor_fallback(query: &PageQuery) -> i64 {
+    if query.before.is_none() {
+        i64::MAX
+    } else {
+        i64::MIN
+    }
 }
 
 fn encode(value: &impl Serialize) -> Result<String> {
@@ -107,11 +126,31 @@ fn page<T>(mut items: Vec<T>, limit: usize, id: impl Fn(&T) -> i64) -> Page<T> {
 
 impl Store {
     pub fn open(path: Option<&Path>) -> Result<Self> {
-        let conn = match path {
+        let mut conn = match path {
             Some(path) => Connection::open(path)?,
             None => Connection::open_in_memory()?,
         };
         conn.execute_batch(SCHEMA)?;
+        // Preserve IDs and timestamps of pre-upgrade observations.
+        let tx = conn.transaction()?;
+        let migrated: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('panel_history') WHERE name='sampled_at')",
+            [], |r| r.get(0),
+        )?;
+        if !migrated {
+            tx.execute_batch(
+                "ALTER TABLE panel_history ADD COLUMN sampled_at INTEGER;
+                 ALTER TABLE panel_history ADD COLUMN origin INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS panel_history_order ON panel_history(
+                device,COALESCE(sampled_at,received_at),id);
+             CREATE INDEX IF NOT EXISTS panel_history_sample ON panel_history(
+                device,json_extract(body,'$.gatewayBoot'),json_extract(body,'$.panelBoot'),
+                json_extract(body,'$.session'),json_extract(body,'$.sample.tickMs'));",
+        )?;
+        tx.commit()?;
         Ok(Self { conn })
     }
 
@@ -134,7 +173,7 @@ impl Store {
     pub fn restart_gaps(&mut self, now: DateTime<Utc>) -> Result<()> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT body FROM panel_history WHERE id IN (
-                 SELECT MAX(id) FROM panel_history GROUP BY device
+                 SELECT MAX(id) FROM panel_history WHERE origin!=1 GROUP BY device
              )",
         )?;
         let points = stmt
@@ -223,17 +262,105 @@ impl Store {
             history.sample = None;
             history.sample_age_ms = None;
         }
-        Self::write_history(&tx, &history, now)?;
+        let sampled = if fresh && t.store_ack {
+            now - chrono::TimeDelta::milliseconds(i64::from(t.sample_age_ms.unwrap_or(0)))
+        } else {
+            now
+        };
+        Self::write_history(&tx, &history, sampled, now, Origin::Report)?;
         if !fresh || distinct_sample {
-            Self::write_minute(&tx, &history, now)?;
+            Self::write_minute(&tx, &history, sampled)?;
         }
         tx.commit()
     }
 
-    fn write_history(conn: &Connection, t: &Telemetry, now: DateTime<Utc>) -> Result<()> {
+    pub fn save_replay(
+        &mut self,
+        t: &Telemetry,
+        sampled: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        let tx = self.conn.transaction()?;
+        let id = t.identity;
+        let tick = t.sample.as_ref().expect("validated history point").tick_ms;
+        let duplicate: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM panel_history
+             WHERE device=?1 AND json_extract(body,'$.gatewayBoot')=?2
+             AND json_extract(body,'$.panelBoot')=?3 AND json_extract(body,'$.session')=?4
+             AND json_extract(body,'$.sample.tickMs')=?5)",
+            params![
+                t.device_id,
+                id.gateway_boot,
+                id.panel_boot,
+                id.session,
+                tick
+            ],
+            |row| row.get(0),
+        )?;
+        if !duplicate {
+            let sampled = Self::replay_time(&tx, t, tick, sampled)?;
+            Self::write_history(&tx, t, sampled, now, Origin::Backfill)?;
+            Self::write_minute(&tx, t, sampled)?;
+        }
+        tx.commit()?;
+        Ok(!duplicate)
+    }
+
+    /// Use the nearest live observations on either side as fixed clock
+    /// anchors. Later packets should not shift an entire outage each time a
+    /// fresh report arrives. In particular two QEMU guests (and real clocks)
+    /// can advance at different rates. Never interpolate sensor *values*.
+    fn replay_time(
+        tx: &Connection,
+        t: &Telemetry,
+        tick: u32,
+        fallback: DateTime<Utc>,
+    ) -> Result<DateTime<Utc>> {
+        let mut stmt = tx.prepare_cached(
+            "SELECT COALESCE(sampled_at,received_at),body
+             FROM panel_history WHERE device=?1 AND origin=0 ORDER BY id DESC LIMIT 1200",
+        )?;
+        let mut rows = stmt.query([&t.device_id])?;
+        let mut later = None;
+        while let Some(row) = rows.next()? {
+            let stamp: i64 = row.get(0)?;
+            let live: Telemetry = body(row, 1)?;
+            if live.identity != t.identity {
+                break;
+            }
+            let Some(sample) = live.sample else { continue };
+            let distance = sample.tick_ms.wrapping_sub(tick) as i32;
+            if distance > 0 {
+                later = Some((stamp, i64::from(distance)));
+                continue;
+            }
+            let Some((end, remaining)) = later else {
+                return Ok(fallback);
+            };
+            let elapsed = -i64::from(distance);
+            let span = end - stamp;
+            if (1..=3_600_000).contains(&span) && elapsed + remaining <= 3_600_000 {
+                let offset = span * elapsed / (elapsed + remaining);
+                return Ok(DateTime::from_timestamp_millis(stamp + offset).unwrap_or(fallback));
+            }
+            break;
+        }
+        // At first provisioning there may be no preceding live report.
+        Ok(later
+            .and_then(|(end, ms)| DateTime::from_timestamp_millis(end - ms))
+            .unwrap_or(fallback))
+    }
+
+    fn write_history(
+        conn: &Connection,
+        t: &Telemetry,
+        sampled: DateTime<Utc>,
+        now: DateTime<Utc>,
+        origin: Origin,
+    ) -> Result<()> {
         conn.execute(
-            "INSERT INTO panel_history(device,received_at,body) VALUES (?1,?2,?3)",
-            params![t.device_id, now.timestamp_millis(), encode(t)?],
+            "INSERT INTO panel_history(device,received_at,body,sampled_at,origin) VALUES (?1,?2,?3,?4,?5)",
+            params![t.device_id, now.timestamp_millis(), encode(t)?, sampled.timestamp_millis(), origin as i64],
         )?;
         Ok(())
     }
@@ -244,7 +371,7 @@ impl Store {
         t.sample = None;
         t.sample_age_ms = None;
         let tx = self.conn.transaction()?;
-        Self::write_history(&tx, &t, now)?;
+        Self::write_history(&tx, &t, now, now, Origin::TransportGap)?;
         Self::write_minute(&tx, &t, now)?;
         tx.commit()
     }
@@ -279,15 +406,26 @@ impl Store {
 
     pub fn minute_history(&self, device: &str, query: &PageQuery) -> Result<Page<MinutePoint>> {
         let limit = query.limit(120);
-        let mut stmt=self.conn.prepare_cached(
-            "SELECT id,body FROM panel_minute_history WHERE device=?1 AND id<?2 ORDER BY id DESC LIMIT ?3"
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id,body FROM panel_minute_history WHERE device=?1
+             AND (bucket_start,id) < (COALESCE((SELECT bucket_start FROM panel_minute_history
+                  WHERE device=?1 AND id=?2),?4),?2)
+             ORDER BY bucket_start DESC,id DESC LIMIT ?3",
         )?;
         let items = stmt
-            .query_map(params![device, query.before(), (limit + 1) as i64], |row| {
-                let mut point: MinutePoint = body(row, 1)?;
-                point.id = row.get(0)?;
-                Ok(point)
-            })?
+            .query_map(
+                params![
+                    device,
+                    query.before(),
+                    (limit + 1) as i64,
+                    cursor_fallback(query)
+                ],
+                |row| {
+                    let mut point: MinutePoint = body(row, 1)?;
+                    point.id = row.get(0)?;
+                    Ok(point)
+                },
+            )?
             .collect::<Result<Vec<_>>>()?;
         Ok(page(items, limit, |point| point.id))
     }
@@ -295,21 +433,36 @@ impl Store {
     pub fn history(&self, device: &str, query: &PageQuery) -> Result<Page<HistoryPoint>> {
         let limit = query.limit(120);
         let mut stmt = self.conn.prepare_cached(
-            "SELECT id,received_at,body FROM panel_history
-             WHERE device=?1 AND id<?2 ORDER BY id DESC LIMIT ?3",
+            "SELECT id,received_at,body,COALESCE(sampled_at,received_at),origin FROM panel_history
+             WHERE device=?1 AND (COALESCE(sampled_at,received_at),id) <
+                 (COALESCE((SELECT COALESCE(sampled_at,received_at) FROM panel_history
+                  WHERE device=?1 AND id=?2),?4),?2)
+             ORDER BY COALESCE(sampled_at,received_at) DESC,id DESC LIMIT ?3",
         )?;
         let items = stmt
-            .query_map(params![device, query.before(), (limit + 1) as i64], |row| {
-                let t: Telemetry = body(row, 2)?;
-                Ok(HistoryPoint {
-                    id: row.get(0)?,
-                    received_at: date(row, 1)?,
-                    identity: t.identity,
-                    gateway_tick: t.gateway_tick,
-                    online: t.online,
-                    sample: t.sample,
-                })
-            })?
+            .query_map(
+                params![
+                    device,
+                    query.before(),
+                    (limit + 1) as i64,
+                    cursor_fallback(query)
+                ],
+                |row| {
+                    let t: Telemetry = body(row, 2)?;
+                    let origin: i64 = row.get(4)?;
+                    Ok(HistoryPoint {
+                        id: row.get(0)?,
+                        received_at: date(row, 1)?,
+                        sampled_at: date(row, 3)?,
+                        backfilled: origin == Origin::Backfill as i64,
+                        transport_gap: origin == Origin::TransportGap as i64,
+                        identity: t.identity,
+                        gateway_tick: t.gateway_tick,
+                        online: t.online,
+                        sample: t.sample,
+                    })
+                },
+            )?
             .collect::<Result<Vec<_>>>()?;
         Ok(page(items, limit, |i| i.id))
     }

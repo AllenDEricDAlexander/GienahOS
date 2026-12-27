@@ -174,6 +174,7 @@ fn failed_dispatch_and_recent_crc_events_leave_reliable_diagnostics() {
 
 fn historical_sample(boot: u32, panel: u32, session: u32, tick: u32, value: u8) -> Telemetry {
     Telemetry {
+        store_ack: false,
         device_id: DEVICE.into(),
         identity: Identity {
             gateway_boot: boot,
@@ -567,4 +568,231 @@ fn broker_ownership_does_not_mean_a_fresh_gateway_or_uart() {
     assert_eq!(pending.alarms[0].code, "GATEWAY_REPORT_PENDING");
     report(&svc, 2, 120);
     assert!(svc.snapshot(DEVICE).unwrap().online);
+}
+fn ingest_stored(
+    svc: &PanelService,
+    conn: u64,
+    topic: PanelTopic,
+    tick: u32,
+    brightness: u8,
+) -> (Changes, Option<Bytes>) {
+    let mut t = serde_json::to_value(historical_sample(42, 76, 3, tick, brightness)).unwrap();
+    t["storeAck"] = json!(true);
+    svc.ingest_with_receipt(DEVICE, topic, conn, &serde_json::to_vec(&t).unwrap())
+}
+
+#[test]
+fn history_ack_is_commit_scoped_and_never_changes_the_control_plane() {
+    let svc = PanelService::open(None).unwrap();
+    svc.connected(CLIENT, 1);
+    let replay = |tick, b| ingest_stored(&svc, 1, PanelTopic::History, tick, b);
+    assert!(replay(1000, 45).1.is_none());
+    let live = ingest_stored(&svc, 1, PanelTopic::Telemetry, 7000, 88);
+    assert_eq!(
+        live.1.as_deref(),
+        Some(br#"{"panelStored":[42,76,3,7000,0]}"#.as_slice())
+    );
+    let snapshot = svc.snapshot(DEVICE).unwrap();
+    let publisher = Publisher::new(false);
+    let cmd = svc.submit(&publisher, DEVICE, 37, None).unwrap();
+    for tick in [7000, 7001, 7000_u32.wrapping_sub(601_000)] {
+        assert!(replay(tick, 74).1.is_none());
+    }
+    assert!(replay(3000, 101).1.is_none());
+    assert!(ingest_stored(&svc, 2, PanelTopic::History, 3000, 74)
+        .1
+        .is_none());
+    assert!(ingest_stored(&svc, 1, PanelTopic::Telemetry, 6999, 37)
+        .1
+        .is_none());
+    for (field, wrong) in [("panelBoot", 77), ("session", 2), ("gatewayBoot", 4)] {
+        let mut t = serde_json::to_value(historical_sample(42, 76, 3, 3000, 74)).unwrap();
+        t[field] = json!(wrong);
+        assert!(svc
+            .ingest_with_receipt(
+                DEVICE,
+                PanelTopic::History,
+                1,
+                &serde_json::to_vec(&t).unwrap()
+            )
+            .1
+            .is_none());
+    }
+    let saved = replay(3000, 37);
+    assert_eq!(saved.0, vec![("panel-history", DEVICE.to_string())]);
+    assert_eq!(
+        saved.1.as_deref(),
+        Some(br#"{"panelStored":[42,76,3,3000,1]}"#.as_slice())
+    );
+    let duplicate = replay(3000, 37);
+    assert!(duplicate.0.is_empty());
+    assert_eq!(duplicate.1, saved.1);
+    let latest = svc.snapshot(DEVICE).unwrap();
+    assert_eq!(latest.received_at, snapshot.received_at);
+    assert_eq!(latest.gateway_tick, Some(7000));
+    assert_eq!(latest.sample.unwrap().brightness, 88);
+    assert_eq!(latest.last_command.unwrap().status, CommandStatus::Pending);
+    assert!(svc
+        .dispatch_if_current(DEVICE, 1, &cmd.command_id, || Ok(()))
+        .is_ok());
+    assert_eq!(publisher.sent.load(Ordering::Relaxed), 1);
+    let points = svc.history(DEVICE, &PageQuery::default()).unwrap().items;
+    assert_eq!(points.len(), 2);
+    assert!(points[0].id < points[1].id && !points[0].backfilled && points[1].backfilled);
+    assert_eq!(
+        points[0].sampled_at - points[1].sampled_at,
+        TimeDelta::seconds(4)
+    );
+    assert!(points[1].received_at >= points[0].received_at);
+    assert_eq!(
+        svc.minute_history(DEVICE, &PageQuery::default())
+            .unwrap()
+            .items
+            .iter()
+            .map(|p| p.sample_count)
+            .sum::<u32>(),
+        2
+    );
+
+    svc.core.lock().store.conn.execute_batch(
+        "CREATE TRIGGER reject_replay BEFORE INSERT ON panel_history WHEN NEW.origin=1 BEGIN SELECT RAISE(ABORT,'full'); END;"
+    ).unwrap();
+    assert!(replay(4000, 45).1.is_none());
+    svc.core
+        .lock()
+        .store
+        .conn
+        .execute_batch("DROP TRIGGER reject_replay")
+        .unwrap();
+    assert!(replay(4000, 45).1.is_some());
+
+    svc.core
+        .lock()
+        .connections
+        .get_mut(DEVICE)
+        .unwrap()
+        .last_telemetry = Some(Instant::now() - Duration::from_secs(5));
+    assert!(replay(5000, 45).1.is_none());
+    assert!(!svc.snapshot(DEVICE).unwrap().online);
+}
+
+#[test]
+fn replay_wrap_dedup_and_legacy_db_migration_preserve_time_order_and_gaps() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path().join("v1.sqlite");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch("CREATE TABLE panel_history(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,device TEXT NOT NULL,received_at INTEGER NOT NULL,body TEXT NOT NULL);").unwrap();
+    let past = Utc::now() - TimeDelta::seconds(130);
+    let old = historical_sample(42, 76, 3, 2000u32.wrapping_sub(130000), 78);
+    conn.execute(
+        "INSERT INTO panel_history(device,received_at,body) VALUES (?1,?2,?3)",
+        rusqlite::params![
+            DEVICE,
+            past.timestamp_millis(),
+            serde_json::to_string(&old).unwrap()
+        ],
+    )
+    .unwrap();
+    drop(conn);
+    let svc = PanelService::open(Some(&db)).unwrap();
+    svc.connected(CLIENT, 1);
+    assert!(ingest_stored(&svc, 1, PanelTopic::Telemetry, 2000, 88)
+        .1
+        .is_some());
+    let duplicate = ingest_stored(
+        &svc,
+        1,
+        PanelTopic::History,
+        old.sample.unwrap().tick_ms,
+        78,
+    );
+    assert!(duplicate.0.is_empty() && duplicate.1.is_some());
+    for age in [5000, 90000, 65000, 1000] {
+        let tick = 2000u32.wrapping_sub(age);
+        let result = ingest_stored(&svc, 1, PanelTopic::History, tick, 58);
+        assert!(result.1.is_some());
+    }
+    let mut query = PageQuery {
+        limit: Some(2),
+        before: None,
+    };
+    let mut rows = Vec::new();
+    loop {
+        let page = svc.history(DEVICE, &query).unwrap();
+        rows.extend(page.items);
+        query.before = page.next_before;
+        if query.before.is_none() {
+            break;
+        }
+        assert!(rows.len() <= 7);
+    }
+    assert_eq!(rows.len(), 7);
+    assert_eq!(rows.iter().filter(|p| p.transport_gap).count(), 1);
+    assert_eq!(rows.iter().filter(|p| p.backfilled).count(), 4);
+    assert_eq!(rows.last().unwrap().id, 1);
+    assert!(rows.windows(2).all(|w| w[0].sampled_at >= w[1].sampled_at));
+    let mut minute_query = PageQuery {
+        limit: Some(1),
+        before: None,
+    };
+    let mut minutes = Vec::new();
+    loop {
+        let page = svc.minute_history(DEVICE, &minute_query).unwrap();
+        minutes.extend(page.items);
+        minute_query.before = page.next_before;
+        if minute_query.before.is_none() {
+            break;
+        }
+        assert!(minutes.len() < 5);
+    }
+    assert!(minutes
+        .windows(2)
+        .all(|w| w[0].bucket_start > w[1].bucket_start));
+    assert_eq!(minutes.iter().map(|p| p.sample_count).sum::<u32>(), 5);
+    drop(svc);
+    let again = PanelService::open(Some(&db)).unwrap();
+    assert!(again.snapshot(DEVICE).unwrap().stale);
+    assert_eq!(
+        again
+            .history(DEVICE, &Default::default())
+            .unwrap()
+            .items
+            .len(),
+        8
+    );
+    assert_eq!(
+        again.snapshot(DEVICE).unwrap().sample.unwrap().brightness,
+        88
+    );
+}
+#[test]
+fn time_anchor_uses_adjacent_committed_samples_even_if_ingestion_is_delayed() {
+    let mut store = Store::open(None).unwrap();
+    let start = DateTime::from_timestamp_millis(1_800_000_050_000).unwrap();
+    let sample = |tick| historical_sample(42, 76, 3, tick, 42);
+    // Independent device clocks: 10 seconds on the panel span 20 seconds
+    // on the host. More reports arrive before the first backfill write.
+    for (tick, seconds) in [(1000, 0), (11000, 20), (12000, 22), (13000, 24)] {
+        store
+            .save_telemetry(&sample(tick), start + TimeDelta::seconds(seconds), true)
+            .unwrap();
+    }
+    for tick in [9000, 4000, 6000] {
+        store
+            .save_replay(&sample(tick), start, start + TimeDelta::seconds(25))
+            .unwrap();
+    }
+    let h = store.history(DEVICE, &Default::default()).unwrap().items;
+    let times: Vec<_> = h
+        .iter()
+        .map(|p| (p.sampled_at - start).num_seconds())
+        .collect();
+    assert_eq!(times, [24, 22, 20, 16, 10, 6, 0]);
+    let m = store
+        .minute_history(DEVICE, &Default::default())
+        .unwrap()
+        .items;
+    assert_eq!(m.len(), 2);
+    assert_eq!((m[0].sample_count, m[1].sample_count), (5, 2));
 }

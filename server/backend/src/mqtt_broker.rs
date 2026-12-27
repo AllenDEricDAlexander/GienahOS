@@ -497,9 +497,27 @@ impl EmbeddedMqttBroker {
                 if let Some((device, kind)) = panel_topic(&p.topic, &p.payload) {
                     if !p.retain {
                         self.mark_capability(conn_id, client_id, device, ControlMode::Paired);
-                        self.state.notify_panel(
-                            self.state.panel.ingest(device, kind, conn_id, &p.payload),
-                        );
+                        let (changes, receipt) = self
+                            .state
+                            .panel
+                            .ingest_with_receipt(device, kind, conn_id, &p.payload);
+                        self.state.notify_panel(changes);
+                        if let Some(payload) = receipt {
+                            let topic = format!("iot/devices/{device}/commands");
+                            if let Some(session) = self.sessions.read().get(&conn_id).filter(|s| {
+                                s.subscriptions.iter().any(|(filter, _)| *filter == topic)
+                            }) {
+                                // A full queue can drop a receipt. The reader will
+                                // retry the same sample, without reapplying a command.
+                                let _ = session.tx.try_send(MqttPacket::Publish(PublishPacket {
+                                    topic,
+                                    payload,
+                                    pkid: None,
+                                    qos: 0,
+                                    retain: false,
+                                }));
+                            }
+                        }
                     }
                 } else {
                     self.observe_status(conn_id, client_id, &p.topic, &p.payload);

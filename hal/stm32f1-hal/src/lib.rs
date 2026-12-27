@@ -34,8 +34,6 @@ pub mod ws2812;
 mod adc3_light;
 mod clock;
 #[cfg(all(feature = "high", target_arch = "arm", not(feature = "qemu")))]
-pub mod dma2;
-#[cfg(all(feature = "high", target_arch = "arm", not(feature = "qemu")))]
 pub use adc3_light::Stm32Adc3Light;
 #[cfg(any(test, all(target_arch = "arm", not(feature = "qemu"))))]
 mod iwdg;

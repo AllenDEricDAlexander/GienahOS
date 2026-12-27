@@ -113,16 +113,9 @@ impl<const N: usize> Receiver<N> {
 }
 
 #[cfg(all(target_arch = "arm", not(feature = "qemu")))]
-#[cfg_attr(feature = "panel-timer", path = "panel_uart/timer.rs")]
 mod hardware;
-
 #[cfg(all(target_arch = "arm", feature = "qemu"))]
 mod simulated;
-#[cfg(any(
-    test,
-    all(feature = "panel-timer", target_arch = "arm", not(feature = "qemu"))
-))]
-mod waveform;
 
 #[cfg(all(target_arch = "arm", not(feature = "qemu")))]
 pub use hardware::PanelUart;

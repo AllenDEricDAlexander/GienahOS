@@ -133,6 +133,9 @@ impl fmt::Write for ConsoleWriter {
     }
 }
 
+// Keep the dispatcher out of the RX loop's stack frame. With LTO the
+// LX106 backend otherwise runs out of spill slots in shell_task_main.
+#[cfg_attr(target_arch = "xtensa", inline(never))]
 pub fn execute_line(line: &str) {
     let mut out = ConsoleWriter;
     execute_line_to(line, &mut out);

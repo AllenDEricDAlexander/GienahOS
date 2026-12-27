@@ -30,7 +30,7 @@ unsafe impl Sync for RawMutex {}
 enum LockPoll {
     Acquired,
     Failed(KernelError),
-    Blocked,
+    Blocked(TaskId),
 }
 
 impl RawMutex {
@@ -125,7 +125,7 @@ impl RawMutex {
                                     Some(owner),
                                     rem,
                                 ) {
-                                    Ok(_) => LockPoll::Blocked,
+                                    Ok(id) => LockPoll::Blocked(id),
                                     Err(e) => LockPoll::Failed(e),
                                 }
                             }
@@ -138,8 +138,9 @@ impl RawMutex {
             match poll {
                 LockPoll::Acquired => return Ok(()),
                 LockPoll::Failed(e) => return Err(e),
-                LockPoll::Blocked => {
+                LockPoll::Blocked(id) => {
                     port::yield_cpu();
+                    port::with_critical_section(|| unsafe { scheduler::wait_result_locked(id) })?;
                     // The kernel removed the wait and donation before
                     // scheduling this task; it can now retry acquisition.
                 }

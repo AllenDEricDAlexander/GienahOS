@@ -90,7 +90,8 @@ impl CountingSemaphore {
                     port::yield_cpu();
                     port::with_critical_section(|| unsafe {
                         (*self.inner.get()).waiters.remove(cur);
-                    });
+                        scheduler::wait_result_locked(cur)
+                    })?;
                 }
             }
         }

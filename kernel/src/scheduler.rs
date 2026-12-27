@@ -77,6 +77,10 @@ struct SchedulerState {
     peak_stack_bytes: usize,
     reaped_tasks: u32,
     terminated: u32,
+    // Only these tasks need deadline checks on each tick. Remember which
+    // waits actually expired, even if a producer runs before redispatch.
+    timed: u32,
+    expired: u32,
 }
 
 impl SchedulerState {
@@ -103,6 +107,8 @@ impl SchedulerState {
             peak_stack_bytes: 0,
             reaped_tasks: 0,
             terminated: 0,
+            timed: 0,
+            expired: 0,
         }
     }
 
@@ -194,6 +200,7 @@ impl SchedulerState {
     /// Remove a wait relation when a task leaves Blocked; returns whether
     /// the priority-inheritance graph changed.
     fn clear_wait(&mut self, slot: usize) -> bool {
+        self.timed &= !(1 << slot);
         self.tcbs[slot].wait_queue = 0;
         if self.tcbs[slot].wait_owner.take().is_some() {
             self.mutex_waiters.remove(slot as u8);
@@ -706,19 +713,11 @@ pub fn delay_ticks(ticks: u32) {
         yield_now();
         return;
     }
-    let mut remaining = ticks;
-    while remaining > 0 {
-        // The wrap-safe deadline comparison supports at most half the
-        // counter's range. Long waits are split into legal deadlines.
-        let chunk = remaining.min(i32::MAX as u32);
-        let blocked = port::with_critical_section(|| unsafe {
-            block_current_on_locked(0, None, Some(chunk)).is_ok()
-        });
-        if !blocked {
-            return;
-        }
+    let blocked = port::with_critical_section(|| unsafe {
+        block_current_on_locked(0, None, Some(ticks)).is_ok()
+    });
+    if blocked {
         port::yield_cpu();
-        remaining -= chunk;
     }
 }
 
@@ -738,27 +737,16 @@ pub fn delay_until(last_wake_tick: &mut u32, period_ticks: u32) {
     let previous = *last_wake_tick;
     let target = previous.wrapping_add(period_ticks);
     *last_wake_tick = target;
-    if period_ticks > i32::MAX as u32 {
-        // For long periods, compare elapsed time from the caller's previous
-        // wake, not signed distance to a target beyond half the tick range.
-        delay_ticks(period_ticks.saturating_sub(tick_count().wrapping_sub(previous)));
-        return;
-    }
-
     let blocked = port::with_critical_section(|| unsafe {
-        let s = state_mut();
-        if tick_reached(s.tick_count, target) {
-            return false;
-        }
-        let Ok(id) = s.blocking_task() else {
-            return false;
+        let now = state_mut().tick_count;
+        let remaining = if period_ticks > i32::MAX as u32 {
+            period_ticks.saturating_sub(now.wrapping_sub(previous))
+        } else if tick_reached(now, target) {
+            0
+        } else {
+            target.wrapping_sub(now)
         };
-        s.clear_wait(id.slot_index());
-        s.tcbs[id.slot_index()].state = TaskState::Blocked {
-            wake_tick: Some(target),
-        };
-        port::request_yield();
-        true
+        remaining > 0 && block_current_on_locked(0, None, Some(remaining)).is_ok()
     });
     if blocked {
         port::yield_cpu();
@@ -1080,8 +1068,12 @@ pub(crate) unsafe fn block_current_on_locked(
             next = s.tcbs[slot].wait_owner;
         }
     }
-    let wake_tick = max_wait_ticks.map(|dt| s.tick_count.wrapping_add(dt.min(i32::MAX as u32)));
+    let wake_tick = max_wait_ticks.map(|dt| s.tick_count.wrapping_add(dt));
     let slot = cur.slot_index();
+    s.expired &= !(1 << slot);
+    if wake_tick.is_some() {
+        s.timed |= 1 << slot;
+    }
     s.tcbs[slot].wait_queue = queue;
     s.tcbs[slot].wait_owner = owner;
     s.tcbs[slot].state = TaskState::Blocked { wake_tick };
@@ -1091,6 +1083,22 @@ pub(crate) unsafe fn block_current_on_locked(
     }
     port::request_yield();
     Ok(cur)
+}
+
+/// A timeout wins over a later arrival while a ready task awaits dispatch.
+/// Re-checking the clock alone would also reject a timely notification.
+///
+/// # Safety
+/// The caller must hold the scheduler critical section and pass the task
+/// that just resumed from its blocking call, before it can start another.
+pub(crate) unsafe fn wait_result_locked(id: TaskId) -> Result<(), KernelError> {
+    let s = state_mut();
+    let slot = s.resolve_id(id)?;
+    if s.expired & (1 << slot) != 0 {
+        Err(KernelError::Timeout)
+    } else {
+        Ok(())
+    }
 }
 
 /// Unblock a waiting task inside an already-entered critical section.
@@ -1324,13 +1332,19 @@ fn on_tick_isr_inner() -> bool {
 
         // Wake tasks whose delay or timed-wait deadline expired.
         let mut donation_removed = false;
-        for slot in 1..MAX_TASKS {
+        let mut timed = s.timed;
+        while timed != 0 {
+            let slot = timed.trailing_zeros() as usize;
+            timed &= timed - 1;
             if let TaskState::Blocked {
                 wake_tick: Some(wake),
             } = s.tcbs[slot].state
             {
-                if tick_reached(now, wake) {
+                // The native clock advances one tick at a time. Match the
+                // tick crossed, supporting the full u32 delay range.
+                if wake == now {
                     donation_removed |= s.clear_wait(slot);
+                    s.expired |= 1 << slot;
                     s.enqueue_ready(slot as u8);
                 }
             }

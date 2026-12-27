@@ -73,7 +73,7 @@ unsafe impl<T: Send, const N: usize> Sync for Queue<T, N> {}
 
 enum SendPoll<T> {
     Sent { preempt: bool },
-    Full(T, Result<(), KernelError>),
+    Full(T, KernelError),
     Blocked(TaskId, T),
 }
 
@@ -155,16 +155,14 @@ impl<T, const N: usize> Queue<T, N> {
                     Err(returned_item) => {
                         let now = scheduler::tick_count();
                         match remaining_wait_ticks(timeout, start_tick, now) {
-                            Err(error) => SendPoll::Full(returned_item, Err(error)),
+                            Err(error) => SendPoll::Full(returned_item, error),
                             Ok(rem) if blocking_allowed => {
                                 match q.tx_waiters.block_current_locked(rem) {
                                     Ok(cur) => SendPoll::Blocked(cur, returned_item),
-                                    Err(err) => SendPoll::Full(returned_item, Err(err)),
+                                    Err(err) => SendPoll::Full(returned_item, err),
                                 }
                             }
-                            Ok(_) => {
-                                SendPoll::Full(returned_item, Err(KernelError::NotInTaskContext))
-                            }
+                            Ok(_) => SendPoll::Full(returned_item, KernelError::NotInTaskContext),
                         }
                     }
                 }
@@ -177,14 +175,16 @@ impl<T, const N: usize> Queue<T, N> {
                     }
                     return Ok(());
                 }
-                SendPoll::Full(ret, Err(e)) => return Err((ret, e)),
-                SendPoll::Full(_, Ok(())) => unreachable!(),
+                SendPoll::Full(ret, e) => return Err((ret, e)),
                 SendPoll::Blocked(cur, returned_item) => {
                     item = returned_item;
                     port::yield_cpu();
-                    port::with_critical_section(|| unsafe {
+                    if let Err(e) = port::with_critical_section(|| unsafe {
                         (*self.inner.get()).tx_waiters.remove(cur);
-                    });
+                        scheduler::wait_result_locked(cur)
+                    }) {
+                        return Err((item, e));
+                    }
                 }
             }
         }
@@ -248,7 +248,8 @@ impl<T, const N: usize> Queue<T, N> {
                     port::yield_cpu();
                     port::with_critical_section(|| unsafe {
                         (*self.inner.get()).rx_waiters.remove(cur);
-                    });
+                        scheduler::wait_result_locked(cur)
+                    })?;
                 }
             }
         }

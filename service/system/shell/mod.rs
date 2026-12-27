@@ -198,6 +198,40 @@ fn parse_u32(s: &str) -> Option<u32> {
     }
 }
 
+// LX106 cannot load bytes directly from mapped instruction Flash. Keep
+// static help and usage lines there and copy only the line being printed.
+// Write each complete line in one call so telemetry cannot split it.
+#[cfg(any(target_arch = "xtensa", test))]
+const LINE_BYTES: usize = 96;
+
+#[cfg(any(target_arch = "xtensa", test))]
+fn write_flash_line(out: &mut dyn Write, words: &'static [u32], byte_len: usize) {
+    let asset = gienah_os_core::memory::flash::FlashAsset { words, byte_len };
+    let mut buf = [0; LINE_BYTES];
+    let len = asset.read_chunk(0, &mut buf);
+    if let Ok(line) = core::str::from_utf8(&buf[..len]) {
+        let _ = out.write_str(line);
+    }
+}
+
+macro_rules! static_line {
+    ($out:expr, $line:literal $(,)?) => {{
+        #[cfg(any(target_arch = "xtensa", test))]
+        {
+            const BYTES: &[u8] = concat!($line, "\n").as_bytes();
+            const _: () = assert!(BYTES.len() <= LINE_BYTES);
+            #[cfg_attr(target_arch = "xtensa", link_section = ".irom0.text")]
+            static WORDS: [u32; BYTES.len().div_ceil(4)] =
+                gienah_os_core::memory::flash::pack_words(BYTES);
+            write_flash_line($out, &WORDS, BYTES.len());
+        }
+        #[cfg(not(any(target_arch = "xtensa", test)))]
+        {
+            let _ = $out.write_str(concat!($line, "\n"));
+        }
+    }};
+}
+
 fn report_hal_err(subsys: &str, err: HalError, out: &mut dyn Write) {
     match err {
         HalError::NotAttached => {
@@ -238,52 +272,52 @@ fn report_hal_err(subsys: &str, err: HalError, out: &mut dyn Write) {
 }
 
 fn cmd_help(_: &str, out: &mut dyn Write) {
-    let _ = writeln!(out, "GienahOS Shell Commands:");
-    let _ = writeln!(
+    static_line!(out, "GienahOS Shell Commands:");
+    static_line!(
         out,
         "  help                       - Show available commands"
     );
-    let _ = writeln!(
+    static_line!(
         out,
         "  ps                         - List active tasks & stack watermarks"
     );
-    let _ = writeln!(
+    static_line!(
         out,
         "  free                       - Show RTOS heap memory usage"
     );
-    let _ = writeln!(
+    static_line!(
         out,
         "  uptime                     - Show OS ticks & context switches"
     );
-    let _ = writeln!(
+    static_line!(
         out,
         "  dev [list|scan|detach X]   - Inspect / hot-plug scan registered devices"
     );
-    let _ = writeln!(
+    static_line!(
         out,
         "  gpio <mode|set|tog|get> .. - Control onboard GPIO pins"
     );
-    let _ = writeln!(
+    static_line!(
         out,
         "  pwm <set|off|get> ..       - Control PWM (duty 0..1000 permille)"
     );
-    let _ = writeln!(
+    static_line!(
         out,
         "  adc [ch]                   - Sample analog raw & mV on ADC channel"
     );
-    let _ = writeln!(
+    static_line!(
         out,
         "  i2c scan [bus]             - Probe I2C bus (0x08..0x77) for devices"
     );
-    let _ = writeln!(
+    static_line!(
         out,
         "  disp <clear|text row msg>  - Control pluggable display (e.g. SSD1306)"
     );
-    let _ = writeln!(
+    static_line!(
         out,
         "  wifi <status|connect|disc> - Control pluggable Wi-Fi module"
     );
-    let _ = writeln!(
+    static_line!(
         out,
         "  ble <status|adv|send>      - Control pluggable Bluetooth/BLE module"
     );
@@ -298,11 +332,11 @@ fn cmd_help(_: &str, out: &mut dyn Write) {
 }
 
 fn cmd_ps(_: &str, out: &mut dyn Write) {
-    let _ = writeln!(
+    static_line!(
         out,
         "SLOT  NAME          STATE      PRIO(B/E)  TICKS     STACK(FREE/SIZE)"
     );
-    let _ = writeln!(
+    static_line!(
         out,
         "----  ------------  ---------  ---------  --------  ----------------"
     );
@@ -387,8 +421,8 @@ fn cmd_dev(args: &str, out: &mut dyn Write) {
     let (sub, rest) = split_first_word(args);
     match sub {
         "" | "list" => {
-            let _ = writeln!(out, "SLOT    CLASS     STATE       DRIVER");
-            let _ = writeln!(out, "------  --------  ----------  --------------------");
+            static_line!(out, "SLOT    CLASS     STATE       DRIVER");
+            static_line!(out, "------  --------  ----------  --------------------");
             for idx in 0..device::DEVICE_SLOT_COUNT {
                 if let Some(d) = device::device_by_index(idx) {
                     let _ = writeln!(
@@ -403,7 +437,7 @@ fn cmd_dev(args: &str, out: &mut dyn Write) {
             }
         }
         "scan" => {
-            let _ = writeln!(out, "Probing registered expansion devices:");
+            static_line!(out, "Probing registered expansion devices:");
             for idx in 0..device::DEVICE_SLOT_COUNT {
                 if let Some(d) = device::device_by_index(idx) {
                     if matches!(
@@ -422,7 +456,7 @@ fn cmd_dev(args: &str, out: &mut dyn Write) {
                     }
                 }
             }
-            let _ = writeln!(out, "Hot-plug scan complete");
+            static_line!(out, "Hot-plug scan complete");
         }
         "detach" => {
             let name = match rest {
@@ -440,7 +474,7 @@ fn cmd_dev(args: &str, out: &mut dyn Write) {
         }
 
         _ => {
-            let _ = writeln!(out, "Usage: dev [list | scan | detach <device-name>]");
+            static_line!(out, "Usage: dev [list | scan | detach <device-name>]");
         }
     }
 }
@@ -449,10 +483,7 @@ fn cmd_gpio(args: &str, out: &mut dyn Write) {
     let (sub, rest) = split_first_word(args);
     let (pin_s, arg2) = split_first_word(rest);
     let Some(pin_u32) = parse_u32(pin_s) else {
-        let _ = writeln!(
-            out,
-            "Usage: gpio mode <pin> <in|up|out|od> | gpio set <pin> <0|1> | gpio tog <pin> | gpio get <pin>"
-        );
+        static_line!(out, "Usage: gpio mode <pin> <in|up|out|od> | gpio set <pin> <0|1> | gpio tog <pin> | gpio get <pin>");
         return;
     };
     let Ok(pin) = u8::try_from(pin_u32) else {
@@ -468,7 +499,7 @@ fn cmd_gpio(args: &str, out: &mut dyn Write) {
                 "out" => PinMode::OutputPushPull,
                 "od" => PinMode::OutputOpenDrain,
                 _ => {
-                    let _ = writeln!(out, "Mode must be one of: in, up, out, od");
+                    static_line!(out, "Mode must be one of: in, up, out, od");
                     return;
                 }
             };
@@ -481,11 +512,11 @@ fn cmd_gpio(args: &str, out: &mut dyn Write) {
         }
         "set" => {
             let Some(val) = parse_u32(arg2) else {
-                let _ = writeln!(out, "Usage: gpio set <pin> <0|1>");
+                static_line!(out, "Usage: gpio set <pin> <0|1>");
                 return;
             };
             if val > 1 {
-                let _ = writeln!(out, "Usage: gpio set <pin> <0|1>");
+                static_line!(out, "Usage: gpio set <pin> <0|1>");
                 return;
             }
             let high = val != 0;
@@ -509,10 +540,7 @@ fn cmd_gpio(args: &str, out: &mut dyn Write) {
             Err(e) => report_hal_err("gpio0", e, out),
         },
         _ => {
-            let _ = writeln!(
-                out,
-                "Usage: gpio mode <pin> <in|up|out|od> | gpio set <pin> <0|1> | gpio tog <pin> | gpio get <pin>"
-            );
+            static_line!(out, "Usage: gpio mode <pin> <in|up|out|od> | gpio set <pin> <0|1> | gpio tog <pin> | gpio get <pin>");
         }
     }
 }
@@ -521,7 +549,7 @@ fn cmd_pwm(args: &str, out: &mut dyn Write) {
     let (sub, rest) = split_first_word(args);
     let (ch_s, tail) = split_first_word(rest);
     let Some(ch_u32) = parse_u32(ch_s) else {
-        let _ = writeln!(
+        static_line!(
             out,
             "Usage: pwm set <ch> <freq_hz> <duty_0_1000> | pwm off <ch> | pwm get <ch>"
         );
@@ -536,7 +564,7 @@ fn cmd_pwm(args: &str, out: &mut dyn Write) {
         "set" => {
             let (f_s, d_s) = split_first_word(tail);
             let (Some(freq), Some(duty)) = (parse_u32(f_s), parse_u32(d_s)) else {
-                let _ = writeln!(out, "Usage: pwm set <ch> <freq_hz> <duty_0_1000>");
+                static_line!(out, "Usage: pwm set <ch> <freq_hz> <duty_0_1000>");
                 return;
             };
             if duty > 1_000 || freq == 0 {
@@ -582,7 +610,7 @@ fn cmd_pwm(args: &str, out: &mut dyn Write) {
             Err(e) => report_hal_err("pwm0", e, out),
         },
         _ => {
-            let _ = writeln!(
+            static_line!(
                 out,
                 "Usage: pwm set <ch> <freq_hz> <duty_0_1000> | pwm off <ch> | pwm get <ch>"
             );
@@ -598,7 +626,7 @@ fn cmd_adc(args: &str, out: &mut dyn Write) {
         match parse_u32(w) {
             Some(v) if v <= u8::MAX as u32 => v as u8,
             _ => {
-                let _ = writeln!(out, "Usage: adc [channel]");
+                static_line!(out, "Usage: adc [channel]");
                 return;
             }
         }
@@ -619,7 +647,7 @@ fn cmd_adc(args: &str, out: &mut dyn Write) {
 fn cmd_i2c(args: &str, out: &mut dyn Write) {
     let (sub, name) = split_first_word(args);
     if sub != "scan" && !sub.is_empty() {
-        let _ = writeln!(out, "Usage: i2c scan [bus]");
+        static_line!(out, "Usage: i2c scan [bus]");
         return;
     }
     let name = if name.is_empty() { "i2c0" } else { name };
@@ -646,7 +674,7 @@ fn cmd_i2c(args: &str, out: &mut dyn Write) {
     match res {
         Ok(()) => {
             if n == 0 {
-                let _ = writeln!(out, "I2C scan (0x08..0x77): no devices responded");
+                static_line!(out, "I2C scan (0x08..0x77): no devices responded");
             } else {
                 let _ = write!(out, "I2C scan found {} device(s):", total);
                 for &a in &found[..n] {
@@ -674,7 +702,7 @@ fn cmd_disp(args: &str, out: &mut dyn Write) {
         "text" => {
             let (row_s, msg) = split_first_word(rest);
             let Some(row) = parse_u32(row_s).filter(|&row| row < 8) else {
-                let _ = writeln!(out, "Usage: disp text <row_0_7> <message>");
+                static_line!(out, "Usage: disp text <row_0_7> <message>");
                 return;
             };
             match device::with_display(|d| d.write_text(0, row as u8, msg)) {
@@ -685,7 +713,7 @@ fn cmd_disp(args: &str, out: &mut dyn Write) {
             }
         }
         _ => {
-            let _ = writeln!(out, "Usage: disp clear | disp text <row_0_7> <message>");
+            static_line!(out, "Usage: disp clear | disp text <row_0_7> <message>");
         }
     }
 }
@@ -709,7 +737,7 @@ fn cmd_wifi(args: &str, out: &mut dyn Write) {
         "connect" => {
             let (ssid, pwd) = split_first_word(rest);
             if ssid.is_empty() {
-                let _ = writeln!(out, "Usage: wifi connect <ssid> <password>");
+                static_line!(out, "Usage: wifi connect <ssid> <password>");
                 return;
             }
             match device::wifi_connect(ssid, pwd) {
@@ -725,12 +753,12 @@ fn cmd_wifi(args: &str, out: &mut dyn Write) {
         }
         "disc" | "disconnect" => match device::wifi_disconnect() {
             Ok(()) => {
-                let _ = writeln!(out, "Wi-Fi disconnected");
+                static_line!(out, "Wi-Fi disconnected");
             }
             Err(e) => report_hal_err("wifi0", e, out),
         },
         _ => {
-            let _ = writeln!(
+            static_line!(
                 out,
                 "Usage: wifi [status | connect <ssid> <pass> | disconnect]"
             );
@@ -763,7 +791,7 @@ fn cmd_ble(args: &str, out: &mut dyn Write) {
             Err(e) => report_hal_err("ble0", e, out),
         },
         _ => {
-            let _ = writeln!(out, "Usage: ble [status | adv <name> | send <text>]");
+            static_line!(out, "Usage: ble [status | adv <name> | send <text>]");
         }
     }
 }
@@ -953,6 +981,18 @@ pub fn reset_for_test() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_lines_preserve_utf8_newlines_and_the_final_word() {
+        extern crate std;
+        let mut out = std::string::String::new();
+        static_line!(&mut out, "abc");
+        static_line!(&mut out, "运行时间");
+        assert_eq!(out, "abc\n运行时间\n");
+        out.clear();
+        execute_line_to("gpio", &mut out);
+        assert_eq!(out, "Usage: gpio mode <pin> <in|up|out|od> | gpio set <pin> <0|1> | gpio tog <pin> | gpio get <pin>\n");
+    }
 
     #[test]
     fn rx_loss_discards_the_entire_command_and_recovers_after_crlf() {

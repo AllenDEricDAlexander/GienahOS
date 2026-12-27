@@ -14,11 +14,11 @@ pub(crate) fn get(now: u32, path: &str, body: &mut BodyBuffer) -> Result<u16, u1
             let p = &g.policy;
             let snapshot = endpoint.snapshot(now);
             let encoded = match path {
-                "/api/panel" => {
-                    output::encode(body, |out| output::telemetry(out, &snapshot, now, Some(p)))
-                }
+                "/api/panel" => output::encode(body, |out| {
+                    output::telemetry(out, &snapshot, now, Some(p), false)
+                }),
                 "/api/link" => output::encode(body, |out| {
-                    output::metrics(out, &snapshot, now, p.log.drops)
+                    output::metrics(out, &snapshot, now, p.log.drops, endpoint.history_stats())
                 }),
                 _ if path.starts_with("/api/panel/commands/") => {
                     let id = &path["/api/panel/commands/".len()..];

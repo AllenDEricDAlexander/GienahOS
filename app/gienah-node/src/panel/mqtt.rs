@@ -6,10 +6,38 @@ use super::{
 };
 use crate::mqtt::{
     telemetry::PAYLOAD_BYTES,
-    topics::{TOPIC_ACK, TOPIC_LINK_EVENTS, TOPIC_LINK_METRICS, TOPIC_PANEL},
+    topics::{TOPIC_ACK, TOPIC_HISTORY, TOPIC_LINK_EVENTS, TOPIC_LINK_METRICS, TOPIC_PANEL},
 };
 use gienah_hal::HalError;
 use gienah_service::{json::FixedStr, mqtt_client::PacketWriter};
+
+// Single-key, fixed-length server response. Reject trailing fields, signs,
+// oversized numbers and any token not emitted by the paired broker.
+fn receipt(json: &str) -> Option<[u32; 5]> {
+    let mut parts = json
+        .strip_prefix("{\"panelStored\":[")?
+        .strip_suffix("]}")?
+        .split(',');
+    let mut values = [0; 5];
+    for value in &mut values {
+        let item = parts.next()?;
+        if item.len() > 10 || !item.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        *value = item.parse().ok()?;
+    }
+    (parts.next().is_none() && values[4] <= 1).then_some(values)
+}
+
+pub(crate) fn stored(now: u32, json: &str) {
+    if let Some([gateway, panel, session, tick, replay]) = receipt(json) {
+        let _ = GATEWAY.try_with(|g| {
+            if let Some(ep) = g.endpoint.as_mut() {
+                ep.sample_stored(now, gateway, panel, session, tick, replay == 1);
+            }
+        });
+    }
+}
 
 pub(crate) fn receive(now: u32, json: &str, locked: bool, ack: &mut FixedStr<320>) -> bool {
     let Some(cmd) = command::parse(json) else {
@@ -39,6 +67,7 @@ enum Pending {
 pub(crate) struct Publisher {
     last_sample: Option<u32>,
     last_metrics: Option<u32>,
+    last_history: Option<(u32, u32)>,
     pending: Option<Pending>,
 }
 
@@ -47,6 +76,7 @@ impl Publisher {
         Self {
             last_sample: None,
             last_metrics: None,
+            last_history: None,
             pending: None,
         }
     }
@@ -78,7 +108,13 @@ impl Publisher {
                         .map_or(true, |t| now.wrapping_sub(t) >= 1000)
                 {
                     output::encode(buf, |out| {
-                        output::telemetry(out, &ep.snapshot(now), now, None)
+                        output::telemetry(
+                            out,
+                            &ep.snapshot(now),
+                            now,
+                            None,
+                            ep.history_stats().capacity > 0,
+                        )
                     })
                     .map_err(|_| HalError::NoCapacity)?;
                     writer.publish(TOPIC_PANEL, buf.as_bytes(), false)?;
@@ -92,7 +128,13 @@ impl Publisher {
                     .map_or(true, |t| now.wrapping_sub(t) >= 2000)
                 {
                     output::encode(buf, |out| {
-                        output::metrics(out, &ep.snapshot(now), now, p.log.drops)
+                        output::metrics(
+                            out,
+                            &ep.snapshot(now),
+                            now,
+                            p.log.drops,
+                            ep.history_stats(),
+                        )
                     })
                     .map_err(|_| HalError::NoCapacity)?;
                     writer.publish(TOPIC_LINK_METRICS, buf.as_bytes(), false)?;
@@ -102,6 +144,17 @@ impl Publisher {
                         .map_err(|_| HalError::NoCapacity)?;
                     writer.publish(TOPIC_LINK_EVENTS, buf.as_bytes(), false)?;
                     self.pending = Some(Pending::Event(e.id));
+                } else if let Some(sample) = ep.history_sample(now) {
+                    // One unconfirmed measurement, always behind live data and
+                    // commands. TCP completion is not a database receipt.
+                    if self.last_history.map_or(true, |(tick, sent)| {
+                        tick != sample.tick_ms || now.wrapping_sub(sent) >= 1000
+                    }) {
+                        output::encode(buf, |out| output::history(out, p.link.identity, sample))
+                            .map_err(|_| HalError::NoCapacity)?;
+                        writer.publish(TOPIC_HISTORY, buf.as_bytes(), false)?;
+                        self.last_history = Some((sample.tick_ms, now));
+                    }
                 }
                 Ok(())
             })
@@ -129,5 +182,32 @@ impl Publisher {
                     }
                 }
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::receipt;
+
+    #[test]
+    fn only_accept_a_complete_store_receipt() {
+        assert_eq!(
+            receipt(r#"{"panelStored":[1,2,3,4294967295,0]}"#),
+            Some([1, 2, 3, u32::MAX, 0])
+        );
+        assert_eq!(
+            receipt(r#"{"panelStored":[1,2,3,0,1]}"#),
+            Some([1, 2, 3, 0, 1])
+        );
+        for raw in [
+            r#"{"panelStored":[1,2,3,4,2]}"#,
+            r#"{"panelStored":[1,2,3,-4,1]}"#,
+            r#"{"panelStored":[1,2,3,4,1],"commandId":"x"}"#,
+            r#"{"panelStored":[1,2,3,4]}"#,
+            r#"{"panelStored":[1,2,3,4,0,1]}"#,
+            r#"{"panelStored":[1,2,3,4294967296,1]}"#,
+        ] {
+            assert_eq!(receipt(raw), None);
+        }
     }
 }

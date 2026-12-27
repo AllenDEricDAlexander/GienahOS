@@ -6,7 +6,7 @@ use crate::config::DEVICE_ID;
 use core::fmt::{self, Write};
 use gienah_service::{
     json::FixedStr,
-    panel_link::{GatewaySnapshot, Sample},
+    panel_link::{GatewaySnapshot, HistoryStats, Sample},
 };
 
 struct Checked<'a, const N: usize>(&'a mut FixedStr<N>);
@@ -85,6 +85,7 @@ pub(super) fn telemetry(
     s: &GatewaySnapshot,
     now: u32,
     local: Option<&Policy>,
+    store_ack: bool,
 ) -> fmt::Result {
     identity(out, s.into())?;
     write!(
@@ -99,6 +100,9 @@ pub(super) fn telemetry(
         sample(out, data)?;
     } else {
         out.write_str("null")?;
+    }
+    if store_ack && s.sample.is_some() {
+        out.write_str(",\"storeAck\":true")?;
     }
     if let Some(p) = local {
         write!(
@@ -115,11 +119,20 @@ pub(super) fn telemetry(
     out.write_char('}')
 }
 
+#[cfg(feature = "mqtt")]
+pub(super) fn history(out: &mut dyn Write, id: Identity, s: &Sample) -> fmt::Result {
+    identity(out, id)?;
+    out.write_str(",\"sample\":")?;
+    sample(out, s)?;
+    out.write_char('}')
+}
+
 pub(super) fn metrics(
     out: &mut dyn Write,
     s: &GatewaySnapshot,
     now: u32,
     drops: u32,
+    history: HistoryStats,
 ) -> fmt::Result {
     identity(out, s.into())?;
     let t = &s.traffic;
@@ -150,6 +163,8 @@ pub(super) fn metrics(
     number(out, c.ping_rtt_ms.filter(|_| s.sample.is_some()))?;
     out.write_str(",\"rttMaxMs\":")?;
     number(out, s.rtt_max_ms)?;
+    write!(out, ",\"historyCapacity\":{},\"historyPending\":{},\"historyDropped\":{},\"historyReplayed\":{}",
+        history.capacity, history.pending, history.dropped, history.replayed)?;
     write!(out, ",\"logDrops\":{},\"panel\":", drops)?;
     if let Some(p) = s.panel {
         write!(

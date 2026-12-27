@@ -201,12 +201,37 @@ fn max_numeric_values_fit_shared_json_buffers_or_fail_closed() {
     cmd.id.set_str("123456789012345678901234567890123456789");
     p.history.enqueue(1, LinkState::from(&s), cmd).unwrap();
     let mut body = FixedStr::<896>::new();
-    output::encode(&mut body, |out| output::telemetry(out, &s, m, Some(&p))).unwrap();
+    output::encode(&mut body, |out| {
+        output::telemetry(out, &s, m, Some(&p), false)
+    })
+    .unwrap();
     assert!(body.len < 896 && body.as_str().ends_with('}'));
-    output::encode(&mut body, |out| output::metrics(out, &s, m, m)).unwrap();
+    output::encode(&mut body, |out| {
+        output::metrics(
+            out,
+            &s,
+            m,
+            m,
+            gienah_service::panel_link::HistoryStats {
+                capacity: 180,
+                pending: 180,
+                dropped: m,
+                replayed: m,
+            },
+        )
+    })
+    .unwrap();
     assert!(body.len < 896 && body.as_str().ends_with('}'));
+    assert!(body.len <= 768, "metrics need {} bytes", body.len);
     let mut short = FixedStr::<128>::new();
-    assert!(output::encode(&mut short, |out| output::telemetry(out, &s, m, Some(&p))).is_err());
+    assert!(output::encode(&mut short, |out| output::telemetry(
+        out,
+        &s,
+        m,
+        Some(&p),
+        false
+    ))
+    .is_err());
     assert!(short.as_bytes().is_empty());
     #[cfg(feature = "web")]
     {

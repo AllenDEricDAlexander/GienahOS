@@ -28,6 +28,13 @@ pub fn process_mqtt_command(
     }
     let json_s = core::str::from_utf8(payload_bytes).ok()?;
 
+    // A Server commit receipt is neither an actuator command nor an ACK to echo.
+    #[cfg(feature = "panel-link")]
+    if json_s.starts_with("{\"panelStored\":") {
+        crate::panel::mqtt::stored(now_ms, json_s);
+        return None;
+    }
+
     let mut cid_buf = [0u8; 40];
     let mut typ_buf = [0u8; 20];
     let command_id = extract_json_str(json_s, "commandId", &mut cid_buf)?;

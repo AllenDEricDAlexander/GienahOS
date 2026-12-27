@@ -53,6 +53,19 @@ static TASK: SyncCell<Option<LinkTask>> = SyncCell::new(None);
 static HISTORY: SyncCell<SampleHistory> = SyncCell::new(SampleHistory::new());
 static STATUS: Mutex<RefCell<Option<Observation>>> = Mutex::new(RefCell::new(None));
 
+#[cfg(not(feature = "qemu"))]
+const RX_READY: u32 = 1;
+#[cfg(not(feature = "qemu"))]
+static READER: Mutex<core::cell::Cell<Option<gienah_kernel::TaskId>>> =
+    Mutex::new(core::cell::Cell::new(None));
+
+#[cfg(not(feature = "qemu"))]
+pub(in crate::bsp) fn rx_ready() {
+    if let Some(task) = free(|cs| READER.borrow(cs).get()) {
+        let _ = gienah_os::notification::notify_from_isr(task, RX_READY);
+    }
+}
+
 pub(super) fn start(port: PanelUart, boot: u32) -> Result<(), KernelError> {
     let heartbeat = if cfg!(feature = "watchdog") {
         Some(watchdog::subscribe_named("panel_link", 1000)?)
@@ -76,6 +89,8 @@ pub(super) fn start(port: PanelUart, boot: u32) -> Result<(), KernelError> {
 }
 
 fn run(_: *mut ()) {
+    #[cfg(not(feature = "qemu"))]
+    free(|cs| READER.borrow(cs).set(gienah_kernel::current_task_id()));
     let mut published = tick_count().wrapping_sub(50);
     loop {
         let now = tick_count();
@@ -99,7 +114,17 @@ fn run(_: *mut ()) {
                 client.pulse();
             }
         });
+        // LM3S uses a polled PL011. The USART3 ISR signals complete
+        // frames, with a bounded maintenance interval for stale links.
+        #[cfg(feature = "qemu")]
         delay_ms(2);
+        #[cfg(not(feature = "qemu"))]
+        if TASK.try_with(|slot| slot.as_ref().is_some_and(|t| t.port.0.rx_pending())) == Some(true)
+        {
+            delay_ms(1);
+        } else {
+            let _ = gienah_os::notification::wait(RX_READY, gienah_kernel::Timeout::from_ms(20));
+        }
     }
 }
 

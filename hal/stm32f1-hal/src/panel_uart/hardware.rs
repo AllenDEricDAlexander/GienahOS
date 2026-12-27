@@ -64,14 +64,22 @@ impl PanelUart {
 
     /// No OS locks, allocations, blocking operations or logs in the ISR.
     pub fn on_interrupt() {
+        Self::service_interrupt();
+    }
+
+    /// Drain the peripheral and report a frame delimiter or receive error.
+    /// TX and intermediate RX bytes do not need to wake the parser task.
+    pub fn service_interrupt() -> bool {
         free(|cs| {
             let mut queues = QUEUES.borrow(cs).borrow_mut();
+            let mut wake = false;
             // SAFETY: only the owner and its ISR access these registers,
             // serialized by the corresponding critical sections.
             unsafe {
                 let status = reg_read(SR);
                 if status & (RXNE | RX_ERRORS) != 0 {
                     let byte = reg_read(DR) as u8;
+                    wake = byte == 0 || status & RX_ERRORS != 0;
                     if status & RX_ERRORS != 0 {
                         if status & (1 << 3) != 0 {
                             queues.rx.lost(true);
@@ -91,7 +99,12 @@ impl PanelUart {
                     }
                 }
             }
-        });
+            wake
+        })
+    }
+
+    pub fn rx_pending(&self) -> bool {
+        free(|cs| QUEUES.borrow(cs).borrow().rx.bytes.len != 0)
     }
 
     pub fn read(&mut self, dst: &mut [u8]) -> usize {

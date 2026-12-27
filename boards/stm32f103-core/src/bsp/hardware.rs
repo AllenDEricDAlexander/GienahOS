@@ -93,7 +93,9 @@ fn USART1() {
 #[cfg(feature = "panel-link")]
 #[interrupt]
 fn USART3() {
-    gienah_stm32f1_hal::PanelUart::on_interrupt();
+    if gienah_stm32f1_hal::PanelUart::service_interrupt() {
+        super::panel::link::rx_ready();
+    }
 }
 
 // Reserve DR1 and DR2 for the panel boot counter. The RTC driver owns the

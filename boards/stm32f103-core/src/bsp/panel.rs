@@ -2,7 +2,7 @@
 //! These tasks never borrow the display, the SRAM bus or the shell's LED1.
 use super::{platform, FlashStatus, DISPLAY};
 #[cfg(feature = "panel-link")]
-mod link;
+pub(super) mod link;
 use cortex_m::singleton;
 use gienah_os::{prelude::*, shell, watchdog};
 use gienah_panel::{

@@ -523,7 +523,7 @@ fn iot_ab_flash_config_web_auth_mqtt_commands_and_ota() {
     init_iot_state();
 
     // 1. 5 failed logins trigger 60-second 429 lockout
-    let mut resp_body = crate::iot::json::FixedStr::<768>::new();
+    let mut resp_body = crate::iot::json::FixedStr::<896>::new();
     for i in 0..5 {
         let raw =
             b"POST /api/login HTTP/1.1\r\nContent-Length: 27\r\n\r\nusername=admin&password=bad";

@@ -9,7 +9,9 @@ use core::ptr;
 use gienah_hal::{HalError, SocketId};
 use gienah_os_core::{device, kwarn};
 
-use crate::http::{try_parse_http_request, ParsedHttpRequest};
+use crate::http::{
+    try_parse_http_headers, try_parse_http_request, ParsedHttpHeaders, ParsedHttpRequest,
+};
 use crate::json::FixedStr;
 
 const TX_CHUNK: usize = 256;
@@ -21,7 +23,7 @@ const HANDLER_TIMEOUT_MS: u32 = 15_000;
 const BIND_RETRY_MS: u32 = 1_000;
 
 pub type HeaderBuffer = FixedStr<768>;
-pub type BodyBuffer = FixedStr<768>;
+pub type BodyBuffer = FixedStr<896>;
 
 /// An immutable word-aligned byte stream, suitable for Flash-XIP data.
 /// The final word may contain padding after byte_len.
@@ -88,6 +90,14 @@ pub enum RequestProgress {
     Ready(ResponseBody),
 }
 
+/// Disposition returned after inspecting complete HTTP headers for a route
+/// that may consume an arbitrarily large binary payload stream (e.g. OTA upload).
+pub enum UploadDecision {
+    NotStreaming,
+    Respond(ResponseBody),
+    AcceptStream,
+}
+
 pub trait RequestHandler {
     fn poll_request(
         &mut self,
@@ -96,6 +106,38 @@ pub trait RequestHandler {
         header: &mut HeaderBuffer,
         body: &mut BodyBuffer,
     ) -> Result<RequestProgress, HalError>;
+
+    fn begin_upload(
+        &mut self,
+        _headers: &ParsedHttpHeaders<'_>,
+        _initial_body: &[u8],
+        _now: u32,
+        _header: &mut HeaderBuffer,
+        _body: &mut BodyBuffer,
+    ) -> Result<UploadDecision, HalError> {
+        Ok(UploadDecision::NotStreaming)
+    }
+
+    fn write_upload(
+        &mut self,
+        _chunk: &[u8],
+        _now: u32,
+        _header: &mut HeaderBuffer,
+        _body: &mut BodyBuffer,
+    ) -> Result<Option<ResponseBody>, HalError> {
+        Err(HalError::Unsupported)
+    }
+
+    fn finish_upload(
+        &mut self,
+        _now: u32,
+        _header: &mut HeaderBuffer,
+        _body: &mut BodyBuffer,
+    ) -> Result<ResponseBody, HalError> {
+        Err(HalError::Unsupported)
+    }
+
+    fn abort_upload(&mut self) {}
 
     /// Discard pending route state. Called on timeout/disconnect/rebind
     /// and once a complete response has been handed to the transport.
@@ -264,6 +306,8 @@ pub struct HttpServer {
     sock: Option<SocketId>,
     rx_len: usize,
     since_ms: u32,
+    last_rx_ms: u32,
+    upload_remaining: Option<usize>,
     handler_pending: bool,
     response: Option<ResponseTx>,
 }
@@ -279,6 +323,8 @@ impl HttpServer {
             sock: None,
             rx_len: 0,
             since_ms: 0,
+            last_rx_ms: 0,
+            upload_remaining: None,
             handler_pending: false,
             response: None,
         }
@@ -297,6 +343,9 @@ impl HttpServer {
     }
 
     fn close_client(&mut self, buf: &mut HttpBuffers, handler: &mut impl RequestHandler) {
+        if self.upload_remaining.take().is_some() {
+            handler.abort_upload();
+        }
         if let Some(sock) = self.sock.take() {
             let _ = device::with_net(|net| net.tcp_close(sock));
         }
@@ -305,6 +354,29 @@ impl HttpServer {
         self.handler_pending = false;
         buf.clear();
         handler.reset();
+    }
+
+    fn commit_response(
+        &mut self,
+        sock: SocketId,
+        body: ResponseBody,
+        now: u32,
+        buf: &mut HttpBuffers,
+        handler: &mut impl RequestHandler,
+    ) {
+        let response = ResponseTx::new(body, now, buf);
+        self.rx_len = 0;
+        self.upload_remaining = None;
+        self.handler_pending = false;
+        buf.rx.fill(0);
+        handler.reset();
+        match response {
+            Ok(tx) => {
+                self.response = Some(tx);
+                self.poll_response(sock, now, buf, handler);
+            }
+            Err(_) => self.close_client(buf, handler),
+        }
     }
 
     pub fn poll(
@@ -341,6 +413,8 @@ impl HttpServer {
                     self.sock = Some(sock);
                     self.rx_len = 0;
                     self.since_ms = now;
+                    self.last_rx_ms = now;
+                    self.upload_remaining = None;
                 }
                 Ok(None) => {}
                 Err(_) => {
@@ -357,6 +431,48 @@ impl HttpServer {
             return;
         }
 
+        if let Some(rem) = self.upload_remaining {
+            if rem == 0 {
+                match handler.finish_upload(now, &mut buf.hdr, &mut buf.body) {
+                    Ok(body) => self.commit_response(sock, body, now, buf, handler),
+                    Err(_) => self.close_client(buf, handler),
+                }
+                return;
+            }
+            let limit = rem.min(512).min(buf.rx.len());
+            let read = match device::with_net(|net| net.tcp_recv(sock, &mut buf.rx[..limit])) {
+                Ok(n) if n <= limit => n,
+                Err(HalError::Busy) => 0,
+                _ => {
+                    self.close_client(buf, handler);
+                    return;
+                }
+            };
+            if read > 0 {
+                self.last_rx_ms = now;
+                let next_rem = rem - read;
+                self.upload_remaining = Some(next_rem);
+                match handler.write_upload(&buf.rx[..read], now, &mut buf.hdr, &mut buf.body) {
+                    Ok(Some(early_body)) => {
+                        self.commit_response(sock, early_body, now, buf, handler);
+                    }
+                    Ok(None) if next_rem == 0 => {
+                        match handler.finish_upload(now, &mut buf.hdr, &mut buf.body) {
+                            Ok(body) => self.commit_response(sock, body, now, buf, handler),
+                            Err(_) => self.close_client(buf, handler),
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(_) => self.close_client(buf, handler),
+                }
+            } else if now.wrapping_sub(self.last_rx_ms) >= HANDLER_TIMEOUT_MS
+                || !device::with_net(|net| Ok(net.tcp_is_connected(sock))).unwrap_or(false)
+            {
+                self.close_client(buf, handler);
+            }
+            return;
+        }
+
         if self.handler_pending
             && (now.wrapping_sub(self.since_ms) >= HANDLER_TIMEOUT_MS
                 || !device::with_net(|net| Ok(net.tcp_is_connected(sock))).unwrap_or(false))
@@ -366,10 +482,54 @@ impl HttpServer {
         }
         if !self.handler_pending && self.rx_len < buf.rx.len() {
             match device::with_net(|net| net.tcp_recv(sock, &mut buf.rx[self.rx_len..])) {
-                Ok(n) if n <= buf.rx.len() - self.rx_len => self.rx_len += n,
+                Ok(n) if n <= buf.rx.len() - self.rx_len => {
+                    if n > 0 {
+                        self.last_rx_ms = now;
+                    }
+                    self.rx_len += n;
+                }
                 _ => {
                     self.close_client(buf, handler);
                     return;
+                }
+            }
+        }
+
+        if !self.handler_pending {
+            if let Some((headers, body_start)) = try_parse_http_headers(&buf.rx[..self.rx_len]) {
+                let initial_len = self.rx_len.saturating_sub(body_start);
+                let take_initial = initial_len.min(headers.content_length);
+                let initial_end = body_start + take_initial;
+                match handler.begin_upload(
+                    &headers,
+                    &buf.rx[body_start..initial_end],
+                    now,
+                    &mut buf.hdr,
+                    &mut buf.body,
+                ) {
+                    Ok(UploadDecision::NotStreaming) => {}
+                    Ok(UploadDecision::Respond(body)) => {
+                        self.commit_response(sock, body, now, buf, handler);
+                        return;
+                    }
+                    Ok(UploadDecision::AcceptStream) => {
+                        let rem = headers.content_length - take_initial;
+                        if rem == 0 {
+                            match handler.finish_upload(now, &mut buf.hdr, &mut buf.body) {
+                                Ok(body) => self.commit_response(sock, body, now, buf, handler),
+                                Err(_) => self.close_client(buf, handler),
+                            }
+                        } else {
+                            self.upload_remaining = Some(rem);
+                            self.last_rx_ms = now;
+                            self.rx_len = 0;
+                        }
+                        return;
+                    }
+                    Err(_) => {
+                        self.close_client(buf, handler);
+                        return;
+                    }
                 }
             }
         }
@@ -384,19 +544,7 @@ impl HttpServer {
                     }
                 }
                 Ok(RequestProgress::Ready(body)) => {
-                    let response = ResponseTx::new(body, now, buf);
-                    // No transport retry may evaluate the route again.
-                    self.rx_len = 0;
-                    self.handler_pending = false;
-                    buf.rx.fill(0);
-                    handler.reset();
-                    match response {
-                        Ok(tx) => {
-                            self.response = Some(tx);
-                            self.poll_response(sock, now, buf, handler);
-                        }
-                        Err(_) => self.close_client(buf, handler),
-                    }
+                    self.commit_response(sock, body, now, buf, handler);
                 }
                 Err(_) => self.close_client(buf, handler),
             }

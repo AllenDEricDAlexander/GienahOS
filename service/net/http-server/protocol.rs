@@ -9,6 +9,17 @@ pub enum HttpMethod {
     Other,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct ParsedHttpHeaders<'a> {
+    pub method: HttpMethod,
+    pub path: &'a str,
+    pub cookie: &'a str,
+    pub csrf_token: &'a str,
+    pub accepts_gzip: bool,
+    pub content_length: usize,
+    pub md5_hex: Option<[u8; 32]>,
+}
+
 #[derive(Debug)]
 pub struct ParsedHttpRequest<'a> {
     pub method: HttpMethod,
@@ -20,8 +31,9 @@ pub struct ParsedHttpRequest<'a> {
     pub body: &'a str,
 }
 
-/// Check if `raw` contains a complete HTTP/1.1 request (`\r\n\r\n` header terminator + `Content-Length` body bytes).
-pub fn try_parse_http_request(raw: &[u8]) -> Option<ParsedHttpRequest<'_>> {
+/// Parse complete HTTP/1.1 request headers once `\r\n\r\n` has arrived, without
+/// requiring the trailing payload bytes to be buffered or UTF-8 text.
+pub fn try_parse_http_headers(raw: &[u8]) -> Option<(ParsedHttpHeaders<'_>, usize)> {
     let hdr_end = find_subslice(raw, b"\r\n\r\n")?;
     let body_start = hdr_end + 4;
     let hdr_str = core::str::from_utf8(&raw[..hdr_end]).ok()?;
@@ -43,6 +55,7 @@ pub fn try_parse_http_request(raw: &[u8]) -> Option<ParsedHttpRequest<'_>> {
     let mut csrf_token = "";
     let mut accepts_gzip = false;
     let mut content_length = None;
+    let mut md5_hex: Option<[u8; 32]> = None;
 
     for line in lines {
         if let Some((name, val)) = line.split_once(':') {
@@ -62,23 +75,49 @@ pub fn try_parse_http_request(raw: &[u8]) -> Option<ParsedHttpRequest<'_>> {
                     return None;
                 }
                 content_length = Some(len);
+            } else if name.eq_ignore_ascii_case("X-OTA-MD5") || name.eq_ignore_ascii_case("x-MD5") {
+                if val.len() != 32 || !val.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return None;
+                }
+                let mut digest = [0u8; 32];
+                digest.copy_from_slice(val.as_bytes());
+                if md5_hex.is_some_and(|prev| !prev.eq_ignore_ascii_case(&digest)) {
+                    return None;
+                }
+                md5_hex = Some(digest);
             } else if name.eq_ignore_ascii_case("Transfer-Encoding") {
                 return None; // Chunked encodings are not supported by this bounded parser.
             }
         }
     }
 
-    let content_length = content_length.unwrap_or(0);
-    let body_end = body_start.checked_add(content_length)?;
+    Some((
+        ParsedHttpHeaders {
+            method,
+            path,
+            cookie,
+            csrf_token,
+            accepts_gzip,
+            content_length: content_length.unwrap_or(0),
+            md5_hex,
+        },
+        body_start,
+    ))
+}
+
+/// Check if `raw` contains a complete HTTP/1.1 request (`\r\n\r\n` header terminator + `Content-Length` body bytes).
+pub fn try_parse_http_request(raw: &[u8]) -> Option<ParsedHttpRequest<'_>> {
+    let (headers, body_start) = try_parse_http_headers(raw)?;
+    let body_end = body_start.checked_add(headers.content_length)?;
     let body = core::str::from_utf8(raw.get(body_start..body_end)?).ok()?;
 
     Some(ParsedHttpRequest {
-        method,
-        path,
-        cookie,
-        csrf_token,
-        accepts_gzip,
-        content_length,
+        method: headers.method,
+        path: headers.path,
+        cookie: headers.cookie,
+        csrf_token: headers.csrf_token,
+        accepts_gzip: headers.accepts_gzip,
+        content_length: headers.content_length,
         body,
     })
 }

@@ -23,6 +23,9 @@ use crate::task::{
 
 const MIN_STACK_BYTES: usize = 192;
 
+#[cfg(test)]
+mod tests;
+
 /// Fixed-capacity circular FIFO queue of ready task slot indices at a single priority level.
 #[derive(Clone, Copy)]
 struct ReadyRing {
@@ -118,6 +121,7 @@ struct SchedulerState {
     peak_tasks: usize,
     peak_stack_bytes: usize,
     reaped_tasks: u32,
+    terminated: u32,
 }
 
 impl SchedulerState {
@@ -142,6 +146,7 @@ impl SchedulerState {
             peak_tasks: 0,
             peak_stack_bytes: 0,
             reaped_tasks: 0,
+            terminated: 0,
         }
     }
 
@@ -197,12 +202,12 @@ impl SchedulerState {
 
     #[inline]
     fn maybe_request_yield(&mut self) {
-        if !self.running {
+        if !self.running || !self.should_preempt_current() {
             return;
         }
         if self.scheduler_suspended > 0 {
             self.pending_yield_on_resume = true;
-        } else if self.should_preempt_current() {
+        } else {
             port::request_yield();
         }
     }
@@ -348,39 +353,35 @@ pub fn reap_terminated_tasks() -> usize {
     if port::in_interrupt() {
         return 0;
     }
-    let mut reclaimed = 0usize;
-    loop {
-        let to_free = port::with_critical_section(|| unsafe {
+    let mut reclaimed = 0;
+    // Only visit slots pending at entry. Never free the stack that is
+    // still carrying the current CPU context. Another reaper may preempt us.
+    let mut pending = port::with_critical_section(|| unsafe { state_mut().terminated });
+    while pending != 0 {
+        let slot = pending.trailing_zeros() as usize;
+        pending &= pending - 1;
+        let stack = port::with_critical_section(|| unsafe {
             let s = state_mut();
-            let mut found = None;
-            for slot in 1..MAX_TASKS {
-                if s.tcbs[slot].state == TaskState::Terminated && s.current_slot != Some(slot as u8)
-                {
-                    let ptr = if s.tcbs[slot].heap_allocated_stack {
-                        NonNull::new(s.tcbs[slot].stack_bottom)
-                    } else {
-                        None
-                    };
-                    let generation = s.tcbs[slot].generation;
-                    s.tcbs[slot] = TaskControlBlock::empty();
-                    s.tcbs[slot].generation = generation;
-                    s.reaped_tasks = s.reaped_tasks.saturating_add(1);
-                    found = Some(ptr);
-                    break;
-                }
+            if s.tcbs[slot].state != TaskState::Terminated || s.current_slot == Some(slot as u8) {
+                return None;
             }
-            found
+            let tcb = &mut s.tcbs[slot];
+            let ptr = if tcb.heap_allocated_stack {
+                NonNull::new(tcb.stack_bottom)
+            } else {
+                None
+            };
+            *tcb = TaskControlBlock {
+                generation: tcb.generation,
+                ..TaskControlBlock::empty()
+            };
+            s.terminated &= !(1 << slot);
+            s.reaped_tasks = s.reaped_tasks.saturating_add(1);
+            reclaimed += 1;
+            ptr
         });
-
-        match to_free {
-            Some(Some(ptr)) => {
-                unsafe { SYSTEM_HEAP.deallocate(ptr) };
-                reclaimed += 1;
-            }
-            Some(None) => {
-                reclaimed += 1;
-            }
-            None => break,
+        if let Some(ptr) = stack {
+            unsafe { SYSTEM_HEAP.deallocate(ptr) };
         }
     }
     reclaimed
@@ -471,6 +472,34 @@ pub fn spawn_static(
         return Err(KernelError::StackTooSmall);
     }
 
+    reap_terminated_tasks();
+    // SAFETY: the caller transferred the exclusive static stack.
+    unsafe {
+        install_task(
+            name,
+            priority,
+            stack.as_mut_ptr(),
+            stack.len(),
+            false,
+            entry,
+            arg,
+        )
+    }
+}
+
+/// Both stack sources follow the same publish sequence. The caller owns
+/// an exclusive, valid stack until the task becomes visible to the scheduler.
+unsafe fn install_task(
+    name: &'static str,
+    priority: Priority,
+    bottom: *mut u8,
+    size: usize,
+    heap_allocated_stack: bool,
+    entry: fn(*mut ()),
+    arg: *mut (),
+) -> Result<TaskId, KernelError> {
+    // Filling a multi-KiB stack must not mask peripheral interrupts.
+    TaskControlBlock::paint_stack(bottom, size);
     port::with_critical_section(|| unsafe {
         let s = state_mut();
         ensure_idle_task_created(s);
@@ -482,9 +511,6 @@ pub fn spawn_static(
             })
             .ok_or(KernelError::NoFreeSlots)?;
 
-        let bottom = stack.as_mut_ptr();
-        let size = stack.len();
-        TaskControlBlock::paint_stack(bottom, size);
         let sp = port::init_task_stack(
             bottom,
             bottom.add(size),
@@ -497,7 +523,7 @@ pub fn spawn_static(
             sp,
             stack_bottom: bottom,
             stack_size: size,
-            heap_allocated_stack: false,
+            heap_allocated_stack,
             name,
             state: TaskState::Ready,
             base_priority: priority,
@@ -548,55 +574,23 @@ pub fn spawn(
 
     let layout =
         Layout::from_size_align(aligned_size, 16).map_err(|_| KernelError::StackTooSmall)?;
+    reap_terminated_tasks();
     let stack_nn = SYSTEM_HEAP
         .allocate(layout)
         .ok_or(KernelError::OutOfMemory)?;
 
-    let res = port::with_critical_section(|| unsafe {
-        let s = state_mut();
-        ensure_idle_task_created(s);
-
-        let Some(slot) = (1..MAX_TASKS).find(|&i| {
-            s.tcbs[i].state == TaskState::Unused && s.tcbs[i].generation < TaskId::MAX_GENERATION
-        }) else {
-            return Err(KernelError::NoFreeSlots);
-        };
-
-        let bottom = stack_nn.as_ptr();
-        TaskControlBlock::paint_stack(bottom, aligned_size);
-        let sp = port::init_task_stack(
-            bottom,
-            bottom.add(aligned_size),
-            task_entry_trampoline,
-            slot as *mut (),
-        );
-
-        let gen = s.tcbs[slot].generation + 1;
-        s.tcbs[slot] = TaskControlBlock {
-            sp,
-            stack_bottom: bottom,
-            stack_size: aligned_size,
-            heap_allocated_stack: true,
+    // SAFETY: this fresh allocation belongs exclusively to the new task.
+    let res = unsafe {
+        install_task(
             name,
-            state: TaskState::Ready,
-            base_priority: priority,
-            effective_priority: priority,
-            generation: gen,
-            time_slice_remaining: TIME_SLICE_TICKS,
-            run_ticks: 0,
-            entry_fn: Some(entry),
-            entry_arg: arg,
-            wait_queue: 0,
-            wait_owner: None,
-            owned_mutexes: 0,
-        };
-
-        s.enqueue_ready(slot as u8);
-        s.record_task_usage();
-        s.maybe_request_yield();
-        Ok(TaskId::new(slot as u8, gen))
-    });
-
+            priority,
+            stack_nn.as_ptr(),
+            aligned_size,
+            true,
+            entry,
+            arg,
+        )
+    };
     if res.is_err() {
         unsafe { SYSTEM_HEAP.deallocate(stack_nn) };
     }
@@ -630,6 +624,7 @@ where
         return Err(KernelError::NotInTaskContext);
     }
     TaskControlBlock::validate_priority(priority)?;
+    reap_terminated_tasks();
     // Box::new aborts on an exhausted allocator. Allocate fallibly so
     // spawn_closure honors its Result even if the closure capture is large.
     let layout = Layout::new::<F>();
@@ -665,6 +660,7 @@ fn finish_current_task(allow_abandoned_mutexes: bool) -> Result<(), KernelError>
             return Err(KernelError::WouldBlock);
         }
         s.tcbs[cur].state = TaskState::Terminated;
+        s.terminated |= 1 << cur;
         s.tcbs[cur].owned_mutexes = 0;
         s.clear_wait(cur);
         // Raw mutexes may be abandoned by a function that returns without
@@ -841,8 +837,17 @@ pub fn yield_now() {
     if !port::interrupts_enabled() || port::in_interrupt() || current_task_id().is_none() {
         return;
     }
-    port::request_yield();
-    port::yield_cpu();
+    let deferred = port::with_critical_section(|| unsafe {
+        let s = state_mut();
+        if s.scheduler_suspended == 0 {
+            return false;
+        }
+        s.pending_yield_on_resume = true;
+        true
+    });
+    if !deferred {
+        port::yield_cpu();
+    }
 }
 
 /// Suspend task context switches without masking hardware interrupts (`vTaskSuspendAll`).
@@ -914,6 +919,12 @@ pub fn can_block() -> bool {
     port::interrupts_enabled()
         && !port::in_interrupt()
         && port::with_critical_section(|| unsafe { state_mut().blocking_task().is_ok() })
+}
+
+/// Check slot and generation without inspecting the task's stack. Suspended
+/// tasks are alive; terminated tasks are not, even before idle reaps them.
+pub fn task_is_alive(id: TaskId) -> bool {
+    port::with_critical_section(|| unsafe { state_mut().resolve_id(id).is_ok() })
 }
 
 /// Query diagnostic information for a task (`vTaskGetInfo`).
@@ -1164,9 +1175,10 @@ pub unsafe fn unblock_task_locked(id: TaskId) -> bool {
         if donation_removed {
             recompute_inherited_priorities(s);
         }
-        let higher = s.current_slot.is_some_and(|cur| {
-            s.tcbs[slot].effective_priority > s.tcbs[cur as usize].effective_priority
-        });
+        let higher = s.scheduler_suspended == 0
+            && s.current_slot.is_some_and(|cur| {
+                s.tcbs[slot].effective_priority > s.tcbs[cur as usize].effective_priority
+            });
         s.maybe_request_yield();
         higher
     } else {
@@ -1348,7 +1360,6 @@ pub fn on_tick_isr() -> bool {
 }
 
 fn on_tick_isr_inner() -> bool {
-    let mut need_switch = false;
     let mut tick_hook_and_now: Option<(TickHook, u32)> = None;
     let mut overflow_alert: Option<(StackOverflowHook, TaskId, &'static str)> = None;
     port::with_critical_section(|| unsafe {
@@ -1393,23 +1404,6 @@ fn on_tick_isr_inner() -> bool {
         if donation_removed {
             recompute_inherited_priorities(s);
         }
-
-        if s.scheduler_suspended > 0 {
-            s.pending_yield_on_resume = true;
-            return;
-        }
-
-        if let Some(cur) = s.current_slot {
-            let cur_prio = s.tcbs[cur as usize].effective_priority;
-            if s.should_preempt_current() {
-                need_switch = true;
-            } else if s.tcbs[cur as usize].time_slice_remaining == 0
-                && !s.ready_queues[cur_prio as usize].is_empty()
-            {
-                // Equal-priority task waiting -> round-robin time slice expired!
-                need_switch = true;
-            }
-        }
     });
 
     if let Some((hook, id, name)) = overflow_alert {
@@ -1417,12 +1411,24 @@ fn on_tick_isr_inner() -> bool {
     }
 
     // Invoke optional OS-layer tick hook (e.g. `gienah-os` Software Timer service).
-    if let Some((hook, now)) = tick_hook_and_now {
-        if hook(now) {
-            need_switch = true;
+    let requested = tick_hook_and_now.is_some_and(|(hook, now)| hook(now));
+    // A callback can make a higher priority task ready without requesting
+    // a switch itself. Re-evaluate after callbacks, respecting nested locks.
+    let need_switch = port::with_critical_section(|| unsafe {
+        let s = state_mut();
+        let Some(cur) = s.current_slot else {
+            return false;
+        };
+        let task = &s.tcbs[cur as usize];
+        let rotate = task.time_slice_remaining == 0
+            && !s.ready_queues[task.effective_priority as usize].is_empty();
+        let due = requested || rotate || s.should_preempt_current();
+        if s.scheduler_suspended != 0 {
+            s.pending_yield_on_resume |= due;
+            return false;
         }
-    }
-
+        due
+    });
     if need_switch {
         port::request_yield();
     }
@@ -1444,7 +1450,11 @@ pub unsafe extern "C" fn switch_context(current_sp: *mut u8) -> *mut u8 {
     port::with_critical_section(|| {
         let overflow = {
             let s = state_mut();
-            if !s.running || s.scheduler_suspended > 0 {
+            if !s.running {
+                return current_sp;
+            }
+            if s.scheduler_suspended > 0 {
+                s.pending_yield_on_resume = true;
                 return current_sp;
             }
             s.current_slot.and_then(|cur| {

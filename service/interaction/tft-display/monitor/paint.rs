@@ -226,12 +226,15 @@ fn header(c: &mut Canvas, p: Palette, s: &Snapshot, secs: u32, simulated: bool) 
     if s.panel.touch_limited {
         c.center(260, 28, Label, p.warn, "触摸异常 按0.4s切换");
     } else if let Some(link) = &s.link {
-        for (x, label, state) in [
-            (193, "UART", Some(link.online)),
-            (252, network_name(simulated), link.wifi),
-            (313, "MQTT", link.mqtt),
+        for (x, label, (text, ink)) in [
+            (193, "UART", uart_state(p, link, true)),
+            (
+                252,
+                network_name(simulated),
+                gateway_state(p, link, link.wifi, true),
+            ),
+            (313, "MQTT", gateway_state(p, link, link.mqtt, true)),
         ] {
-            let (text, ink) = link_state(p, state);
             c.center(x, 17, Mono, p.secondary, label);
             c.center(x, 35, Label, ink, text);
         }
@@ -589,6 +592,33 @@ fn link_state(p: Palette, value: Option<bool>) -> (&'static str, u16) {
     }
 }
 
+fn uart_state(p: Palette, link: &LinkView, compact: bool) -> (&'static str, u16) {
+    if link.online {
+        (if compact { "在线" } else { "通信正常" }, p.accent)
+    } else if link.age_s.is_none() {
+        (if compact { "等待" } else { "等待握手" }, p.secondary)
+    } else {
+        ("离线", p.warn)
+    }
+}
+
+fn gateway_state(
+    p: Palette,
+    link: &LinkView,
+    value: Option<bool>,
+    compact: bool,
+) -> (&'static str, u16) {
+    if value.is_none() && link.online {
+        if link.gateway_report_stale() {
+            (if compact { "超时" } else { "状态超时" }, p.warn)
+        } else {
+            (if compact { "等待" } else { "等待状态" }, p.secondary)
+        }
+    } else {
+        link_state(p, value)
+    }
+}
+
 fn network_name(simulated: bool) -> &'static str {
     if simulated {
         "NET"
@@ -602,10 +632,13 @@ fn communication(c: &mut Canvas, p: Palette, link: &LinkView, simulated: bool) {
     // rectangles in Monitor::begin.
     if c.overlaps(rect(0, 44, 480, 72)) {
         c.fill(rect(0, 44, 480, 72), p.surface);
-        for (index, (name, online)) in [
-            ("UART", Some(link.online)),
-            (network_name(simulated), link.wifi),
-            ("MQTT", link.mqtt),
+        for (index, (name, (state, ink))) in [
+            ("UART", uart_state(p, link, false)),
+            (
+                network_name(simulated),
+                gateway_state(p, link, link.wifi, false),
+            ),
+            ("MQTT", gateway_state(p, link, link.mqtt, false)),
         ]
         .into_iter()
         .enumerate()
@@ -614,9 +647,8 @@ fn communication(c: &mut Canvas, p: Palette, link: &LinkView, simulated: bool) {
             if index != 0 {
                 c.fill(rect(x - 7, 52, 1, 56), p.line);
             }
-            let (text, ink) = link_state(p, online);
             c.text(x, 66, Label, p.secondary, name);
-            c.right(x + 137, 66, Label, ink, text);
+            c.right(x + 137, 66, Label, ink, state);
             match index {
                 0 => {
                     let age = link
@@ -644,7 +676,10 @@ fn communication(c: &mut Canvas, p: Palette, link: &LinkView, simulated: bool) {
                     }
                 }
                 _ => {
-                    c.text(x, 99, Mono, p.secondary, "Broker");
+                    let age = link
+                        .gateway_age_s
+                        .map_or_else(|| line!("状态 --"), |s| line!("状态 {}s", s.min(999_999)));
+                    c.text(x, 99, Label, p.secondary, age.text());
                 }
             }
         }

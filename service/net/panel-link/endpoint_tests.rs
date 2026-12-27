@@ -1,7 +1,7 @@
 extern crate std;
 
 use super::*;
-use crate::panel_link::{PanelEndpoint, UartStats};
+use crate::panel_link::{PanelEndpoint, UartStats, PING};
 use crate::panel_wire::{Decoder, MAX_WIRE};
 use std::{collections::VecDeque, vec::Vec};
 
@@ -151,9 +151,56 @@ fn status_expires_even_if_heartbeats_keep_arriving() {
         pair.p.deliver(&mut pair.g);
         pair.panel.poll(t, &mut pair.p);
     }
-    assert!(pair.panel.status(5000).online);
-    assert!(pair.panel.status(5000).gateway.is_none());
+    let stale = pair.panel.status(5000);
+    assert!(stale.online);
+    assert!(stale.gateway.is_none());
+    assert!(stale.last_gateway_status_ms.is_some());
     assert!(pair.gateway.snapshot(5000).panel.is_none());
+    for t in [5500, 5501, 5502, 5503] {
+        pair.cycle(t);
+    }
+    let current = pair.panel.status(5503);
+    assert!(current.online);
+    assert!(current.gateway.unwrap().mqtt);
+    assert_ne!(current.last_gateway_status_ms, stale.last_gateway_status_ms);
+}
+
+#[test]
+fn diagnostic_counters_distinguish_receiver_loss_bad_frames_and_retired_peer() {
+    let mut pair = Pair::connect();
+    let before = pair.panel.status(5);
+    pair.p.uart.rx_errors += 1;
+    pair.panel.poll(6, &mut pair.p);
+    let receiver = pair.panel.status(6);
+    assert_eq!(receiver.uart_errors, before.uart_errors + 1);
+    assert_eq!(receiver.format_errors, before.format_errors + 1);
+    assert_eq!(receiver.decode_errors, before.decode_errors);
+
+    // Invalid COBS frame followed by a correctly framed invalid status.
+    pair.p.incoming.extend([1, 0]);
+    pair.panel.poll(7, &mut pair.p);
+    let decoder = pair.panel.status(7);
+    assert_eq!(decoder.decode_errors, before.decode_errors + 1);
+    assert_eq!(decoder.format_errors, before.format_errors + 2);
+
+    let epoch = pair.gateway.snapshot(7).session.to_le_bytes();
+    pair.g.sent.push_back(Frame::new(GATEWAY_STATUS, 45, 17, 100, &epoch).unwrap());
+    pair.p.deliver(&mut pair.g);
+    pair.panel.poll(8, &mut pair.p);
+    let invalid = pair.panel.status(8);
+    assert_eq!(invalid.invalid_frames, before.invalid_frames + 1);
+    assert_eq!(invalid.format_errors, before.format_errors + 3);
+
+    // Valid wire/CRC from a retired peer is not a framing failure or a
+    // reason to discard the active session.
+    pair.g.sent.push_back(Frame::new(PING, 44, 17, 101, &epoch).unwrap());
+    pair.p.deliver(&mut pair.g);
+    pair.panel.poll(9, &mut pair.p);
+    let stale = pair.panel.status(9);
+    assert_eq!(stale.stale, invalid.stale + 1);
+    assert_eq!(stale.format_errors, invalid.format_errors);
+    assert_eq!(stale.session, before.session);
+    assert!(stale.online);
 }
 
 #[test]

@@ -794,6 +794,7 @@ fn paired_monitor_geometry_and_partial_updates() {
         rssi: Some(-58),
         rtt_ms: Some(12),
         age_s: Some(0),
+        gateway_age_s: Some(0),
         rx_frames: 1382,
         tx_frames: 1101,
         rx_bytes: 125_825,
@@ -879,6 +880,31 @@ fn paired_monitor_geometry_and_partial_updates() {
     );
     lcd.check_live(&m);
 
+    let mut stale = LINK;
+    stale.gateway_age_s = Some(3);
+    stale.wifi = None;
+    stale.mqtt = None;
+    stale.rssi = None;
+    stale.rtt_ms = None;
+    stale.retries = None;
+    stale.timeouts = None;
+    PAIR.lock().unwrap().link = Some(stale);
+    lcd.draw(&mut m, &mut anim, 1050);
+    lcd.check_live(&m);
+    lcd.save("paired-link-stale.raw");
+    let mut waiting = stale;
+    waiting.gateway_age_s = None;
+    PAIR.lock().unwrap().link = Some(waiting);
+    lcd.draw(&mut m, &mut anim, 1060);
+    lcd.check_live(&m);
+    let unbound = LinkView::default();
+    PAIR.lock().unwrap().link = Some(unbound);
+    lcd.draw(&mut m, &mut anim, 1070);
+    lcd.check_live(&m);
+    PAIR.lock().unwrap().link = Some(LINK);
+    lcd.draw(&mut m, &mut anim, 1075);
+    lcd.check_live(&m);
+
     let mut offline = LINK;
     offline.online = false;
     offline.wifi = None;
@@ -888,6 +914,7 @@ fn paired_monitor_geometry_and_partial_updates() {
     offline.retries = None;
     offline.timeouts = None;
     offline.age_s = Some(8);
+    offline.gateway_age_s = None;
     offline.recent[0] = Some(LinkEvent {
         at_s: 198,
         seq: 0,

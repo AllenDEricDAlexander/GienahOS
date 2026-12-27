@@ -111,6 +111,9 @@ pub(super) fn view() -> LinkView {
         mqtt: gateway.map(|g| g.mqtt),
         rssi: gateway.and_then(signal_strength),
         rtt_ms: gateway.and_then(|g| g.rtt_ms),
+        gateway_age_s: s
+            .last_gateway_status_ms
+            .map(|last| tick_count().wrapping_sub(last) / 1000),
         age_s: s
             .last_rx_ms
             .map(|last| tick_count().wrapping_sub(last) / 1000),
@@ -161,6 +164,18 @@ pub(super) fn command(args: &str, out: &mut dyn core::fmt::Write) {
                 "rx_frames={} tx_frames={} rx_bytes={} tx_bytes={} crc_errors={} format_errors={} rx_overflow={} duplicates={} applied={} stale={}",
                 s.rx_frames, s.tx_frames, s.rx_bytes, s.tx_bytes, s.crc_errors,
                 s.format_errors, s.rx_overflow, s.duplicates, s.applied, s.stale
+            );
+            let _ = writeln!(
+                out,
+                "gateway_status={} last_status_ms={:?} format_uart={} format_decode={} format_invalid={}",
+                if s.gateway.is_some() {
+                    "current"
+                } else if s.online && s.last_gateway_status_ms.is_some() {
+                    "stale"
+                } else {
+                    "unknown"
+                },
+                s.last_gateway_status_ms, s.uart_errors, s.decode_errors, s.invalid_frames
             );
             if let Some(g) = s.gateway {
                 let _ = write!(

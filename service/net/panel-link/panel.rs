@@ -66,6 +66,8 @@ impl PanelEvent {
 pub struct PanelStatus {
     pub online: bool,
     pub gateway: Option<GatewayStatus>,
+    /// Last report in the current session, even when the report expires.
+    pub last_gateway_status_ms: Option<u32>,
     pub last_rx_ms: Option<u32>,
     pub rx_frames: u32,
     pub tx_frames: u32,
@@ -73,6 +75,10 @@ pub struct PanelStatus {
     pub tx_bytes: u32,
     pub crc_errors: u32,
     pub format_errors: u32,
+    /// Subcategories of format_errors, kept local for diagnosis.
+    pub uart_errors: u32,
+    pub decode_errors: u32,
+    pub invalid_frames: u32,
     pub rx_overflow: u32,
     pub duplicates: u32,
     pub applied: u32,
@@ -144,6 +150,7 @@ impl PanelEndpoint {
                 .gateway
                 .filter(|(at, _)| online && now.wrapping_sub(*at) < STATUS_STALE_MS)
                 .map(|(_, s)| s),
+            last_gateway_status_ms: self.gateway.filter(|_| online).map(|(at, _)| at),
             last_rx_ms: self.last_heartbeat,
             rx_frames: c.rx_frames,
             tx_frames: c.tx_frames,
@@ -151,6 +158,13 @@ impl PanelEndpoint {
             tx_bytes: self.port.traffic.tx_bytes,
             crc_errors: c.crc_errors,
             format_errors: c.format_errors,
+            uart_errors: self.port.traffic.uart.rx_errors,
+            decode_errors: self
+                .port
+                .traffic
+                .format_errors
+                .wrapping_sub(self.port.traffic.uart.rx_errors),
+            invalid_frames: self.session.counters.invalid,
             rx_overflow: c.rx_overflow,
             duplicates: c.duplicates,
             applied: c.applied,

@@ -55,7 +55,10 @@ pub struct LinkView {
     pub mqtt: Option<bool>,
     pub rssi: Option<i8>,
     pub rtt_ms: Option<u32>,
+    /// Age of the latest UART heartbeat, even after link loss.
     pub age_s: Option<u32>,
+    /// Age of the current UART session's latest network status report.
+    pub gateway_age_s: Option<u32>,
     pub rx_frames: u32,
     pub tx_frames: u32,
     pub rx_bytes: u32,
@@ -72,6 +75,10 @@ pub struct LinkView {
 }
 
 impl LinkView {
+    fn gateway_report_stale(&self) -> bool {
+        self.online && self.gateway_age_s.is_some() && self.wifi.is_none()
+    }
+
     fn metrics(&self) -> [Option<u32>; 12] {
         [
             Some(self.rx_frames),
@@ -385,7 +392,17 @@ impl Monitor {
                             a.add(rect(0, 44, 147, 38));
                         }
                     }
-                    let network = |link: Option<LinkView>| link.map(|l| (l.online, l.wifi, l.mqtt));
+                    let network = |link: Option<LinkView>| {
+                        link.map(|l| {
+                            (
+                                l.online,
+                                l.age_s.is_some(),
+                                l.wifi,
+                                l.mqtt,
+                                l.gateway_report_stale(),
+                            )
+                        })
+                    };
                     if network(next.link) != network(old.link) {
                         a.add(rect(168, 0, 176, 44));
                     }
@@ -398,10 +415,22 @@ impl Monitor {
                             {
                                 a.add(rect(0, 44, 164, 72));
                             }
-                            if (before.wifi, before.rssi) != (after.wifi, after.rssi) {
+                            if (
+                                before.wifi,
+                                before.rssi,
+                                before.online,
+                                before.gateway_report_stale(),
+                            ) != (
+                                after.wifi,
+                                after.rssi,
+                                after.online,
+                                after.gateway_report_stale(),
+                            ) {
                                 a.add(rect(164, 44, 156, 72));
                             }
-                            if before.mqtt != after.mqtt {
+                            if (before.mqtt, before.online, before.gateway_age_s)
+                                != (after.mqtt, after.online, after.gateway_age_s)
+                            {
                                 a.add(rect(320, 44, 160, 72));
                             }
                             for (i, (a0, a1)) in before

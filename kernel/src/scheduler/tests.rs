@@ -121,3 +121,28 @@ fn a_signal_before_timeout_is_valid_even_if_dispatch_is_late() {
     })));
     assert_eq!(SEM.take(Timeout::Ticks(1)), Ok(()));
 }
+#[test]
+fn watermark_scan_is_bounded_and_rejects_retired_slots() {
+    let _g = setup_kernel();
+    let id = worker(5);
+    let slot = id.slot_index();
+    assert_eq!(task_identity(slot), Some((id, "worker")));
+    assert!(task_identity(MAX_TASKS).is_none());
+    port::with_critical_section(|| unsafe {
+        let t = &state_mut().tcbs[slot];
+        assert_eq!(t.scan_watermark(0), (64, false));
+        assert_eq!(t.scan_watermark(64), (128, false));
+        t.stack_bottom.add(16 + 143).write(0);
+        assert_eq!(t.scan_watermark(128), (143, true));
+    });
+    assert_eq!(
+        task_info_by_slot(slot).unwrap().stack_high_water_mark_bytes,
+        143
+    );
+    test_start_simulated();
+    try_exit_current_task().unwrap();
+    let new = worker(5);
+    assert_eq!(new.slot_index(), slot);
+    assert_eq!(task_info(id), Err(KernelError::InvalidHandle));
+    assert!(task_info(new).unwrap().stack_high_water_mark_bytes > 143);
+}

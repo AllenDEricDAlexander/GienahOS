@@ -238,21 +238,20 @@ impl TaskControlBlock {
         sp_addr >= guard_end && sp_addr <= stack_top
     }
 
-    /// Measure minimum unused stack bytes above the 16-byte guard band (`uxTaskGetStackHighWaterMark`).
-    pub unsafe fn high_water_mark_bytes(&self) -> usize {
-        if self.stack_bottom.is_null() || self.stack_size <= 24 {
-            return 0;
-        }
-        let start = (align_canary_ptr(self.stack_bottom) as usize) + (STACK_GUARD_WORDS * 4);
-        let end = (self.stack_bottom as usize) + self.stack_size;
-        let mut cur = start;
-        while cur < end {
-            if ptr::read(cur as *const u8) != STACK_FILL_BYTE {
-                break;
+    /// Continue a watermark scan, touching at most 64 bytes while IRQs
+    /// are masked. No pointer into this stack may outlive that section.
+    pub unsafe fn scan_watermark(&self, offset: usize) -> (usize, bool) {
+        let start = align_canary_ptr(self.stack_bottom) as usize + STACK_GUARD_WORDS * 4;
+        let capacity = self.stack_bottom as usize + self.stack_size - start;
+        let limit = (offset + 64).min(capacity);
+        let mut cursor = offset;
+        while cursor < limit {
+            if ptr::read((start + cursor) as *const u8) != STACK_FILL_BYTE {
+                return (cursor, true);
             }
-            cur += 1;
+            cursor += 1;
         }
-        cur.saturating_sub(start)
+        (cursor, cursor == capacity)
     }
 }
 

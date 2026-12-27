@@ -847,23 +847,32 @@ pub fn task_is_alive(id: TaskId) -> bool {
     port::with_critical_section(|| unsafe { state_mut().resolve_id(id).is_ok() })
 }
 
-/// Query diagnostic information for a task (`vTaskGetInfo`).
+/// Query a task, permitting interrupts between bounded watermark chunks.
+/// Revalidate its generation before every stack access: another task can
+/// terminate, reap and reuse a slot while the caller is preempted.
 pub fn task_info(id: TaskId) -> Result<TaskInfo, KernelError> {
-    port::with_critical_section(|| unsafe {
-        let s = state_mut();
-        let slot = s.resolve_id(id)?;
-        let tcb = &s.tcbs[slot];
-        Ok(TaskInfo {
-            id,
-            name: tcb.name,
-            state: tcb.state,
-            base_priority: tcb.base_priority,
-            effective_priority: tcb.effective_priority,
-            stack_size: tcb.stack_size,
-            stack_high_water_mark_bytes: tcb.high_water_mark_bytes(),
-            run_ticks: tcb.run_ticks,
-        })
-    })
+    let mut offset = 0;
+    loop {
+        let info = port::with_critical_section(|| unsafe {
+            let s = state_mut();
+            let tcb = &s.tcbs[s.resolve_id(id)?];
+            let (bytes, complete) = tcb.scan_watermark(offset);
+            offset = bytes;
+            Ok(complete.then(|| TaskInfo {
+                id,
+                name: tcb.name,
+                state: tcb.state,
+                base_priority: tcb.base_priority,
+                effective_priority: tcb.effective_priority,
+                stack_size: tcb.stack_size,
+                stack_high_water_mark_bytes: bytes,
+                run_ticks: tcb.run_ticks,
+            }))
+        })?;
+        if let Some(info) = info {
+            return Ok(info);
+        }
+    }
 }
 
 /// Change a task's base priority (`vTaskPrioritySet`).
@@ -941,57 +950,36 @@ fn recompute_inherited_priorities(s: &mut SchedulerState) {
 
 // ---- Internal kernel hooks used by `sync` and `port` ----
 
-/// Query diagnostic snapshot of raw TCB `slot` (`0 .. MAX_TASKS`) if active, avoiding large stack arrays in callers.
-pub fn task_info_by_slot(slot: usize) -> Option<TaskInfo> {
-    if slot >= MAX_TASKS {
-        return None;
-    }
+/// Identify an active task without scanning its stack.
+pub fn task_identity(slot: usize) -> Option<(TaskId, &'static str)> {
     port::with_critical_section(|| unsafe {
-        let s = state_mut();
-        let tcb = &s.tcbs[slot];
-        if matches!(tcb.state, TaskState::Unused | TaskState::Terminated) {
-            None
-        } else {
-            Some(TaskInfo {
-                id: TaskId::new(slot as u8, tcb.generation),
-                name: tcb.name,
-                state: tcb.state,
-                base_priority: tcb.base_priority,
-                effective_priority: tcb.effective_priority,
-                stack_size: tcb.stack_size,
-                stack_high_water_mark_bytes: tcb.high_water_mark_bytes(),
-                run_ticks: tcb.run_ticks,
-            })
+        let task = state_mut().tcbs.get(slot)?;
+        if matches!(task.state, TaskState::Unused | TaskState::Terminated) {
+            return None;
         }
+        Some((TaskId::new(slot as u8, task.generation), task.name))
     })
 }
 
-/// Enumerate all active tasks (`uxTaskGetSystemState`) into `out`, returning the number of tasks written.
-/// Used by `gienah-os` Shell (`ps` command) and system monitors.
+/// Query an active slot. A task reaped during the scan is omitted.
+pub fn task_info_by_slot(slot: usize) -> Option<TaskInfo> {
+    task_info(task_identity(slot)?.0).ok()
+}
+
+/// Enumerate tasks in slot order. Each entry is a separate observation;
+/// interrupts need not wait for the combined stack scan of every task.
 pub fn list_tasks(out: &mut [TaskInfo]) -> usize {
-    port::with_critical_section(|| unsafe {
-        let s = state_mut();
-        let mut written = 0usize;
-        for (slot, tcb) in s.tcbs.iter().enumerate() {
-            if written >= out.len() {
-                break;
-            }
-            if !matches!(tcb.state, TaskState::Unused | TaskState::Terminated) {
-                out[written] = TaskInfo {
-                    id: TaskId::new(slot as u8, tcb.generation),
-                    name: tcb.name,
-                    state: tcb.state,
-                    base_priority: tcb.base_priority,
-                    effective_priority: tcb.effective_priority,
-                    stack_size: tcb.stack_size,
-                    stack_high_water_mark_bytes: tcb.high_water_mark_bytes(),
-                    run_ticks: tcb.run_ticks,
-                };
-                written += 1;
-            }
+    let mut written = 0;
+    for slot in 0..MAX_TASKS {
+        if written == out.len() {
+            break;
         }
-        written
-    })
+        if let Some(info) = task_info_by_slot(slot) {
+            out[written] = info;
+            written += 1;
+        }
+    }
+    written
 }
 
 /// Snapshot task counts and reserved stack bytes without scanning stack

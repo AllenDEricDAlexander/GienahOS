@@ -7,6 +7,8 @@ description = "GienahOS on STM32F103ZET6 core board V1.3 and Puzhong F103-Z400"
 
 [features]
 qemu-link = ["gienah-os/qemu-link"]
+panel-gpio = ["panel-link", "gienah-stm32f1-hal/panel-timer"]
+panel-gpio-pg = ["panel-gpio"]
 panel-link = ["panel", "gienah-panel/panel-link", "gienah-service/panel-link", "gienah-stm32f1-hal/panel-uart"]
 default = ["shell", "demo", "watchdog", "tft-display"]
 tft-display = ["gienah-service/tft-display"]

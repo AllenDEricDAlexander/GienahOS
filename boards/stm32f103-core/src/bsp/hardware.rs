@@ -90,7 +90,7 @@ fn USART1() {
     BufferedUart1::on_interrupt();
 }
 
-#[cfg(feature = "panel-link")]
+#[cfg(all(feature = "panel-link", not(feature = "panel-gpio")))]
 #[interrupt]
 fn USART3() {
     gienah_stm32f1_hal::PanelUart::on_interrupt();
@@ -106,7 +106,13 @@ fn link_boot_id(bkp: &pac::BKP, pwr: &pac::PWR) -> (u32, bool) {
     let rcc = unsafe { &*pac::RCC::ptr() };
     rcc.apb1enr()
         .modify(|_, w| w.bkpen().set_bit().pwren().set_bit());
-    let _ = rcc.apb1enr().read();
+    // Reduced targets can lack both backup registers and identification
+    // memory. If their gates do not latch, avoid probing unmapped addresses.
+    // The existing missing-backup warning and HELLO session floor still apply.
+    let gates = rcc.apb1enr().read();
+    if gates.bkpen().bit_is_clear() || gates.pwren().bit_is_clear() {
+        return (1, false);
+    }
     let previous = (bkp.dr2().read().bits() & 0xffff) << 16 | (bkp.dr1().read().bits() & 0xffff);
     let was_unlocked = pwr.cr().read().dbp().bit_is_set();
     if !was_unlocked {
@@ -208,6 +214,8 @@ pub(super) fn init() -> (Board, Controls) {
     // Keep U3 deselected while the clocks and SPI pins change.
     let cs = Pin::into_push_pull_output(B, 12, true);
     let clock = Stm32Clock::from_8mhz_crystal(dp.RCC, dp.FLASH);
+    #[cfg(feature = "panel")]
+    let (sd_dma, _link_dma) = gienah_stm32f1_hal::dma2::split(dp.DMA2);
     let source = if clock.sysclk_hz == 72_000_000 {
         "HSE/PLL"
     } else {
@@ -244,8 +252,16 @@ pub(super) fn init() -> (Board, Controls) {
         link_boot,
         #[cfg(feature = "panel-link")]
         link_boot_saved,
-        #[cfg(feature = "panel-link")]
+        #[cfg(all(feature = "panel-link", not(feature = "panel-gpio")))]
         link_uart: gienah_stm32f1_hal::PanelUart::init(dp.USART3, clock.pclk1_hz),
+        #[cfg(feature = "panel-gpio")]
+        link_uart: gienah_stm32f1_hal::PanelUart::init(
+            dp.TIM8,
+            dp.TIM6,
+            _link_dma,
+            clock,
+            super::LINK_PINS,
+        ),
         peripherals: gienah_panel::peripherals::Ports {
             clock: Rtc(gienah_stm32f1_hal::rtc::Stm32Rtc::new(
                 dp.RTC, dp.BKP, dp.PWR,
@@ -277,7 +293,7 @@ pub(super) fn init() -> (Board, Controls) {
         singleton!(: SpiNor128<Stm32Spi2, Pin> = SpiNor128::new(Stm32Spi2::init(dp.SPI2), cs))
             .unwrap();
     #[cfg(feature = "panel")]
-    super::tf::attach(dp.SDIO, dp.DMA2, clock).expect("TF shell");
+    super::tf::attach(dp.SDIO, sd_dma, clock).expect("TF shell");
     let board = Board {
         clock,
         source,

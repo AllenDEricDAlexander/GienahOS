@@ -1,0 +1,26 @@
+# Timer + DMA UART on PG14 TX / PG15 RX. Keep USART1/2/3 and SDIO independent.
+[board]
+name = "stm32f103-core"
+
+[bootloader]
+enabled = true
+# The emulated LM3S has 256 KiB rather than the Z400's 512 KiB.
+qemu_enabled = false
+
+[kernel]
+max_tasks = 8
+max_timers = 4
+heap_bytes = 16384
+
+[os]
+filesystem = "flash"
+watchdog = true
+
+[drivers]
+enabled = ["ssd1306", "gpio-uart-pg"]
+
+[app]
+name = "gienah-panel"
+
+[services]
+enabled = ["shell", "led-effect", "tft-display", "panel-link"]

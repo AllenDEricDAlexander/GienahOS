@@ -83,7 +83,6 @@ cargo test -p gienah-node --features shell,web,mqtt,ota
 | [panel](firmware/panel/profiles/panel.toml) | Gienah Panel、触屏监测、四键、声光、点阵、八路灯、RTC、NEC、六轴、光敏、PA1 输入、Shell、Flash 文件和日志、EEPROM 偏好、TF 卡，直启 | `stm32f103-core` 的普中 F103-Z400 四键接线 |
 | [panel-boot](firmware/panel/profiles/panel-boot.toml) | 同一面板应用，增加单槽引导、串口升级和中断恢复 | 普中 F103-Z400 |
 | [panel-paired](firmware/panel/profiles/panel-paired.toml) | 双板面板，独立 USART3、通信页、采样和调光，实板保留单槽引导 | 普中 F103-Z400 |
-| [panel-paired-pf](firmware/panel/profiles/panel-paired-pf.toml) / [panel-paired-pg](firmware/panel/profiles/panel-paired-pg.toml) | PF6/PF7 或 PG14/PG15 定时器串口，保留 USART2、USART3 和 TF 卡。换线前查阅[插座复用表](boards/stm32f103-core/docs/esp8266-wifi.md#板上复用关系) | 普中 F103-Z400 |
 | [node-gateway](firmware/iot-node/profiles/node-gateway.toml) | 双板网关，独占 UART0、本地 Web、MQTT、OTA，无串口 Shell | 实板为 NodeMCU 板载 Wi-Fi，QEMU 为 LX106 + OpenCores 以太网 |
 | [files](firmware/core/profiles/files.toml) | Shell、双扇区 Flash 文件、12 KiB 内核堆、3 tick 时间片 | 原生 ESP8266、`stm32f103-core` |
 | [device-only](firmware/iot-node/profiles/device-only.toml) | 设备控制、扫描、灯效与 Shell，无 Web 和 MQTT | 两种 ESP8266 |

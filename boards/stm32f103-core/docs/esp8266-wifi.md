@@ -1,6 +1,6 @@
 # GienahOS 双机方案 · STM32 面板与 ESP8266 网关
 
-**采用全双工异步串口，115200、8N1、3.3 V，双端运行 GienahOS。** STM32 对传感器、执行器和本地交互负责，ESP8266 管理 Wi-Fi、TCP/IP、Web 和 MQTT。两端分别编译、分别烧录，各自都能独立启动。板间只传测量值、状态、控制请求、执行结果和诊断记录，不传屏幕像素或整页 HTML。
+**定案采用硬件 UART 全双工，115200、8N1、3.3 V，双端运行 GienahOS。** STM32 对传感器、执行器和本地交互负责，ESP8266 管理 Wi-Fi、TCP/IP、Web 和 MQTT。两端分别编译、分别烧录，各自都能独立启动。板间只传测量值、状态、控制请求、执行结果和诊断记录，不传屏幕像素或整页 HTML。
 
 [面板配置](../../../firmware/panel/profiles/panel-paired.toml) · [网关配置](../../../firmware/iot-node/profiles/node-gateway.toml) · [整链测试](../../../tools/test_paired_system.py) · [Server 接口与保留策略](../../../server/backend/README.md)
 
@@ -47,7 +47,7 @@ STM32 在业务层拥有联网能力。比如读取光照、通过网络上报�
 
 | 总线 | 对这对板子的影响 | 结论 |
 | --- | --- | --- |
-| UART | 两根交叉信号线加共地。两端都能主动发送，适合短距离、一对一、异步控制 | ESP8266 用硬件 UART0，STM32 可选 USART3 或定时器与 DMA。各版共用分帧、校验和重试 |
+| UART | 两根交叉信号线加共地。两端都能主动发送，适合短距离、一对一、异步控制 | 采用硬件串口，用分帧、校验和回执处理误码与重试 |
 | SPI | 需要时钟、片选及双向数据线。ESP 作从机还需协调数据就绪及主机读取时机，现有扩展接口有复用冲突 | 将来持续传输大量数据再评估 |
 | I²C | 需要上拉，通常由主机发起读取，ESP8266 侧为软件实现。面板已有 EEPROM 和六轴传感器使用 I²C | 现有传感器总线保持独立 |
 | CAN | STM32 有 CAN 控制器，ESP8266EX 无原生 CAN 控制器。需要额外控制器、收发器和总线布线 | 留给长线、多节点或强干扰场景 |
@@ -60,46 +60,14 @@ STM32 在业务层拥有联网能力。比如读取光照、通过网络上报�
 
 按普中 F103-Z400 和引出 GPIO13、GPIO15 的 ESP8266 NodeMCU 设计。以芯片 GPIO 号为准，接线前确认开发板型号、排针和跳帽。仅引出普通 RXD/TXD 的 ESP-01 类模块需要另做串口映射与下载隔离。
 
-### 按板上空闲资源选一组线
-
-三版都是 3.3 V、115200、8N1，ESP8266 使用同一份 `node-gateway`。**先断开两板电源和 USB，在 STM32 单独升级后按实际固件接线**。两根信号线交叉收发，另接 GND 到 GND。不要把 ESP 的 GPIO 接到 RS232 端子、DB9 或 5 V。引脚名以实板丝印为准。
-
-| STM32 固件 | STM32 TX → ESP D7 / GPIO13 | STM32 RX ← ESP D8 / GPIO15 | 对其他功能的影响 |
-| --- | --- | --- | --- |
-| [panel-paired](../../../firmware/panel/profiles/panel-paired.toml) | PB10 | PB11 | 占用 USART3。断电取下 P10 两只跳帽，只接中间一排 PB10T、PB11R。即便改从长排针接相同的 PB10、PB11，仍须隔离 P10 |
-| [panel-paired-pf](../../../firmware/panel/profiles/panel-paired-pf.toml) | PF6 | PF7 | 保留 USART2、USART3、SDIO。PF6 和 PF7 在手册版 P1 上相邻两行，分别靠 PF5 和 PF8。外扩 MP3 接口需空置 |
-| [panel-paired-pg](../../../firmware/panel/profiles/panel-paired-pg.toml) | PG14 | PG15 | 同样保留两路串口和 SDIO。手册版 P2 上这两针在同一排，需确认没有并口 OLED、摄像头等扩展占用 |
-
-从 USART3 版迁移时，先拔掉连接 P10 的两根信号线，再按实板标记把 P10 恢复到 RS232 侧。不要带着 ESP 跳线恢复跳帽。保留串口表示资源可供独立业务使用，固件不自动开启 RS232 转发。
-
-### 板上复用关系
-
-依据普中《STM32F1xx 开发攻略》标准库版 V2.1 第 2、5、226–227、427、663 页及 HAL 库版 MP3 实验。不同修订版按芯片引脚名和原理图核对。手册版长排针是 P1、P2，P9 用于切换 CAN 和 USB。
-
-| 接口 | 共用资源 | 实际约束 |
+| 方向 | STM32 | ESP8266 |
 | --- | --- | --- |
-| USART1 / USB_TTL | PA9、PA10 | 单独用于 Shell 和引导恢复 |
-| COMM / P6 | USART2，PA2、PA3 | 选择蓝色 DB9 的 RS232 或 RS485。启用时不要在同脚做 PWM 或 ADC |
-| P10 | USART3，PB10、PB11 | 选择第二路 RS232 或无线串口模块 |
-| P9 | PA11、PA12 | CAN 和 USB Slave 二选一，USB_TTL 下载口独立 |
-| TF 卡槽 | PC8–PC12、PD2 | 单线 SDIO 也会配置 PC9–PC11 上拉。PC11 连到卡的 DAT3，避免与要求启动低电平的 GPIO15 共线 |
-| 以太网模块插座 | [ENC28J60 的 SPI 接口](https://www.microchip.com/en-us/product/ENC28J60) | 不装模块也不会多出一路硬件 UART。换用 ESP8266 HSPI 需要两端另做同步收发与片选控制 |
+| 面板 → 网关 | PB10 / USART3_TX | GPIO13 / D7 / UART0_RX |
+| 网关 → 面板 | PB11 / USART3_RX | GPIO15 / D8 / UART0_TX |
+| 参考地 | GND | GND |
 
-### 定时器版本的验证
-
-[硬件实现](../../../hal/stm32f1-hal/src/panel_uart/timer.rs) 在 72 MHz 时用 TIM8 更新事件触发 DMA2 通道 1 采样 GPIO，TIM6 更新事件触发通道 3 写 BSRR。每位 625 个时钟，每 156 个时钟采样一次。SDIO 继续使用 DMA2 通道 4，点阵使用 DMA1 通道 5。时钟降级或缺少相关硬件时，面板保留本地功能，通信离线。原版使用 [USART3 独立中断](../../../hal/stm32f1-hal/src/panel_uart/hardware.rs)。[板级引脚预留](../src/bsp.rs) · [ST 复用表](https://www.st.com/resource/en/datasheet/stm32f103ze.pdf#page=35)
-
-```sh
-# 选定一个面板配置。PG 版将下面的名称改为 panel-paired-pg
-PROFILE=panel-paired-pf
-cargo test --locked -p gienah-stm32f1-hal --features high,panel-timer panel_uart
-python3 -B tools/test_paired_system.py --panel-profile "$PROFILE" --output "target/paired-qemu/$PROFILE"
-python3 -B tools/firmware.py build --profile "$PROFILE"
-```
-
-双机 QEMU 用 PL011 验证协议和界面，主机测试验证收发波形。二者均不能验证实板 GPIO 时序。实板核对启动日志里的 `Timer UART` 引脚名，观察 TFT 和 Web 的握手、收发和错误计数。在已备份的 TF 卡上运行 `tf info`、`tf ls` 等读操作，确认心跳、命令回执和采样持续，溢出、格式与 CRC 错误不增长。再单独验证两路外部串口设备。
-
-- ESP8266 ROM 下载仍用 GPIO1、GPIO3。应用初始化后切换 UART0 至 GPIO13、GPIO15，独占业务串口，停用同一串口的 Shell。常规诊断进入 RAM 日志，禁止把文本混到协议中。UART1 只有发送能力，GPIO2 还与 LED 共用。GPIO15 在复位采样时必须保持低，所选 STM32 RX 配置为无上拉高阻输入。自制板若要加隔离电路，先检查 GPIO5 与原 I²C 时钟的冲突。[乐鑫 UART 交换电路](https://documentation.espressif.com/esp8266_hardware_design_guidelines_en.pdf#page=16) · [启动电平](https://docs.espressif.com/projects/esptool/en/latest/esp8266/advanced-topics/boot-mode-selection.html) · [NodeMCU 引脚](https://github.com/esp8266/Arduino/blob/master/variants/nodemcu/pins_arduino.h)
+- STM32 保留 USART1 PA9、PA10 供 USB_TTL、Shell 和引导恢复。USART3 按 PCLK1 计算波特率，独立预留引脚和 IRQ。PB13、PB14 已给 SPI2 Flash，禁用硬件 CTS/RTS。使用 [USART3 独立中断](../../../hal/stm32f1-hal/src/panel_uart/hardware.rs)、1 KiB 接收环与 256 B 发送环，整帧入队，不占用点阵 DMA。[板级资源](../src/bsp.rs) · [ST 串口映射](https://www.st.com/resource/en/reference_manual/rm0008-stm32f103xx-advanced-armbased-32bit-mcus-stmicroelectronics.pdf#page=180)
+- ESP8266 ROM 下载仍用 GPIO1、GPIO3。应用初始化后切换 UART0 至 GPIO13、GPIO15，独占业务串口，停用同一串口的 Shell。常规诊断进入 RAM 日志，禁止把文本混到协议中。UART1 只有发送能力，GPIO2 还与 LED 共用。GPIO15 在复位采样时必须保持低，PB11 配置为无上拉高阻输入。自制板若要加隔离电路，先检查 GPIO5 与原 I²C 时钟的冲突。[乐鑫 UART 交换电路](https://documentation.espressif.com/esp8266_hardware_design_guidelines_en.pdf#page=16) · [启动电平](https://docs.espressif.com/projects/esptool/en/latest/esp8266/advanced-topics/boot-mode-selection.html) · [NodeMCU 引脚](https://github.com/esp8266/Arduino/blob/master/variants/nodemcu/pins_arduino.h)
 - [ESP 接收中断](../../esp8266-onboard-wifi/csrc/panel_uart.c) 与 FIFO 搬运函数驻留 IRAM。1 KiB 接收环承接突发数据，SDK 每次回调先处理板间通信，再推进 HTTP 和 MQTT。发送只在 FIFO 可容纳整帧时进行。硬件错误、溢出及恢复会计数，遇到丢字节时重新寻找分帧边界。
 
 **一个 USB 数据通道就能分两次刷写。两板同时运行仍需要同时得到稳定供电。**

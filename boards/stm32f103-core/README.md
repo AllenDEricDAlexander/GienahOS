@@ -4,7 +4,7 @@
 
 ## 普中 F103-Z400 四键声光面板
 
-与 ESP8266 联动时选择 [panel-paired 和 node-gateway](docs/esp8266-wifi.md)。USART1 继续用于 Shell 和引导恢复，默认用 USART3 进行板间通信。需要两路 RS232 和 TF 时可选 `panel-paired-pf` 或 `panel-paired-pg`，用空闲 GPIO 加定时器和 DMA 收发。配对版 TFT 可查看 UART、网络及 MQTT 状态，按住 KEY0 或 KEY1 约 600 ms 可翻页。以下 `panel` 与 `panel-boot` 是独立使用的配置。
+与 ESP8266 联动时选择 [panel-paired 和 node-gateway](docs/esp8266-wifi.md)。USART1 继续用于 Shell 和引导恢复，新增 USART3 用于板间通信，配对版 TFT 可查看 UART、网络及 MQTT 状态，按住 KEY0 或 KEY1 约 600 ms 可翻页。以下 `panel` 与 `panel-boot` 是独立使用的配置。
 
 带 KEY0、KEY1、KEY2、KEY_UP 和 PB8 有源蜂鸣器的板子使用 [panel 配置](../../firmware/panel/profiles/panel.toml)。首次使用 Rust 交叉编译时先执行 `rustup target add thumbv7m-none-eabi`。
 

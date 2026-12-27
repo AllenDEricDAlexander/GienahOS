@@ -116,7 +116,13 @@ pub fn collect_metrics() -> HardwareMetrics {
     };
 
     let tasks = task_resource_stats();
-    let wd = watchdog::status();
+    // This counter belongs to the native Idle task. The Wi-Fi SDK owns
+    // its watchdog and has no native heartbeat table to sample.
+    let watchdog_feeds = if cfg!(feature = "sdk-hosted") {
+        0
+    } else {
+        watchdog::status().feeds
+    };
     let mut mounted_devices = 0u8;
     let mut online_devices = 0u8;
     for idx in 0..device::DEVICE_SLOT_COUNT {
@@ -157,7 +163,7 @@ pub fn collect_metrics() -> HardwareMetrics {
         context_switches: context_switch_count(),
         active_timers: timer::active_count() as u8,
         max_timers: MAX_TIMERS as u8,
-        watchdog_feeds: wd.feeds,
+        watchdog_feeds,
         idle_waits: power::idle_waits(),
         online_devices,
         mounted_devices,

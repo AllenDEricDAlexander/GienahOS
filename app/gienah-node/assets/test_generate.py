@@ -188,10 +188,20 @@ class AssetTests(unittest.TestCase):
                     self.assertIn(b"OTA", dashboard)
                     self.assertIn("x.otaStatus", script)
                     self.assertIn("x.freeSketchSpace", script)
+                    self.assertTrue(
+                        {"otaFileForm", "otaFile", "otaUrlForm", "otaUrl", "otaBadge", "otaBar"}
+                        <= set(page.ids)
+                    )
+                    self.assertIn("/api/ota/upload", script)
+                    self.assertIn("'/api/ota'", script)
                 else:
                     self.assertNotIn(b"OTA", dashboard)
                     self.assertNotIn("x.otaStatus", script)
                     self.assertNotIn("x.freeSketchSpace", script)
+                    self.assertFalse(
+                        {"otaFileForm", "otaUrlForm", "otaBadge", "otaBar"} & set(page.ids)
+                    )
+                    self.assertNotIn("/api/ota", script)
 
     def test_invalid_conditionals_reject_the_build(self):
         malformed = (

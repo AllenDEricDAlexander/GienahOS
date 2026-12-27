@@ -65,13 +65,27 @@
 <div class="stat-row"><span class="key">周期扫描间隔</span><span class="val" id="probeInterval">60s</span></div>
 <button type="button" class="button block" id="scanBtn" onclick="triggerScan()">立即异步扫描 →</button>
 <div id="probeMsg" class="message" role="status"></div>
-</section></div>
+</section><!-- @if ota --><section class="card" style="grid-column:1 / -1"><div class="card-title"><span>在线固件升级 (OTA)</span><span class="hinttag" id="otaBadge">IDLE</span></div>
+<p class="subhead">支持本地选择编译生成的 <code>update.bin</code> 直接流式烧录，或填入局域网 HTTP 固件地址远程拉取。升级全程保留当前配网与密码。</p>
+<div class="tiny muted" style="margin-top:14px">升级进度 <b id="otaPctLabel" style="float:right;color:#bccce9">0%</b></div>
+<div class="signal"><span id="otaBar" style="width:0%"></span></div>
+<p class="help" id="otaDetail">就绪 · Flash 暂存区最大支持 960 KB</p>
+<div class="grid" style="margin-top:14px">
+<form id="otaFileForm"><div class="field" style="margin-top:0"><label for="otaFile">方式一：本地 .bin 文件直传（免外部服务器）</label><input id="otaFile" name="file" type="file" accept=".bin" style="height:auto;padding:11px 12px" required/></div>
+<button type="submit" class="button block" id="otaUploadBtn">上传并烧录固件 →</button></form>
+<form id="otaUrlForm"><div class="field" style="margin-top:0"><label for="otaUrl">方式二：HTTP 地址拉取（IPv4）</label><input id="otaUrl" name="url" maxlength="159" autocomplete="off" placeholder="例如 http://192.168.9.32:8080/ota/update.bin" required/></div>
+<button type="submit" class="button secondary block" id="otaPullBtn">远程拉取并升级 →</button></form>
+</div>
+<div id="otaMsg" class="message" role="status" aria-live="polite"></div>
+</section><!-- @endif --></div>
 <!-- @if panel-link --></details><!-- @endif -->
 <footer class="footer"><span>◈ Gienah Node</span><span>GienahOS Rust Microkernel · Wi-Fi<!-- @if mqtt --> · MQTT<!-- @endif --> · Flash<!-- @if ota --> · OTA<!-- @endif --></span></footer></div>
 <script>
 
 const $=s=>document.getElementById(s), csrf=((document.cookie.match(/(?:^|;\s*)GIENAH_CSRF=([^;]+)/)||[])[1]||"");
-function fmtTime(ms){const s=Math.floor(ms/1000);return s<3600?Math.floor(s/60)+'m '+(s%60)+'s':Math.floor(s/3600)+'h '+Math.floor(s%3600/60)+'m';}
+/* @if ota */let lastBootId='',otaUploading=false,otaWatchingReboot=false;
+function watchOtaReboot(prevBoot){if(otaWatchingReboot)return;otaWatchingReboot=true;let tries=0;const timer=setInterval(async()=>{tries++;try{const r=await fetch('/api/status',{cache:'no-store'});if(r.status===401){clearInterval(timer);otaWatchingReboot=false;setMsg('otaMsg','设备已完成固件切换并重启上线，正在跳转重新登录…',true);setTimeout(()=>location.replace('/login'),900);return;}if(r.ok){const s=await r.json();if(prevBoot&&s.bootId&&s.bootId!==prevBoot){clearInterval(timer);otaWatchingReboot=false;setMsg('otaMsg','升级成功！当前版本：'+(s.firmwareVersion||''),true);load();return;}}}catch(_){}if(tries>=25){clearInterval(timer);otaWatchingReboot=false;setMsg('otaMsg','设备重启中，请刷新页面重新登录查看新版本。',true);}},1500);}
+/* @endif */function fmtTime(ms){const s=Math.floor(ms/1000);return s<3600?Math.floor(s/60)+'m '+(s%60)+'s':Math.floor(s/3600)+'h '+Math.floor(s%3600/60)+'m';}
 function setMsg(id,text,ok){const el=$(id);el.textContent=text;el.className='message show'+(ok?' good':'');}
 function syncLedBtns(st){$('ledBadge').textContent=st;['ledOn','ledOff','ledSlow','ledFast','ledBreathe','ledSos'].forEach(id=>$(id)&&$(id).classList.remove('active'));const m={ON:'ledOn',OFF:'ledOff',SLOW_BLINK:'ledSlow',FAST_BLINK:'ledFast',BREATHE:'ledBreathe',SOS:'ledSos'};if(m[st]&&$(m[st]))$(m[st]).classList.add('active');}
 async function setLed(action){try{const r=await fetch('/api/led',{method:'POST',headers:{'X-CSRF-Token':csrf},body:new URLSearchParams({action})});const j=await r.json();if(!r.ok)throw Error(j.error||'控制失败');syncLedBtns(j.ledState);setMsg('ledMsg','LED 已切换为 '+j.ledState,true);}catch(e){setMsg('ledMsg',e.message,false);}}
@@ -97,7 +111,7 @@ function renderNetworkStatus(x){
 async function load(signal){try{const r=await fetch('/api/status',{cache:'no-store',signal});if(r.status===401){location.replace('/login#expired');return;}if(r.status===403){location.replace('/change-password');return;}if(!r.ok)throw Error('状态读取失败');const x=await r.json();
     if(typeof x?.wifiConnected!=='boolean')throw Error('状态格式错误');
     /* @if panel-link */window.gienahPanelStatus?.(x);/* @else */renderNetworkStatus(x);/* @endif */
-    $('count').textContent=x.count.toLocaleString();$('localIp').textContent=x.ip;$('uptime').textContent=fmtTime(x.uptimeMs);/* @if mqtt */$('broker').textContent=x.mqttHost?x.mqttHost+':'+x.mqttPort:'未配置';/* @endif */$('deviceId').textContent=x.deviceId;$('bootId').textContent=x.bootId;$('cpuInfo').textContent=(x.cpuFreqMHz||'—')+' MHz · '+((x.runtimeMode||'rtos').toUpperCase())+(x.chipId?' ('+x.chipId+')':'');$('heap').textContent=(x.freeHeap/1024).toFixed(1)+' KB / '+((x.heapTotal||x.maxFreeBlockSize||x.freeHeap)/1024).toFixed(1)+' KB / '+(x.heapFragmentation??0)+'%';$('resetInfo').textContent=x.resetReason||'—';$('flashInfo').textContent=((x.sketchSize||0)/1024).toFixed(0)/* @if ota */+' KB / '+((x.freeSketchSpace||0)/1024).toFixed(0)+' KB'/* @else */+' KB'/* @endif */;$('fwInfo').textContent=(x.firmwareVersion||'—')+' ('+(x.firmwareTag||/* @if mqtt *//* @if ota */'IOT-FULL'/* @else */'GIENAH-RUST-IOT'/* @endif *//* @else */'GIENAH-RUST-IOT'/* @endif */)/* @if ota */+') · '+(x.otaStatus||'IDLE')/* @else */+')'/* @endif */;$('probeCount').textContent=x.wifiScanCount>=0?x.wifiScanCount+' 个':'—';$('probeInterval').textContent=(x.wifiProbeEnabled?x.wifiProbeInterval+'s':'已暂停');$('probeBadge').textContent=x.wifiScanning?'扫描中':'就绪';syncLedBtns(x.ledState||'OFF');
+    $('count').textContent=x.count.toLocaleString();$('localIp').textContent=x.ip;$('uptime').textContent=fmtTime(x.uptimeMs);/* @if mqtt */$('broker').textContent=x.mqttHost?x.mqttHost+':'+x.mqttPort:'未配置';/* @endif */$('deviceId').textContent=x.deviceId;$('bootId').textContent=x.bootId;$('cpuInfo').textContent=(x.cpuFreqMHz||'—')+' MHz · '+((x.runtimeMode||'rtos').toUpperCase())+(x.chipId?' ('+x.chipId+')':'');$('heap').textContent=(x.freeHeap/1024).toFixed(1)+' KB / '+((x.heapTotal||x.maxFreeBlockSize||x.freeHeap)/1024).toFixed(1)+' KB / '+(x.heapFragmentation??0)+'%';$('resetInfo').textContent=x.resetReason||'—';$('flashInfo').textContent=((x.sketchSize||0)/1024).toFixed(0)/* @if ota */+' KB / '+((x.freeSketchSpace||0)/1024).toFixed(0)+' KB'/* @else */+' KB'/* @endif */;$('fwInfo').textContent=(x.firmwareVersion||'—')+' ('+(x.firmwareTag||/* @if mqtt *//* @if ota */'IOT-FULL'/* @else */'GIENAH-RUST-IOT'/* @endif *//* @else */'GIENAH-RUST-IOT'/* @endif */)/* @if ota */+') · '+(x.otaStatus||'IDLE')/* @else */+')'/* @endif */;/* @if ota */lastBootId=x.bootId||lastBootId;if(!otaUploading){const ost=x.otaStatus||'IDLE',opct=Math.max(0,Math.min(100,x.otaProgress||0));$('otaBadge').textContent=ost;$('otaPctLabel').textContent=opct+'%';$('otaBar').style.width=opct+'%';if(x.otaMessage)$('otaDetail').textContent=x.otaMessage;if(ost==='REBOOT_PENDING'){setMsg('otaMsg','固件校验通过，设备正在重启切换新版本…',true);watchOtaReboot(lastBootId);}}/* @endif */;$('probeCount').textContent=x.wifiScanCount>=0?x.wifiScanCount+' 个':'—';$('probeInterval').textContent=(x.wifiProbeEnabled?x.wifiProbeInterval+'s':'已暂停');$('probeBadge').textContent=x.wifiScanning?'扫描中':'就绪';syncLedBtns(x.ledState||'OFF');
     /* @if mqtt */if(!mqttDraft && document.activeElement?.form!==$('mqttForm')){
         $('mqttHost').value=x.mqttHost||'';
         $('mqttPort').value=x.mqttPort||1883;
@@ -142,6 +156,79 @@ $('wifiForm').addEventListener('submit',async e=>{
 /* @if mqtt */let mqttDraft=false;
 $('mqttForm').addEventListener('input',()=>{mqttDraft=true;});
 $('mqttForm').addEventListener('submit',async e=>{e.preventDefault();$('saveBtn').disabled=true;try{const r=await fetch('/api/mqtt',{method:'POST',headers:{'X-CSRF-Token':csrf},body:new URLSearchParams(new FormData(e.target))});const j=await r.json();if(!r.ok)throw Error(j.error||'保存失败');mqttDraft=false;setMsg('msg','保存成功，正在连接 MQTT Broker。',true);/* @if panel-link */$('panelRefresh').click();/* @else */load();/* @endif */}catch(e){setMsg('msg',e.message,false);}finally{$('saveBtn').disabled=false;}});
+/* @endif *//* @if ota */$('otaFileForm').addEventListener('submit',async e=>{
+    e.preventDefault();
+    const input=$('otaFile'),btn=$('otaUploadBtn');
+    const file=input.files&&input.files[0];
+    if(!file){setMsg('otaMsg','请先选择 .bin 固件文件。',false);return;}
+    if(file.size<4096||file.size>983040){setMsg('otaMsg','固件大小须在 4 KB～960 KB 之间。',false);return;}
+    try{
+        const head=new Uint8Array(await file.slice(0,4).arrayBuffer());
+        const tail=new Uint8Array(await file.slice(file.size-16,file.size-12).arrayBuffer());
+        const tag=String.fromCharCode(tail[0],tail[1],tail[2],tail[3]);
+        if(head[0]!==0xE9||(tag!=='GNSE'&&tag!=='GNBE')){
+            setMsg('otaMsg','所选文件不是有效的 GienahOS ESP8266 升级包（缺少 0xE9 头或 GNSE/GNBE 容器尾，请选择构建生成的 update.bin）。',false);
+            return;
+        }
+    }catch(_){}
+    otaUploading=true;btn.disabled=true;$('otaPullBtn').disabled=true;
+    $('otaBadge').textContent='UPLOADING';
+    setMsg('otaMsg','正在流式上传并写入 Flash 暂存区，请勿关闭页面…',true);
+    const prevBoot=lastBootId;
+    await new Promise(resolve=>{
+        const xhr=new XMLHttpRequest();
+        xhr.open('POST','/api/ota/upload');
+        xhr.setRequestHeader('X-CSRF-Token',csrf);
+        xhr.setRequestHeader('Content-Type','application/octet-stream');
+        xhr.upload.onprogress=ev=>{
+            if(ev.lengthComputable){
+                const pct=Math.min(99,Math.round(ev.loaded*100/ev.total));
+                $('otaPctLabel').textContent=pct+'%';
+                $('otaBar').style.width=pct+'%';
+                $('otaDetail').textContent='已传输 '+(ev.loaded/1024).toFixed(1)+' / '+(ev.total/1024).toFixed(1)+' KB';
+            }
+        };
+        xhr.onload=()=>{
+            let data={};try{data=JSON.parse(xhr.responseText||'{}');}catch(_){}
+            if(xhr.status>=200&&xhr.status<300&&data.ok){
+                $('otaBadge').textContent='REBOOT_PENDING';
+                $('otaPctLabel').textContent='100%';
+                $('otaBar').style.width='100%';
+                $('otaDetail').textContent='校验通过，正在写入引导记录并重启';
+                setMsg('otaMsg','固件上传与 CRC32 复核通过！设备正在重启应用新版本…',true);
+                watchOtaReboot(prevBoot);
+            }else{
+                $('otaBadge').textContent='FAILED';
+                setMsg('otaMsg',data.error||('上传升级失败 (HTTP '+xhr.status+')'),false);
+            }
+            resolve();
+        };
+        xhr.onerror=()=>{
+            $('otaBadge').textContent='FAILED';
+            setMsg('otaMsg','上传连接中断，请检查网络后重试。',false);
+            resolve();
+        };
+        xhr.send(file);
+    });
+    otaUploading=false;btn.disabled=false;$('otaPullBtn').disabled=false;
+});
+$('otaUrlForm').addEventListener('submit',async e=>{
+    e.preventDefault();
+    const url=$('otaUrl').value.trim(),btn=$('otaPullBtn');
+    if(!/^http:\/\/\d{1,3}(?:\.\d{1,3}){3}(?::\d{1,5})?\/\S+$/.test(url)){
+        setMsg('otaMsg','请输入以 http://<IPv4>[:端口]/ 开头的固件下载地址。',false);return;
+    }
+    btn.disabled=true;$('otaUploadBtn').disabled=true;
+    try{
+        const r=await fetch('/api/ota',{method:'POST',headers:{'X-CSRF-Token':csrf},body:new URLSearchParams({url})});
+        const j=await r.json();
+        if(!r.ok)throw Error(j.error||'发起升级失败');
+        setMsg('otaMsg','已通知设备后台拉取固件，正在同步写入进度…',true);
+        load();
+    }catch(err){
+        setMsg('otaMsg',err.message,false);
+    }finally{btn.disabled=false;$('otaUploadBtn').disabled=false;}
+});
 /* @endif */$('logout').addEventListener('click',async()=>{try{await fetch('/api/logout',{method:'POST',headers:{'X-CSRF-Token':csrf}});}finally{location.replace('/login');}});
 /* @if panel-link */
 $('gatewayJump').addEventListener('click',()=>{

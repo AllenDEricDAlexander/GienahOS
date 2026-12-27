@@ -904,9 +904,14 @@ impl Core {
         let conn = self.connections.get(device);
         let online = conn.is_some_and(Connection::fresh);
         let gateway_online = conn.is_some();
+        let gateway_report_age_ms = conn
+            .and_then(|c| c.last_telemetry)
+            .map(|at| at.elapsed().as_millis() as u64);
         let last_report = latest.as_ref().map(|t| &t.value);
         let telemetry =
             last_report.filter(|t| conn.map_or(true, |c| c.boot == t.identity.gateway_boot));
+        // Do not inherit a report from a previous connection, even on the same boot.
+        let uart_online = gateway_report_age_ms.and(telemetry).map(|t| t.online);
         let last_sample_at = last_sample
             .as_ref()
             .map(|t| t.at - TimeDelta::milliseconds(i64::from(t.value.sample_age_ms.unwrap_or(0))));
@@ -921,6 +926,7 @@ impl Core {
         let mut alarms = alarms(
             supported,
             gateway_online,
+            gateway_report_age_ms,
             online,
             sample.as_ref(),
             metrics_current,
@@ -950,6 +956,8 @@ impl Core {
             device_id: device.into(),
             supported,
             gateway_online,
+            gateway_report_age_ms,
+            uart_online,
             online,
             stale,
             gateway_boot: conn
@@ -986,6 +994,7 @@ impl Core {
 fn alarms(
     supported: bool,
     gateway_online: bool,
+    gateway_report_age_ms: Option<u64>,
     online: bool,
     sample: Option<&PanelSample>,
     metrics: Option<&Timed<LinkMetrics>>,
@@ -1004,6 +1013,14 @@ fn alarms(
     }
     if !gateway_online {
         add("GATEWAY_OFFLINE", "ERROR", "ESP8266 网关未连接");
+    } else if gateway_report_age_ms.is_none() {
+        add("GATEWAY_REPORT_PENDING", "WARN", "等待网关首次上报");
+    } else if gateway_report_age_ms.is_some_and(|age| age > u64::from(FRESH_MS)) {
+        add(
+            "GATEWAY_REPORT_STALE",
+            "WARN",
+            "网关上报超时，UART 状态未知",
+        );
     } else if !online {
         add(
             "PANEL_UNREACHABLE",

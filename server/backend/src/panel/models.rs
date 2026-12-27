@@ -307,7 +307,10 @@ pub struct Alarm {
 pub struct PanelView {
     pub device_id: String,
     pub supported: bool,
+    /// MQTT still owns a session. This alone does not imply a responsive gateway.
     pub gateway_online: bool,
+    pub gateway_report_age_ms: Option<u64>,
+    pub uart_online: Option<bool>,
     pub online: bool,
     pub stale: bool,
     pub gateway_boot: Option<u32>,

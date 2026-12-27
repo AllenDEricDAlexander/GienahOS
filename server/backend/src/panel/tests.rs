@@ -522,3 +522,49 @@ fn expected_identity_rejects_stale_page_without_creating_a_command() {
     });
     assert!(matches!(dispatch,Err(ApiError::Conflict(message)) if message.contains("刷新")));
 }
+
+#[test]
+fn broker_ownership_does_not_mean_a_fresh_gateway_or_uart() {
+    let svc = PanelService::open(None).unwrap();
+    svc.connected(CLIENT, 1);
+    report(&svc, 1, 100);
+    let first = svc.snapshot(DEVICE).unwrap();
+    assert!(first.online && first.gateway_online);
+    assert_eq!(first.uart_online, Some(true));
+    assert!(first.gateway_report_age_ms.unwrap() < u64::from(FRESH_MS));
+
+    let stale = Instant::now() - Duration::from_secs(6);
+    svc.core
+        .lock()
+        .connections
+        .get_mut(DEVICE)
+        .unwrap()
+        .last_telemetry = Some(stale);
+    svc.maintain();
+    let timed_out = svc.snapshot(DEVICE).unwrap();
+    assert!(!timed_out.online && timed_out.gateway_online);
+    assert_eq!(timed_out.uart_online, Some(true)); // Last report, not permission to control.
+    assert!(timed_out.gateway_report_age_ms.unwrap() >= 6000);
+    assert_eq!(timed_out.alarms[0].code, "GATEWAY_REPORT_STALE");
+
+    let offline = json!({"deviceId": DEVICE, "gatewayBoot":42, "panelBoot":76,
+        "session":3, "gatewayTick":110, "online":false, "sample":null, "sampleAgeMs":null});
+    svc.ingest(
+        DEVICE,
+        PanelTopic::Telemetry,
+        1,
+        &serde_json::to_vec(&offline).unwrap(),
+    );
+    let disconnected = svc.snapshot(DEVICE).unwrap();
+    assert_eq!(disconnected.uart_online, Some(false));
+    assert_eq!(disconnected.alarms[0].code, "PANEL_UNREACHABLE");
+
+    svc.disconnected(CLIENT, 1);
+    svc.connected(CLIENT, 2);
+    let pending = svc.snapshot(DEVICE).unwrap();
+    assert_eq!(pending.gateway_report_age_ms, None);
+    assert_eq!(pending.uart_online, None);
+    assert_eq!(pending.alarms[0].code, "GATEWAY_REPORT_PENDING");
+    report(&svc, 2, 120);
+    assert!(svc.snapshot(DEVICE).unwrap().online);
+}

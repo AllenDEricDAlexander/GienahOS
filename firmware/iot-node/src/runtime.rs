@@ -34,7 +34,7 @@ fn station_status() -> WifiStationStatus {
 #[cfg(feature = "web")]
 fn http_task(_arg: *mut ()) {
     let mut server = HttpRuntime::new();
-    let heartbeat = service_heartbeat();
+    let heartbeat = service_heartbeat("iot_http");
     loop {
         if let Some(client) = &heartbeat {
             client.pulse();
@@ -44,9 +44,12 @@ fn http_task(_arg: *mut ()) {
     }
 }
 
-fn service_heartbeat() -> Option<gienah_os_core::watchdog::Client> {
+fn service_heartbeat(name: &'static str) -> Option<gienah_os_core::watchdog::Client> {
     if gienah_os_core::watchdog::status().enabled {
-        Some(gienah_os_core::watchdog::subscribe(10_000).expect("IoT heartbeat capacity"))
+        Some(
+            gienah_os_core::watchdog::subscribe_named(name, 10_000)
+                .expect("IoT heartbeat capacity"),
+        )
     } else {
         None
     }
@@ -54,7 +57,11 @@ fn service_heartbeat() -> Option<gienah_os_core::watchdog::Client> {
 
 fn network_task(_arg: *mut ()) {
     let mut network = NetworkRuntime::new();
-    let heartbeat = service_heartbeat();
+    let heartbeat = service_heartbeat(if cfg!(feature = "mqtt") {
+        "iot_mqtt"
+    } else {
+        "iot_net"
+    });
     loop {
         if let Some(client) = &heartbeat {
             client.pulse();

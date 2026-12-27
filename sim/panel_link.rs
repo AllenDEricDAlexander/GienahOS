@@ -107,7 +107,7 @@ fn task(_: *mut ()) {
     let role = ROLE.try_with(Option::take).flatten().expect("link role");
     let client = watchdog::status()
         .enabled
-        .then(|| watchdog::subscribe(1000).expect("link heartbeat"));
+        .then(|| watchdog::subscribe_named("link_test", 1000).expect("link heartbeat"));
     let mut decoder = Decoder::new();
     let mut fixture: Option<Fixture> = None;
     write(b"LINK_READY\0");

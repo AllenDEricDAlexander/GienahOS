@@ -22,7 +22,7 @@ fn worker(_: *mut ()) {
     iot::init_iot_nonblocking("", "", "", 0);
     let client = watchdog::status()
         .enabled
-        .then(|| watchdog::subscribe(10_000).expect("gateway watchdog"));
+        .then(|| watchdog::subscribe_named("node_gateway", 10_000).expect("gateway watchdog"));
     let mut uart = Uart::default();
     let mut network_at = tick_count().wrapping_sub(5);
     loop {

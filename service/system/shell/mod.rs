@@ -887,7 +887,7 @@ impl Input {
 fn shell_task_main(_arg: *mut ()) {
     let mut input = Input::new();
     let heartbeat = if watchdog::status().enabled {
-        Some(watchdog::subscribe(10_000).expect("shell heartbeat"))
+        Some(watchdog::subscribe_named("os_shell", 10_000).expect("shell heartbeat"))
     } else {
         None
     };

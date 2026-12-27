@@ -55,7 +55,7 @@ static STATUS: Mutex<RefCell<Option<Observation>>> = Mutex::new(RefCell::new(Non
 
 pub(super) fn start(port: PanelUart, boot: u32) -> Result<(), KernelError> {
     let heartbeat = if cfg!(feature = "watchdog") {
-        Some(watchdog::subscribe(1000)?)
+        Some(watchdog::subscribe_named("panel_link", 1000)?)
     } else {
         None
     };

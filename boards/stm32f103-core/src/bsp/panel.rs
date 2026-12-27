@@ -111,25 +111,34 @@ pub fn start(pins: Pins) -> Result<(), KernelError> {
     shell::spawn_shell_task(2, 5120)?;
     #[cfg(feature = "qemu-link")]
     gienah_os::qemu_sim::panel_link::start_panel(sample, |value| IO.set_brightness(value).ok())?;
-    let heartbeat = || -> Result<_, KernelError> {
+    let heartbeat = |name: &'static str| -> Result<_, KernelError> {
         if cfg!(feature = "watchdog") {
-            Ok(Some(watchdog::subscribe(1000)?))
+            Ok(Some(watchdog::subscribe_named(name, 1000)?))
         } else {
             Ok(None)
         }
     };
-    let inputs = KeyTask::new(&APP, pins.keys, heartbeat()?);
-    let outputs = SignalTask::new(&APP, pins.signals, heartbeat()?);
+    let inputs = KeyTask::new(&APP, pins.keys, heartbeat(KeyTask::<platform::Keys>::NAME)?);
+    let outputs = SignalTask::new(
+        &APP,
+        pins.signals,
+        heartbeat(SignalTask::<platform::Signals>::NAME)?,
+    );
     let keys = singleton!(: KeyTask<platform::Keys> = inputs).unwrap();
     let signals = singleton!(: SignalTask<platform::Signals> = outputs).unwrap();
     keys.start(singleton!(: [u8; 768] = [0; 768]).unwrap())?;
     signals.start(singleton!(: [u8; 768] = [0; 768]).unwrap())?;
 
     let bus = gienah_os::device::find("i2c0").expect("panel bus");
-    let sensor = SensorTask::new(&SENSORS, pins.light, bus, heartbeat()?);
+    let sensor = SensorTask::new(
+        &SENSORS,
+        pins.light,
+        bus,
+        heartbeat(SensorTask::<platform::Light>::NAME)?,
+    );
     let task = singleton!(: SensorTask<platform::Light> = sensor).unwrap();
     task.start(singleton!(: [u8; 2048] = [0; 2048]).unwrap())?;
-    IO.attach(pins.peripherals, bus, heartbeat()?);
+    IO.attach(pins.peripherals, bus, heartbeat(Devices::NAME)?);
     IO.start(singleton!(: [u8; 3072] = [0; 3072]).unwrap())?;
     #[cfg(feature = "panel-link")]
     {

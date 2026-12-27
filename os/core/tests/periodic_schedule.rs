@@ -166,6 +166,7 @@ fn static_start_and_periodic_loop_use_the_normal_scheduler() {
                 assert_eq!(kernel::current_task_id().unwrap().slot_index(), 0);
                 // Idle is schedulable while both services are blocked or
                 // suspended. Model dispatch of the high task 3 ticks late.
+                assert_eq!(stats(kernel::current_task_id().unwrap()), None);
                 advance(8);
                 assert_eq!(kernel::tick_count(), 8);
             }
@@ -244,6 +245,38 @@ fn static_start_and_periodic_loop_use_the_normal_scheduler() {
             completed_runs: 1,
             skipped_releases: 1,
             max_start_delay_ticks: 0,
+            max_elapsed_ticks: 5,
+        })
+    );
+
+    // Late dispatch by several complete periods also skips releases even
+    // when the eventual step is short. The phase remains unchanged.
+    advance(12);
+    host_mock::set_yield_hook(Some(Box::new(move || {
+        assert_eq!(
+            kernel::task_info(replacement).unwrap().state,
+            TaskState::Blocked {
+                wake_tick: Some(60)
+            }
+        );
+        scheduler::test_step_switch();
+        advance(2);
+        scheduler::test_step_switch();
+    })));
+    schedule
+        .run_step(|now| {
+            assert_eq!(now, 57);
+            advance(1);
+        })
+        .unwrap();
+    host_mock::set_yield_hook(None);
+    assert_eq!(kernel::tick_count(), 60);
+    assert_eq!(
+        stats(replacement),
+        Some(PeriodicStats {
+            completed_runs: 2,
+            skipped_releases: 3,
+            max_start_delay_ticks: 12,
             max_elapsed_ticks: 5,
         })
     );

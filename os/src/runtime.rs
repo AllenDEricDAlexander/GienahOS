@@ -15,11 +15,7 @@ pub fn probe() {
 /// Register commands before the first task or SDK poll.
 #[cfg(feature = "shell")]
 pub fn diagnostics() -> Result<(), KernelError> {
-    shell::register_command(
-        "sys",
-        "RTOS services, memory, sleep and watchdog status",
-        system,
-    )?;
+    shell::register_command("sys", "RTOS status | timers | periodic | watchdog", system)?;
     shell::register_command("parts", "Validated NOR partition map", partitions)?;
     #[cfg(all(
         feature = "qemu",
@@ -51,7 +47,29 @@ pub fn start_shell() -> Result<(), KernelError> {
 }
 
 #[cfg(feature = "shell")]
-fn system(_args: &str, out: &mut dyn Write) {
+fn system(args: &str, out: &mut dyn Write) {
+    match args.trim() {
+        "" => {}
+        "timers" => {
+            let t = timer::diagnostics();
+            let _ = writeln!(out, "Timers registered={} active={} dispatching={} callbacks={} missed={} max_late_ticks={}",
+                t.registered, t.active, t.dispatching, t.callbacks, t.missed_periods, t.max_lateness_ticks);
+            return;
+        }
+        #[cfg(not(feature = "sdk-hosted"))]
+        "periodic" => return periodic_tasks(out),
+        #[cfg(not(feature = "sdk-hosted"))]
+        "watchdog" => return heartbeats(out),
+        #[cfg(feature = "sdk-hosted")]
+        "periodic" | "watchdog" => {
+            let _ = writeln!(out, "Scheduler and watchdog owner=SDK");
+            return;
+        }
+        _ => {
+            let _ = writeln!(out, "Usage: sys [timers|periodic|watchdog]");
+            return;
+        }
+    }
     let runner = if cfg!(feature = "sdk-hosted") {
         "sdk"
     } else {
@@ -93,6 +111,54 @@ fn system(_args: &str, out: &mut dyn Write) {
     if let Ok(cause) = device::with_sys_control(|s| Ok(s.reset_reason())) {
         let _ = writeln!(out, "Reset={}", cause);
     }
+}
+
+#[cfg(all(feature = "shell", not(feature = "sdk-hosted")))]
+fn periodic_tasks(out: &mut dyn Write) {
+    let mut count = 0;
+    for slot in 1..gienah_kernel::config::MAX_TASKS {
+        let Some((id, name)) = gienah_kernel::scheduler::task_identity(slot) else {
+            continue;
+        };
+        if let Some(s) = crate::periodic::stats(id) {
+            let _ = writeln!(
+                out,
+                "{} runs={} skipped={} max_start_delay_ticks={} max_elapsed_ticks={}",
+                name,
+                s.completed_runs,
+                s.skipped_releases,
+                s.max_start_delay_ticks,
+                s.max_elapsed_ticks
+            );
+            count += 1;
+        }
+    }
+    let _ = writeln!(out, "Periodic tasks={}", count);
+}
+
+#[cfg(all(feature = "shell", not(feature = "sdk-hosted")))]
+fn heartbeats(out: &mut dyn Write) {
+    let mut clients = [watchdog::ClientStatus::default(); watchdog::MAX_CLIENTS];
+    let wd = watchdog::diagnostics(&mut clients);
+    if let Some(miss) = wd.first_expired {
+        let _ = writeln!(
+            out,
+            "First expired={} at={} age_ticks={} budget_ticks={}",
+            miss.name, miss.detected_at, miss.age_ticks, miss.budget_ticks
+        );
+    }
+    for c in &clients[..wd.status.clients] {
+        let _ = writeln!(
+            out,
+            "{} age_ticks={} budget_ticks={}",
+            c.name, c.age_ticks, c.budget_ticks
+        );
+    }
+    let _ = writeln!(
+        out,
+        "Watchdog clients={} expired={}",
+        wd.status.clients, wd.status.expired
+    );
 }
 
 #[cfg(feature = "shell")]

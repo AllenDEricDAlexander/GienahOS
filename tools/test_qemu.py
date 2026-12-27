@@ -684,8 +684,8 @@ def test_plan(plan, image):
         else:
             s.cmd("stats", "Unknown command")
         if plan.profile == "core":
-            for _ in range(2):
-                s.cmd("rt-test", "RT PASS", "mutex=10 flags=2 reaped=5 idle=ok heap=restored",
+            for command in ("rt-test", "rt-test late-worker"):
+                s.cmd(command, "RT PASS", "mutex=10 flags=2 reaped=5 idle=ok heap=restored",
                       "notify=irq timeout=ok")
             s.cmd("sys timers", "registered=0 active=0 dispatching=0 callbacks=2 missed=0")
             s.cmd("sys periodic", "Periodic tasks=0")

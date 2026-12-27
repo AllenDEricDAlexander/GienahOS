@@ -72,15 +72,22 @@ fn check_notifications(me: TaskId) -> Result<(), KernelError> {
 }
 
 fn high(_: *mut ()) {
+    // Spawn can dispatch this task before the shell has even created
+    // the CPU-bound worker. Measure preemption only after that worker
+    // has actually run. It never makes a kernel call or yields.
+    let setup = tick_count();
+    while WORK.load(Ordering::Acquire) == 0 {
+        if tick_count().wrapping_sub(setup) >= 100 {
+            STOP.store(true, Ordering::Release);
+            let _ = RESULTS.try_send(0);
+            return;
+        }
+        delay_ticks(1);
+    }
     let start = tick_count();
     delay_ticks(25);
-    let spins = WORK.load(Ordering::Acquire);
     STOP.store(true, Ordering::Release);
-    let _ = RESULTS.try_send(if spins != 0 {
-        tick_count().wrapping_sub(start)
-    } else {
-        0
-    });
+    let _ = RESULTS.try_send(tick_count().wrapping_sub(start));
 }
 
 fn busy(_: *mut ()) {
@@ -103,7 +110,7 @@ fn flag_waiter(_: *mut ()) {
     let _ = RESULTS.try_send(bits.unwrap_or(0));
 }
 
-fn check() -> Result<(u32, u32, u32), KernelError> {
+fn check(stage: &mut &'static str, late_worker: bool) -> Result<(u32, u32, u32), KernelError> {
     let me = current_task_id().ok_or(KernelError::NotInTaskContext)?;
     let baseline = SYSTEM_HEAP.stats();
     let before = gienah_kernel::task_resource_stats();
@@ -112,9 +119,15 @@ fn check() -> Result<(u32, u32, u32), KernelError> {
         return Err(KernelError::OutOfMemory);
     }
     while RESULTS.try_receive().is_some() {}
+    *stage = "preemption";
     STOP.store(false, Ordering::Release);
     WORK.store(0, Ordering::Release);
     spawn("preempt", 9, STACK, high, null_mut())?;
+    if late_worker {
+        // Deliberately create the second task after the old 25-tick
+        // observation window would have ended.
+        delay_ticks(30);
+    }
     spawn("busy", 5, STACK, busy, null_mut())?;
     let elapsed = RESULTS.receive(Timeout::Ticks(150))?;
     delay_ticks(4); // let idle reclaim both stacks
@@ -122,6 +135,7 @@ fn check() -> Result<(u32, u32, u32), KernelError> {
         return Err(KernelError::Timeout);
     }
 
+    *stage = "mutex";
     let mut contested = LOCK.try_lock()?;
     *contested = 0;
     let unrelated = OTHER.try_lock()?;
@@ -138,6 +152,7 @@ fn check() -> Result<(u32, u32, u32), KernelError> {
         return Err(KernelError::NotOwner);
     }
 
+    *stage = "events";
     FLAGS.clear_bits(u32::MAX);
     spawn("flags1", 8, STACK, flag_waiter, null_mut())?;
     spawn("flags2", 7, STACK, flag_waiter, null_mut())?;
@@ -156,6 +171,7 @@ fn check() -> Result<(u32, u32, u32), KernelError> {
         return Err(KernelError::WouldBlock);
     }
     delay_ticks(5);
+    *stage = "idle";
     let lock = power::stay_awake();
     let sleeps = power::idle_waits();
     delay_ticks(3);
@@ -164,9 +180,14 @@ fn check() -> Result<(u32, u32, u32), KernelError> {
     }
     drop(lock);
     delay_ticks(3);
+    *stage = "notifications";
     check_notifications(me)?;
     #[cfg(target_arch = "xtensa")]
-    check_delayed_tick()?;
+    {
+        *stage = "elapsed_ticks";
+        check_delayed_tick()?;
+    }
+    *stage = "reaping";
     let reaped = gienah_kernel::task_resource_stats()
         .reaped_tasks
         .wrapping_sub(before.reaped_tasks);
@@ -179,8 +200,18 @@ fn check() -> Result<(u32, u32, u32), KernelError> {
     Ok((elapsed, WORK.load(Ordering::Acquire), reaped))
 }
 
-pub fn command(_: &str, out: &mut dyn Write) {
-    match check() {
+pub fn command(args: &str, out: &mut dyn Write) {
+    let late_worker = match args.trim() {
+        "" => false,
+        "late-worker" => true,
+        _ => {
+            let _ = writeln!(out, "Usage: rt-test [late-worker]");
+            return;
+        }
+    };
+    let mut stage = "resources";
+    let start = tick_count();
+    match check(&mut stage, late_worker) {
         Ok((elapsed, spins, reaped)) => {
             let _ = writeln!(
                 out,
@@ -189,7 +220,14 @@ pub fn command(_: &str, out: &mut dyn Write) {
             );
         }
         Err(e) => {
-            let _ = writeln!(out, "RT FAIL {:?}", e);
+            let _ = writeln!(
+                out,
+                "RT FAIL {:?} stage={} elapsed={} spins={}",
+                e,
+                stage,
+                tick_count().wrapping_sub(start),
+                WORK.load(Ordering::Acquire)
+            );
         }
     }
 }

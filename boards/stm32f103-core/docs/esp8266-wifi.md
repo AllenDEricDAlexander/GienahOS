@@ -72,6 +72,8 @@ STM32 在业务层拥有联网能力。比如读取光照、通过网络上报�
 - ESP8266 ROM 下载仍用 GPIO1、GPIO3。应用初始化后切换 UART0 至 GPIO13、GPIO15，独占业务串口，停用同一串口的 Shell。常规诊断进入 RAM 日志，禁止把文本混到协议中。UART1 只有发送能力，GPIO2 还与 LED 共用。GPIO15 在复位采样时必须保持低，PB11 配置为无上拉高阻输入。自制板若要加隔离电路，先检查 GPIO5 与原 I²C 时钟的冲突。[乐鑫 UART 交换电路](https://documentation.espressif.com/esp8266_hardware_design_guidelines_en.pdf#page=16) · [启动电平](https://docs.espressif.com/projects/esptool/en/latest/esp8266/advanced-topics/boot-mode-selection.html) · [NodeMCU 引脚](https://github.com/esp8266/Arduino/blob/master/variants/nodemcu/pins_arduino.h)
 - [ESP 接收中断](../../esp8266-onboard-wifi/csrc/panel_uart.c) 与 FIFO 搬运函数驻留 IRAM。1 KiB 接收环承接突发数据，SDK 每次回调先处理板间通信，再推进 HTTP 和 MQTT。发送只在 FIFO 可容纳整帧时进行。硬件错误、溢出及恢复会计数，遇到丢字节时重新寻找分帧边界。
 
+STM32 的 [通信任务](../src/bsp/panel/link.rs) 在收到帧结束符或串口接收错误时，由 USART3 中断定向唤醒。连续多帧可以共用一次唤醒，字节保存在环形缓冲区里。没有输入时，任务最多等待 20 ms 就会处理心跳、重试和离线检测。LM3S 仿真使用 PL011，每 2 ms 轮询一次。要检查 USART3 的实际中断路径，可按本文末尾的方法在 QEMU 中运行 STM32 的 `factory.bin`。在 STM32 Shell 输入 `sys watchdog` 可以检查 `panel_link` 的心跳，`sys periodic` 列出按键、声光、传感器等周期任务。
+
 **一个 USB 数据通道就能分两次刷写。两板同时运行仍需要同时得到稳定供电。**
 
 1. 准备实板验收时，先断开两板信号线。用唯一 USB 线接 ESP8266，核对型号及容量、备份现有固件与配置，再刷网关镜像。通过 Wi-Fi 验证本地 Web，未接面板应显示“面板未连接”。

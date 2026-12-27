@@ -29,7 +29,7 @@ make qemu PROFILE=lab
 | 位置 | 职责 |
 | --- | --- |
 | [bootloader/](bootloader/README.md) | 镜像校验、引导记录、选槽与试启动。各平台独立链接 |
-| [kernel/](kernel/src/lib.rs) | CPU 上下文、中断、抢占调度、任务、队列、信号量、互斥锁、堆分配器 |
+| [kernel/](kernel/src/lib.rs) | CPU 上下文、中断、抢占调度、任务、[定向通知](kernel/src/scheduler/notification.rs)、队列、信号量、互斥锁、堆分配器 |
 | [hal/](hal/gienah-hal/src/lib.rs) | 硬件接口及各芯片寄存器、时钟、引脚、总线和 Flash 实现 |
 | [os/core/](os/core/src/lib.rs) | [周期任务](os/core/src/periodic.rs)、设备注册、资源占用、I/O、内存观测、定时器、事件组、存储、文件、空闲等待与看门狗 |
 | [drivers/](drivers/lib.rs) | SSD1306、串口 AT Wi-Fi、BLE、ESP-AT 多连接网络驱动 |
@@ -200,9 +200,14 @@ ESP8266 的配置构建在缓存目录创建独立的 [Xtensa Cargo 工作区](t
 
 ## 运行时接口
 
+[RTOS 使用指南](os/README.md) 介绍任务间通信的选择、周期与超时的计算方式，以及如何定位任务延迟和看门狗超时。
+
 | 命令或 API | 用途 |
 | --- | --- |
 | `ps`、`free`、`sys`、`uptime` | 基础与继承优先级、栈水位、最大空闲块、分配失败、任务回收、定时器、空闲等待、看门狗状态 |
+| `sys periodic` | 各周期任务完成次数、跳过的周期数、最大启动延迟和最大单次耗时 |
+| `sys timers` | 软件定时器注册数、活跃数、回调次数、合并的周期数和最大延迟 |
+| `sys watchdog` | 心跳来源、距上次心跳的时间、各自的超时阈值和首次超时记录 |
 | `dev`、`dev scan`、`dev detach disp0` | 设备实例、在线状态、探测和卸载。过期句柄不能访问新设备 |
 | `gpio mode`、`gpio set`、`pwm set`、`pwm off`、`adc`、`i2c scan` | 按板级引脚和总线保留关系访问外设 |
 | `board keys`、`board led1 on`、`board lcd`、`board eeprom 0`、`board sram` | ZET6 的按键、LED、TFT、EEPROM 和外部 SRAM 检查。`panel` 用 `board sram check` 检查独立分配的缓冲区 |
@@ -248,7 +253,7 @@ make check            # 上述主机、QEMU 和硬件构建回归
 make test-stress      # 另跑持续负载、反复创建和回收、文件重挂载
 ```
 
-原生 QEMU 执行编译出的 CPU 指令、时钟中断、抢占与上下文切换。Xtensa 使用 `lx60-nommu / lx106`，ARM 使用 `lm3s6965evb / cortex-m3`。在 `core` 的串口运行 `rt-test`，可检查忙循环抢占、多锁优先级继承、多任务事件唤醒和退出后的堆回收。测试还会将 `ps` 的实际任务与栈容量逐项对照构建清单。
+原生 QEMU 执行编译出的 CPU 指令、时钟中断、抢占与上下文切换。Xtensa 使用 `lx60-nommu / lx106`，ARM 使用 `lm3s6965evb / cortex-m3`。在 `core` 的串口运行 `rt-test`，可检查忙循环抢占、多锁优先级继承、多任务事件唤醒、定时器中断定向通知、等待超时和退出后的堆回收。LX106 还会模拟连续 6 个节拍无法响应定时中断，检查恢复后系统时钟是否追上。测试会将 `ps` 的实际任务与栈容量逐项对照构建清单。
 
 `make test-profile PROFILE=panel` 在 QEMU 中注入四个按钮的电平，检查消抖、SOS 联动、显示任务、GPIO 占用保护、光照迟滞、六轴采样和传感器重连，也覆盖触屏校准、时钟跨日、PA1 模式互斥、NEC 按键映射与灯效控制。仿真不能判断实物按键接线、蜂鸣器音量和屏幕实际颜色。
 

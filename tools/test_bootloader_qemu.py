@@ -14,6 +14,7 @@ import select
 import subprocess
 import time
 
+from firmware import STM32_RELEASE_ENV
 from stm32_boot_image import LAYOUTS, build_image
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -55,7 +56,10 @@ def build(target_dir, name, *, features=(), boot_firmware=False, offline=False, 
             command += ["--features", ",".join(features)]
         if offline:
             command.append("--offline")
-        subprocess.run(command, cwd=ROOT, check=True)
+        # Pack the physical image with the same size optimization as the
+        # firmware builder, retaining this test's default task/timer quotas.
+        env = None if "qemu" in features else {**os.environ, **STM32_RELEASE_ENV}
+        subprocess.run(command, cwd=ROOT, check=True, env=env)
 
     if not elf.is_file():
         raise FileNotFoundError(elf)

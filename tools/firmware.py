@@ -56,6 +56,8 @@ def startup_file(plan):
 
 
 THUMB = "thumbv7m-none-eabi"
+# The F103C8 shares 64 KiB between the loader, application and metadata.
+STM32_RELEASE_ENV = {"CARGO_PROFILE_RELEASE_OPT_LEVEL": "z"}
 XTENSA = "xtensa-esp8266-none-elf"
 DEFAULT_FIRMWARE_VERSION = "2.0.0-gienah"
 
@@ -81,8 +83,7 @@ def environment(plan, version: str | None = None):
     else:
         env.pop("GIENAH_FIRMWARE_VERSION", None)
     if plan.board in STM32:
-        # The physical F103C8 has 64 KiB, including loader and metadata.
-        env["CARGO_PROFILE_RELEASE_OPT_LEVEL"] = "z"
+        env.update(STM32_RELEASE_ENV)
     else:
         candidates = [
             p

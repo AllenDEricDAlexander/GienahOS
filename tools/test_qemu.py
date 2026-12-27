@@ -295,8 +295,10 @@ def exercise_panel(s):
     s.cmd("board mpu y-", "Simulated mpu y-")
     settled_motion((0, -1000, 0))
     s.cmd("sensors save", "store=saved")
-    exercise_panel_io(s)
     s.cmd("io config", "store=empty")
+    exercise_panel_io(s)
+    # Touch saved 48, and the final manual change to 58 is still pending.
+    s.cmd("io config", "store=modified", "brightness=58")
     s.cmd("sensors dark", "theme=dark")
     s.cmd("io brightness 63", "brightness=63")
     s.cmd("io config save", "store=saved", "theme=dark", "brightness=63")
@@ -360,6 +362,9 @@ def exercise_panel_io(s):
     s.cmd("io", "mode=chase", "taps=2")
     tap(210, 155)
     s.cmd("io", "brightness=48")
+    # Fixed brightness is persisted asynchronously, even without config save.
+    s.until("io", "brightness_store=saved error=None", timeout=6)
+    s.cmd("board eeprom 0", "24C02[0]=0x50")
     tap(411, 117)
     s.cmd("io", "running=false")
     tap(411, 117)

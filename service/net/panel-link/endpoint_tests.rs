@@ -1,7 +1,7 @@
 extern crate std;
 
 use super::*;
-use crate::panel_link::{PanelEndpoint, UartStats, PING};
+use crate::panel_link::{PanelEndpoint, SampleHistory, UartStats, PING};
 use crate::panel_wire::{Decoder, MAX_WIRE};
 use std::{collections::VecDeque, vec::Vec};
 
@@ -68,6 +68,11 @@ fn panel() -> PanelEndpoint {
     )
 }
 
+// Each test runs its own panel sample clock, including in parallel runs.
+std::thread_local! {
+    static SAMPLE_TICK: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+}
+
 struct Pair {
     panel: PanelEndpoint,
     gateway: GatewayEndpoint,
@@ -77,14 +82,18 @@ struct Pair {
 }
 
 impl Pair {
-    fn connect() -> Self {
-        let mut pair = Self {
-            panel: panel(),
+    fn new(panel: PanelEndpoint) -> Self {
+        Self {
+            panel,
             gateway: GatewayEndpoint::new(45),
             p: Io::default(),
             g: Io::default(),
             events: Vec::new(),
-        };
+        }
+    }
+
+    fn connect() -> Self {
+        let mut pair = Self::new(panel());
         for t in 0..4 {
             pair.cycle(t);
         }
@@ -92,21 +101,31 @@ impl Pair {
         pair
     }
     fn cycle(&mut self, t: u32) {
+        self.exchange(t, true, None);
+    }
+
+    fn exchange(&mut self, t: u32, connected: bool, history: Option<&mut SampleHistory>) {
         self.g.deliver(&mut self.p);
         self.gateway.poll(
             t,
             &mut self.g,
             GatewayStatus {
-                wifi: true,
-                mqtt: true,
+                wifi: connected,
+                mqtt: connected,
                 rssi: -45,
                 ..Default::default()
             },
             |ev| self.events.push(ev),
         );
         self.p.deliver(&mut self.g);
-        self.panel.poll(t, &mut self.p);
+        if let Some(history) = history {
+            SAMPLE_TICK.set(t);
+            self.panel.poll_with_history(t, &mut self.p, history);
+        } else {
+            self.panel.poll(t, &mut self.p);
+        }
     }
+
     fn request(&mut self, now: u32) {
         self.gateway
             .set_brightness(now, &mut self.g, 1, 75, 5000, |e| self.events.push(e));
@@ -361,85 +380,41 @@ fn same_id_panel_reset_restarts_event_counter_without_hiding_new_events() {
         .collect();
     assert_eq!(sessions, [first, next]);
 }
-#[test]
-fn negotiated_backfill_is_paced_fenced_and_independent_of_liveness() {
-    use crate::panel_link::{SampleHistory, HISTORY_READ, HISTORY_REPLY};
-    use core::sync::atomic::{AtomicU32, Ordering};
-    static TICK: AtomicU32 = AtomicU32::new(0);
-    let mut panel = PanelEndpoint::new(
+/// Leave the first history reply on the wire after a six-second outage.
+fn recovering_pair() -> (Pair, SampleHistory) {
+    let mut pair = Pair::new(PanelEndpoint::new(
         17,
         || Sample {
-            tick_ms: TICK.load(Ordering::Relaxed),
+            tick_ms: SAMPLE_TICK.get(),
             brightness: 71,
             ..Default::default()
         },
         Some,
-    );
-    let mut history = SampleHistory::new();
-    let mut gateway = GatewayEndpoint::new(45);
-    let mut g = Io::default();
-    let mut p = Io::default();
-    let cycle = |t,
-                 connected,
-                 gateway: &mut GatewayEndpoint,
-                 panel: &mut PanelEndpoint,
-                 h: &mut SampleHistory,
-                 g: &mut Io,
-                 p: &mut Io| {
-        TICK.store(t, Ordering::Relaxed);
-        g.deliver(p);
-        gateway.poll(
-            t,
-            g,
-            GatewayStatus {
-                wifi: connected,
-                mqtt: connected,
-                ..Default::default()
-            },
-            |_| {},
-        );
-        p.deliver(g);
-        panel.poll_with_history(t, p, h);
-    };
-    for t in 0..=6504 {
-        cycle(
-            t,
-            t < 100 || t >= 6500,
-            &mut gateway,
-            &mut panel,
-            &mut history,
-            &mut g,
-            &mut p,
-        );
-        if t == 5 {
-            let first = gateway.snapshot(t);
-            gateway.sample_stored(
-                t,
-                45,
-                17,
-                first.session,
-                first.sample.unwrap().tick_ms,
-                false,
-            );
+    ));
+    let mut ring = SampleHistory::new();
+    for t in 0..=6505 {
+        pair.exchange(t, !(100..6500).contains(&t), Some(&mut ring));
+        if t == 5 || t == 6504 {
+            let s = pair.gateway.snapshot(t);
+            pair.gateway
+                .sample_stored(t, 45, 17, s.session, s.sample.unwrap().tick_ms, false);
         }
     }
-    let s = gateway.snapshot(6504);
+    (pair, ring)
+}
+
+#[test]
+fn negotiated_backfill_is_paced_fenced_and_independent_of_liveness() {
+    use crate::panel_link::{HISTORY_READ, HISTORY_REPLY};
+    let (mut pair, mut ring) = recovering_pair();
+    let s = pair.gateway.snapshot(6505);
     assert_eq!(
-        gateway.history_stats().capacity,
+        pair.gateway.history_stats().capacity,
         crate::panel_link::HISTORY_CAPACITY as u32
     );
     let latest = s.sample.unwrap().tick_ms;
-    gateway.sample_stored(6504, 45, 17, s.session, latest, false);
-    cycle(
-        6505,
-        true,
-        &mut gateway,
-        &mut panel,
-        &mut history,
-        &mut g,
-        &mut p,
-    );
-    let frame = p
+    let frame = pair
+        .p
         .sent
         .iter()
         .find(|f| f.kind == HISTORY_REPLY)
@@ -447,18 +422,11 @@ fn negotiated_backfill_is_paced_fenced_and_independent_of_liveness() {
         .clone();
     assert_eq!(frame.payload().len(), 4 + Sample::SIZE + 4);
     // Lose the reply and verify retry is paced without affecting control.
-    p.sent.clear();
+    pair.p.sent.clear();
     let mut got = Vec::new();
     for t in 6506..=7480 {
-        cycle(
-            t,
-            true,
-            &mut gateway,
-            &mut panel,
-            &mut history,
-            &mut g,
-            &mut p,
-        );
+        pair.exchange(t, true, Some(&mut ring));
+        let gateway = &mut pair.gateway;
         if let Some(sample) = gateway.history_sample(t).copied() {
             assert!(sample.tick_ms < latest);
             assert!(gateway.snapshot(t).sample.unwrap().tick_ms >= latest);
@@ -466,28 +434,29 @@ fn negotiated_backfill_is_paced_fenced_and_independent_of_liveness() {
                 assert!(t >= 6855);
                 gateway.sample_stored(t, 45, 17, s.session + 1, sample.tick_ms, true);
                 assert_eq!(gateway.history_sample(t), Some(&sample));
-                p.sent.push_back(frame.clone());
+                pair.p.sent.push_back(frame.clone());
             }
             got.push(sample.tick_ms);
             gateway.sample_stored(t, 45, 17, s.session, sample.tick_ms, true);
         }
     }
     assert_eq!(got, [1001, 2001, 3001, 4001, 5001, 6001]);
-    assert_eq!(gateway.history_stats().replayed, 6);
-    assert_eq!(gateway.snapshot(7481).counters.stale, 1);
+    assert_eq!(pair.gateway.history_stats().replayed, 6);
+    assert_eq!(pair.gateway.snapshot(7481).counters.stale, 1);
     // Neither a wrong-session pull nor replay traffic can keep one end alive.
-    let mut stale = std::vec![0;12];
+    let mut stale = [0; 12];
     stale[4..8].copy_from_slice(&10000u32.to_le_bytes());
     stale[8..].copy_from_slice(&(s.session + 1).to_le_bytes());
     for t in [7800, 8200, 9500] {
-        g.sent.clear();
-        g.sent
+        pair.g.sent.clear();
+        pair.g
+            .sent
             .push_back(Frame::new(HISTORY_READ, 45, 17, 10, &stale).unwrap());
-        p.deliver(&mut g);
-        panel.poll_with_history(t, &mut p, &mut history);
-        assert!(p.sent.iter().all(|f| f.kind != HISTORY_REPLY));
+        pair.p.deliver(&mut pair.g);
+        pair.panel.poll_with_history(t, &mut pair.p, &mut ring);
+        assert!(pair.p.sent.iter().all(|f| f.kind != HISTORY_REPLY));
     }
-    assert!(!panel.status(9500).online);
+    assert!(!pair.panel.status(9500).online);
 }
 
 #[test]
@@ -501,6 +470,30 @@ fn a_legacy_panel_never_receives_history_requests() {
     assert_eq!(pair.panel.status(2011).format_errors, 0);
     assert_eq!(pair.gateway.history_stats().pending, 0);
 }
+
+#[test]
+fn replacing_a_panel_with_legacy_firmware_discards_its_pending_transfer() {
+    let (mut pair, mut ring) = recovering_pair();
+    pair.exchange(6506, true, Some(&mut ring));
+    let pending = pair.gateway.history_sample(6506).unwrap().tick_ms;
+    let old_epoch = pair.gateway.snapshot(6506).session;
+
+    // Even a reused boot ID must negotiate a new epoch. A late Server
+    // receipt for the previous firmware can no longer advance the cursor.
+    pair.panel = panel();
+    for t in 9000..=9100 {
+        pair.cycle(t);
+    }
+    assert!(pair.gateway.snapshot(9100).session > old_epoch);
+    pair.gateway
+        .sample_stored(9100, 45, 17, old_epoch, pending, true);
+    let stats = pair.gateway.history_stats();
+    assert_eq!((stats.capacity, stats.pending, stats.replayed), (0, 0, 0));
+    assert!(stats.dropped > 0);
+    assert!(pair.gateway.history_sample(9100).is_none());
+    assert_eq!(pair.panel.status(9100).format_errors, 0);
+}
+
 #[test]
 fn first_handshake_after_a_reset_starts_at_a_frame_boundary() {
     struct Captured(Vec<u8>);

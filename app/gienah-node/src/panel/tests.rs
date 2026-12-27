@@ -213,8 +213,8 @@ fn max_numeric_values_fit_shared_json_buffers_or_fail_closed() {
             m,
             m,
             gienah_service::panel_link::HistoryStats {
-                capacity: 180,
-                pending: 180,
+                capacity: gienah_service::panel_link::HISTORY_CAPACITY as u32,
+                pending: gienah_service::panel_link::HISTORY_CAPACITY as u32,
                 dropped: m,
                 replayed: m,
             },

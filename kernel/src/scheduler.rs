@@ -392,6 +392,25 @@ pub fn set_stack_overflow_hook(hook: Option<StackOverflowHook>) {
     });
 }
 
+fn validate_spawn(priority: Priority) -> Result<(), KernelError> {
+    if port::in_interrupt()
+        || cfg!(all(
+            feature = "sdk-hosted",
+            not(any(test, feature = "std-mock"))
+        ))
+    {
+        return Err(KernelError::NotInTaskContext);
+    }
+    TaskControlBlock::validate_priority(priority)
+}
+
+// An opaque callback and its context travel together. Installation only
+// stores them in the TCB. The unsafe memory contract applies to the stack.
+struct TaskEntry {
+    function: fn(*mut ()),
+    argument: *mut (),
+}
+
 /// Create a task backed by caller-provided static stack storage (`xTaskCreateStatic`).
 pub fn spawn_static(
     name: &'static str,
@@ -400,16 +419,7 @@ pub fn spawn_static(
     entry: fn(*mut ()),
     arg: *mut (),
 ) -> Result<TaskId, KernelError> {
-    if port::in_interrupt() {
-        return Err(KernelError::NotInTaskContext);
-    }
-    if cfg!(all(
-        feature = "sdk-hosted",
-        not(any(test, feature = "std-mock"))
-    )) {
-        return Err(KernelError::NotInTaskContext);
-    }
-    TaskControlBlock::validate_priority(priority)?;
+    validate_spawn(priority)?;
     if stack.len() < MIN_STACK_BYTES {
         return Err(KernelError::StackTooSmall);
     }
@@ -423,8 +433,10 @@ pub fn spawn_static(
             stack.as_mut_ptr(),
             stack.len(),
             false,
-            entry,
-            arg,
+            TaskEntry {
+                function: entry,
+                argument: arg,
+            },
         )
     }
 }
@@ -437,8 +449,7 @@ unsafe fn install_task(
     bottom: *mut u8,
     size: usize,
     heap_allocated_stack: bool,
-    entry: fn(*mut ()),
-    arg: *mut (),
+    entry: TaskEntry,
 ) -> Result<TaskId, KernelError> {
     // Filling a multi-KiB stack must not mask peripheral interrupts.
     TaskControlBlock::paint_stack(bottom, size);
@@ -473,8 +484,8 @@ unsafe fn install_task(
             generation: gen,
             time_slice_remaining: TIME_SLICE_TICKS,
             run_ticks: 0,
-            entry_fn: Some(entry),
-            entry_arg: arg,
+            entry_fn: Some(entry.function),
+            entry_arg: entry.argument,
             ..TaskControlBlock::empty()
         };
 
@@ -494,16 +505,7 @@ pub fn spawn(
     entry: fn(*mut ()),
     arg: *mut (),
 ) -> Result<TaskId, KernelError> {
-    if port::in_interrupt() {
-        return Err(KernelError::NotInTaskContext);
-    }
-    if cfg!(all(
-        feature = "sdk-hosted",
-        not(any(test, feature = "std-mock"))
-    )) {
-        return Err(KernelError::NotInTaskContext);
-    }
-    TaskControlBlock::validate_priority(priority)?;
+    validate_spawn(priority)?;
     let aligned_size = stack_bytes
         .checked_add(15)
         .ok_or(KernelError::StackTooSmall)?
@@ -527,8 +529,10 @@ pub fn spawn(
             stack_nn.as_ptr(),
             aligned_size,
             true,
-            entry,
-            arg,
+            TaskEntry {
+                function: entry,
+                argument: arg,
+            },
         )
     };
     if res.is_err() {
@@ -555,15 +559,7 @@ where
         f();
     }
 
-    if port::in_interrupt()
-        || cfg!(all(
-            feature = "sdk-hosted",
-            not(any(test, feature = "std-mock"))
-        ))
-    {
-        return Err(KernelError::NotInTaskContext);
-    }
-    TaskControlBlock::validate_priority(priority)?;
+    validate_spawn(priority)?;
     reap_terminated_tasks();
     // Box::new aborts on an exhausted allocator. Allocate fallibly so
     // spawn_closure honors its Result even if the closure capture is large.
@@ -859,7 +855,10 @@ pub fn task_info(id: TaskId) -> Result<TaskInfo, KernelError> {
             let tcb = &s.tcbs[s.resolve_id(id)?];
             let (bytes, complete) = tcb.scan_watermark(offset);
             offset = bytes;
-            Ok(complete.then(|| TaskInfo {
+            if !complete {
+                return Ok(None);
+            }
+            Ok(Some(TaskInfo {
                 id,
                 name: tcb.name,
                 state: tcb.state,

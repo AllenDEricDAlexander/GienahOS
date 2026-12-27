@@ -573,6 +573,24 @@ class System:
             f"/api/devices/{self.device_id}/" + suffix, *args, **kwargs
         )
 
+    def history_ready(self, after=None):
+        """Do not start another fault until this outage's replay is acknowledged."""
+        metrics = self.wait(
+            lambda: self.api("link"),
+            lambda report: (
+                not report["stale"]
+                and (m := report["metrics"])
+                and m["historyCapacity"] == 120
+                and m["historyPending"] == 0
+                and (after is None or m["historyReplayed"] > after)
+            ),
+            55 if after is not None else 16,
+        )["metrics"]
+        check(
+            metrics["historyDropped"] == 0, "unexpected lost sample in isolated outage"
+        )
+        return metrics
+
     def login(self):
         self.case("first_login_and_csrf")
         self.server.request(

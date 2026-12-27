@@ -140,6 +140,7 @@ def verify_ui(r):
 
             topology = spa.locator(".panel-topology")
             r.case("browser_network_loss_and_recovery")
+            before = r.history_ready()["historyReplayed"]
             r.set_network(False)
             try:
                 expect(apply).to_be_disabled(timeout=13000)
@@ -160,7 +161,8 @@ def verify_ui(r):
             expect(spa.locator(".history-card")).to_contain_text(
                 "条补传采样", timeout=20000
             )
-            r.passed(autoRefresh=True)
+            replayed = r.history_ready(after=before)["historyReplayed"]
+            r.passed(autoRefresh=True, recovered=replayed - before)
 
             r.case("browser_server_restart_retains_session_and_local_control")
 
@@ -184,7 +186,10 @@ def verify_ui(r):
             expect(apply).to_be_enabled(timeout=14000)
             expect(topology).to_contain_text("网关在线")
             expect(web.locator("#panelMqtt")).to_have_text("MQTT 已连接", timeout=18000)
-            r.passed(loginRestored=True, localReadback=32)
+            # Cutting UART during an outstanding replay would retire that
+            # epoch. Verify the restart in isolation before the UART test.
+            total = r.history_ready(after=replayed)["historyReplayed"]
+            r.passed(loginRestored=True, localReadback=32, recovered=total - replayed)
 
             r.case("browser_offline_and_local_recovery")
             r.link.cut = {ARM_SIDE, ESP_SIDE}

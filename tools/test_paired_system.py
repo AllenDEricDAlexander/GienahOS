@@ -311,33 +311,13 @@ def faults(r):
     r.passed(**remote(r, 64), screenshot=r.capture("communication", "recovered"))
 
 
-def history_count(r):
-    return r.wait(
-        lambda: r.api("link"),
-        lambda x: (
-            not x["stale"] and x["metrics"] and x["metrics"]["historyCapacity"] == 120
-        ),
-        16,
-    )["metrics"]["historyReplayed"]
-
-
 def verify_replay(r, before, previous, online, *, expected=None):
     """Look for actual recovered measurements and a drained storage cursor."""
     check(
         all(before[k] == online[k] for k in ("panelBoot", "gatewayBoot", "session")),
         "a network failure reset one of the boards or the UART",
     )
-    limit = 55
-    metrics = r.wait(
-        lambda: r.api("link"),
-        lambda x: (
-            x["metrics"]
-            and not x["stale"]
-            and x["metrics"]["historyReplayed"] > previous
-            and x["metrics"]["historyPending"] == 0
-        ),
-        limit,
-    )["metrics"]
+    metrics = r.history_ready(after=previous)
     data = r.api("panel/history?limit=240")["items"]
     sample_times = [datetime.fromisoformat(p["sampledAt"]) for p in data]
     check(
@@ -362,7 +342,6 @@ def verify_replay(r, before, previous, online, *, expected=None):
         all(p["sampledAt"] < p["receivedAt"] for p in recovered),
         "arrival used as sample time",
     )
-    check(metrics["historyDropped"] == 0, "short outage overflowed the panel history")
     if expected is not None:
         check(
             any(p["sample"]["brightness"] == expected for p in recovered),
@@ -383,7 +362,7 @@ def verify_replay(r, before, previous, online, *, expected=None):
 
 def network_recovery(r, outage_seconds=0):
     r.case("network_loss_lost_history_reply_and_reconnect")
-    previous = history_count(r)
+    previous = r.history_ready()["historyReplayed"]
     before = r.api("panel")
     offset = len(r.link.records)
     started = time.monotonic()
@@ -524,7 +503,7 @@ def network_recovery(r, outage_seconds=0):
 
 def server_recovery(r):
     r.case("mqtt_loss_local_web_and_persistence")
-    previous = history_count(r)
+    previous = r.history_ready()["historyReplayed"]
     drops_before = r.node.request("/api/link")["logDrops"]
     before = r.api("panel")
     last_id = before["lastCommand"]["commandId"]

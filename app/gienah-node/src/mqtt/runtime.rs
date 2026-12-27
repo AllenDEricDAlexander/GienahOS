@@ -321,6 +321,7 @@ impl Application for ProductCallbacks<'_> {
 pub struct MqttRuntime {
     client: MqttClient,
     product: ProductSession,
+    station_ip: Option<[u8; 4]>,
 }
 
 impl MqttRuntime {
@@ -328,6 +329,7 @@ impl MqttRuntime {
         Self {
             client: MqttClient::new(),
             product: ProductSession::new(),
+            station_ip: None,
         }
     }
 
@@ -369,8 +371,15 @@ impl MqttRuntime {
             "{{\"deviceId\":\"{}\",\"online\":false}}",
             DEVICE_ID
         );
+        // A changed DHCP address can invalidate TCP without an observed
+        // disconnected station snapshot. Disable this one poll to discard
+        // the old socket and its backoff before connecting on the new route.
+        let station_ip = station.connected.then_some(station.ip);
+        let address_changed =
+            self.station_ip.is_some() && station_ip.is_some() && self.station_ip != station_ip;
+        self.station_ip = station_ip;
         let config = ConnectionOptions {
-            enabled: ready && station.connected && !host.as_str().is_empty(),
+            enabled: ready && station.connected && !address_changed && !host.as_str().is_empty(),
             restart,
             host: host.as_str(),
             port,
@@ -391,12 +400,11 @@ impl MqttRuntime {
             boot_id: boot_id.as_str(),
             rssi: station.rssi,
         };
-        if self
-            .client
-            .poll(now, config, &mut buf.client, &mut DeviceTransport, &mut app)
-            .is_err()
+        if let Err(error) =
+            self.client
+                .poll(now, config, &mut buf.client, &mut DeviceTransport, &mut app)
         {
-            kwarn!("[MQTT] Session interrupted; retrying");
+            kwarn!("[MQTT] Session interrupted ({:?}); retrying", error);
         }
     }
 

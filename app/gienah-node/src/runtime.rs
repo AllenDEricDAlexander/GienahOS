@@ -18,20 +18,35 @@ impl NetworkRuntime {
 
     #[cfg_attr(all(feature = "panel-link", feature = "sdk-hosted"), inline(never))]
     pub fn poll(&mut self, now: u32, station: WifiStationStatus) {
+        #[cfg(feature = "web")]
+        let changed = crate::provisioning::poll(now, station.connected);
+        #[cfg(not(feature = "web"))]
+        let changed = false;
+
+        // Joining or switching into the portal invalidates the station
+        // snapshot. Tear down MQTT before reporting the new link state.
+        let station = if changed {
+            WifiStationStatus::disconnected()
+        } else {
+            station
+        };
+        #[cfg(feature = "mqtt")]
+        self.mqtt.poll(now, station);
         #[cfg(feature = "panel-link")]
         {
             let (mqtt, updating) =
                 crate::with_iot_state(|s| (s.mqtt_connected, s.ota_busy() || s.changing_network()));
-            crate::panel::network(now, station.connected, mqtt, station.rssi, updating);
+            crate::panel::network(
+                now,
+                station.connected,
+                station.connected && mqtt,
+                station.rssi,
+                updating,
+            );
         }
-        #[cfg(feature = "web")]
-        if crate::provisioning::poll(now, station.connected) {
-            return;
+        if !changed {
+            self.background(now, station.connected);
         }
-        #[cfg(feature = "mqtt")]
-        self.mqtt.poll(now, station);
-
-        self.background(now, station.connected);
     }
 
     // SDK callbacks share a small stack. Keep the OTA and scan scratch

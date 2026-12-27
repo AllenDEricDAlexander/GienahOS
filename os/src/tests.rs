@@ -1263,6 +1263,9 @@ fn iot_sdk_mqtt_backpressure_preserves_packet_and_command_boundaries() {
 
     struct Broker {
         live: bool,
+        wifi_connected: bool,
+        station_ip: [u8; 4],
+        attempts: usize,
         connects: usize,
         closes: usize,
         tx: Vec<u8>,
@@ -1281,6 +1284,9 @@ fn iot_sdk_mqtt_backpressure_preserves_packet_and_command_boundaries() {
     }
     static IO: StdMutex<Broker> = StdMutex::new(Broker {
         live: false,
+        wifi_connected: true,
+        station_ip: [192, 168, 1, 2],
+        attempts: 0,
         connects: 0,
         closes: 0,
         tx: Vec::new(),
@@ -1309,9 +1315,12 @@ fn iot_sdk_mqtt_backpressure_preserves_packet_and_command_boundaries() {
             Ok(())
         }
         fn station_status(&self) -> WifiStationStatus {
+            let io = IO.lock().unwrap();
             let mut st = WifiStationStatus::disconnected();
-            st.connected = true;
-            st.ip = [192, 168, 1, 2];
+            if io.wifi_connected {
+                st.connected = true;
+                st.ip = io.station_ip;
+            }
             st
         }
         fn connect_ap(&mut self, _: &str, _: &str) -> Result<[u8; 4], HalError> {
@@ -1341,7 +1350,8 @@ fn iot_sdk_mqtt_backpressure_preserves_packet_and_command_boundaries() {
         fn tcp_connect(&mut self, _: &str, port: u16) -> Result<SocketId, HalError> {
             assert_eq!(port, 1883);
             let mut io = IO.lock().unwrap();
-            assert!(!io.live);
+            assert!(!io.live && io.wifi_connected);
+            io.attempts += 1;
             io.live = true;
             io.tx.clear();
             io.rx.clear();
@@ -1594,4 +1604,46 @@ fn iot_sdk_mqtt_backpressure_preserves_packet_and_command_boundaries() {
     poll(&mut now);
     assert_eq!(IO.lock().unwrap().closes, old_closes + 1);
     assert!(!with_iot_state(|st| st.mqtt_connected));
+
+    // A Wi-Fi outage must cancel even the first broker backoff. Resume on
+    // the first worker tick that sees a fresh IP lease, well before 250 ms.
+    let old_attempts = {
+        let mut io = IO.lock().unwrap();
+        io.wifi_connected = false;
+        io.respond_ping = true;
+        io.attempts
+    };
+    for _ in 0..4 {
+        poll(&mut now);
+    }
+    assert_eq!(IO.lock().unwrap().attempts, old_attempts);
+    IO.lock().unwrap().wifi_connected = true;
+    poll(&mut now);
+    assert_eq!(IO.lock().unwrap().attempts, old_attempts + 1);
+    for _ in 0..150 {
+        poll(&mut now);
+    }
+    assert!(with_iot_state(|st| st.mqtt_connected));
+
+    // DHCP can assign a different IP without a down snapshot. Dispose of
+    // the old TCP connection before sending any packet on the new route.
+    let (old_attempts, old_closes) = {
+        let mut io = IO.lock().unwrap();
+        io.station_ip = [192, 168, 1, 3];
+        (io.attempts, io.closes)
+    };
+    poll(&mut now);
+    assert!(!with_iot_state(|st| st.mqtt_connected));
+    {
+        let io = IO.lock().unwrap();
+        assert_eq!(io.closes, old_closes + 1);
+        assert_eq!(io.attempts, old_attempts);
+        assert!(!io.live);
+    }
+    poll(&mut now);
+    assert_eq!(IO.lock().unwrap().attempts, old_attempts + 1);
+    for _ in 0..150 {
+        poll(&mut now);
+    }
+    assert!(with_iot_state(|st| st.mqtt_connected));
 }

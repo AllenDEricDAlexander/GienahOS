@@ -322,6 +322,7 @@ mod tests {
 
     #[test]
     fn diagnostics_json_fits_within_fixed_mqtt_payload_buffer() {
+        let _guard = crate::reset_test_state();
         let mut out = FixedStr::<PAYLOAD_BYTES>::new();
         build_diagnostics_json(&mut out, "boot-ffffffff", "SLOW_BLINK", -58);
         let json = out.as_str();

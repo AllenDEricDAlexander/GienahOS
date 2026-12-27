@@ -11,6 +11,11 @@ struct FakeTransport {
     closes: u32,
     sends: u32,
     stall: bool,
+    connect_failure: bool,
+    tcp_pending: bool,
+    tcp_refused: bool,
+    abort_busy: bool,
+    aborts: u32,
     reject_subscription: bool,
     ping_reply: bool,
     tx: Vec<u8>,
@@ -29,15 +34,21 @@ impl FakeTransport {
 impl Transport for FakeTransport {
     fn connect(&mut self, _: &str, _: u16) -> Result<SocketId, HalError> {
         assert!(!self.live);
-        self.live = true;
         self.attempts += 1;
+        if self.connect_failure {
+            return Err(HalError::NotAttached);
+        }
+        self.live = true;
         self.tx.clear();
         self.rx.clear();
         Ok(7)
     }
     fn connected(&mut self, sock: SocketId) -> Result<bool, HalError> {
         assert_eq!(sock, 7);
-        Ok(self.live)
+        if self.tcp_refused {
+            return Err(HalError::NotAttached);
+        }
+        Ok(self.live && !self.tcp_pending)
     }
     fn send(&mut self, sock: SocketId, bytes: &[u8]) -> Result<usize, HalError> {
         assert_eq!(sock, 7);
@@ -90,6 +101,13 @@ impl Transport for FakeTransport {
         self.rx.clear();
         self.closes += 1;
         Ok(())
+    }
+    fn abort(&mut self, sock: SocketId) -> Result<(), HalError> {
+        self.aborts += 1;
+        if self.abort_busy {
+            return Err(HalError::Busy);
+        }
+        self.close(sock)
     }
 }
 
@@ -295,21 +313,22 @@ fn subscription_rejection_has_a_retry_deadline_and_no_false_connection() {
         ..FakeTransport::default()
     };
     let mut app = TestApp::default();
-    let mut rejected = false;
-    for step in 0..250 {
-        match client.poll(
-            step * 10,
-            options(Some("custom/command"), 20),
-            &mut buf,
-            &mut network,
-            &mut app,
-        ) {
-            Err(HalError::ProtocolError) => rejected = true,
-            Ok(()) => {}
-            err => panic!("unexpected result {:?}", err),
-        }
-    }
-    assert!(rejected);
+    let rejected_at = (0..250)
+        .map(|step| step * 10)
+        .find(|now| {
+            match client.poll(
+                *now,
+                options(Some("custom/command"), 20),
+                &mut buf,
+                &mut network,
+                &mut app,
+            ) {
+                Err(HalError::ProtocolError) => true,
+                Ok(()) => false,
+                err => panic!("unexpected result {:?}", err),
+            }
+        })
+        .expect("broker refused subscription");
     assert_eq!(
         (
             network.attempts,
@@ -320,22 +339,23 @@ fn subscription_rejection_has_a_retry_deadline_and_no_false_connection() {
         (1, 1, 0, 1)
     );
     network.reject_subscription = false;
-    for step in 250..500 {
+    for now in [rejected_at + 1, rejected_at + INITIAL_RETRY_MS - 1] {
         client
             .poll(
-                step * 10,
+                now,
                 options(Some("custom/command"), 20),
                 &mut buf,
                 &mut network,
                 &mut app,
             )
             .unwrap();
+        assert_eq!(network.attempts, 1);
     }
-    assert_eq!(network.attempts, 1);
-    for step in 500..700 {
+    let retry_at = rejected_at + INITIAL_RETRY_MS;
+    for step in 0..200 {
         client
             .poll(
-                step * 10,
+                retry_at + step * 10,
                 options(Some("custom/command"), 20),
                 &mut buf,
                 &mut network,
@@ -345,6 +365,270 @@ fn subscription_rejection_has_a_retry_deadline_and_no_false_connection() {
     }
     assert_eq!((network.attempts, app.connected), (2, 1));
     assert!(client.is_connected());
+}
+
+#[test]
+fn failed_attempts_back_off_but_station_recovery_attempts_immediately_across_tick_wrap() {
+    let mut client = MqttClient::new();
+    let mut buf = ClientBuffers::new();
+    let mut network = FakeTransport {
+        connect_failure: true,
+        ..FakeTransport::default()
+    };
+    let mut app = TestApp::default();
+    let start = u32::MAX - 500;
+    // Exercise exact interval boundaries, including a wrapped clock and the
+    // configured maximum delay. A failed attempt never starts a second
+    // connection in the same poll.
+    let attempts_at = [0, 250, 750, 1_750, 3_750, 7_750, 12_750, 17_750];
+    for (i, elapsed) in attempts_at.into_iter().enumerate() {
+        if elapsed != 0 {
+            client
+                .poll(
+                    start.wrapping_add(elapsed - 1),
+                    options(None, 20),
+                    &mut buf,
+                    &mut network,
+                    &mut app,
+                )
+                .unwrap();
+            assert_eq!(network.attempts, i as u32);
+        }
+        let now = start.wrapping_add(elapsed);
+        assert_eq!(
+            client.poll(now, options(None, 20), &mut buf, &mut network, &mut app),
+            Err(HalError::NotAttached)
+        );
+        client
+            .poll(now, options(None, 20), &mut buf, &mut network, &mut app)
+            .unwrap();
+        assert_eq!(network.attempts, i as u32 + 1);
+    }
+    // Disable MQTT while Wi-Fi has no lease, then restore during what would
+    // have been the maximum retry delay.
+    let lost = start.wrapping_add(17_760);
+    let mut disabled = options(None, 20);
+    disabled.enabled = false;
+    client
+        .poll(lost, disabled, &mut buf, &mut network, &mut app)
+        .unwrap();
+    network.connect_failure = false;
+    client
+        .poll(
+            lost.wrapping_add(10),
+            options(None, 20),
+            &mut buf,
+            &mut network,
+            &mut app,
+        )
+        .unwrap();
+    assert_eq!(network.attempts, attempts_at.len() as u32 + 1);
+    for step in 2..100 {
+        client
+            .poll(
+                lost.wrapping_add(step * 10),
+                options(None, 20),
+                &mut buf,
+                &mut network,
+                &mut app,
+            )
+            .unwrap();
+    }
+    assert_eq!(app.connected, 1);
+    // A completed handshake resets the failure history, too.
+    network.tcp_refused = true;
+    let failed = lost.wrapping_add(1000);
+    assert_eq!(
+        client.poll(failed, options(None, 20), &mut buf, &mut network, &mut app),
+        Err(HalError::NotAttached)
+    );
+    assert_eq!(network.aborts, 1);
+    network.tcp_refused = false;
+    let count = network.attempts;
+    client
+        .poll(
+            failed.wrapping_add(249),
+            options(None, 20),
+            &mut buf,
+            &mut network,
+            &mut app,
+        )
+        .unwrap();
+    assert_eq!(network.attempts, count);
+    client
+        .poll(
+            failed.wrapping_add(250),
+            options(None, 20),
+            &mut buf,
+            &mut network,
+            &mut app,
+        )
+        .unwrap();
+    assert_eq!(network.attempts, count + 1);
+}
+
+#[test]
+fn pending_tcp_has_a_deadline_and_terminal_tcp_failure_is_immediate() {
+    let mut client = MqttClient::new();
+    let mut buf = ClientBuffers::new();
+    let mut network = FakeTransport {
+        tcp_pending: true,
+        ..FakeTransport::default()
+    };
+    let mut app = TestApp::default();
+    for now in [0, HANDSHAKE_MS - 1] {
+        client
+            .poll(now, options(None, 20), &mut buf, &mut network, &mut app)
+            .unwrap();
+    }
+    assert_eq!((network.attempts, network.aborts), (1, 0));
+    assert_eq!(
+        client.poll(
+            HANDSHAKE_MS,
+            options(None, 20),
+            &mut buf,
+            &mut network,
+            &mut app
+        ),
+        Err(HalError::Timeout)
+    );
+    assert_eq!((network.attempts, network.aborts), (1, 1));
+    let retry_at = HANDSHAKE_MS + INITIAL_RETRY_MS;
+    client
+        .poll(
+            retry_at,
+            options(None, 20),
+            &mut buf,
+            &mut network,
+            &mut app,
+        )
+        .unwrap();
+    network.tcp_refused = true;
+    let refused = retry_at + 1;
+    assert_eq!(
+        client.poll(refused, options(None, 20), &mut buf, &mut network, &mut app),
+        Err(HalError::NotAttached)
+    );
+    assert_eq!((network.attempts, network.aborts, app.connected), (2, 2, 0));
+    client
+        .poll(
+            refused + INITIAL_RETRY_MS * 2 - 1,
+            options(None, 20),
+            &mut buf,
+            &mut network,
+            &mut app,
+        )
+        .unwrap();
+    assert_eq!(network.attempts, 2);
+    network.tcp_refused = false;
+    network.tcp_pending = false;
+    client
+        .poll(
+            refused + INITIAL_RETRY_MS * 2,
+            options(None, 20),
+            &mut buf,
+            &mut network,
+            &mut app,
+        )
+        .unwrap();
+    assert_eq!(network.attempts, 3);
+}
+
+#[test]
+fn network_loss_discards_partial_rx_and_tx_and_releases_socket_before_recovery() {
+    let mut client = MqttClient::new();
+    let mut buf = ClientBuffers::new();
+    let mut network = FakeTransport::default();
+    let mut app = TestApp::default();
+    for step in 0..200 {
+        client
+            .poll(
+                step * 10,
+                options(None, 20),
+                &mut buf,
+                &mut network,
+                &mut app,
+            )
+            .unwrap();
+    }
+    assert!(client.is_connected());
+    network.inject("custom/command", b"request");
+    // Find a poll that hands a prefix of the reply to the socket. The
+    // fake transport accepts at most eleven bytes per call.
+    let interrupted = (200..300)
+        .map(|step| step * 10)
+        .find(|now| {
+            client
+                .poll(*now, options(None, 20), &mut buf, &mut network, &mut app)
+                .unwrap();
+            client.tx.as_ref().is_some_and(|tx| tx.at > 0)
+        })
+        .expect("partial application PUBLISH");
+    assert_eq!((app.received, app.published), (1, 0));
+    // Simulate unresolved incoming bytes from the same connection.
+    buf.accum.try_push(&[0x30]).unwrap();
+    network.abort_busy = true;
+    let mut disabled = options(None, 20);
+    disabled.enabled = false;
+    let disconnected_at = interrupted + 10;
+    client
+        .poll(disconnected_at, disabled, &mut buf, &mut network, &mut app)
+        .unwrap();
+    assert!(!client.is_connected());
+    assert!(client.tx.is_none());
+    assert_eq!(buf.accum.remaining_capacity(), 512);
+    assert_eq!(
+        (network.aborts, network.closes, app.disconnected),
+        (1, 0, 1)
+    );
+    // The lease that prevented abort is still unavailable. Do not start
+    // another connection or retry cleanup on every network tick.
+    for delay in [1, 10, INITIAL_RETRY_MS - 1] {
+        client
+            .poll(
+                disconnected_at + delay,
+                options(None, 20),
+                &mut buf,
+                &mut network,
+                &mut app,
+            )
+            .unwrap();
+    }
+    assert_eq!((network.attempts, network.aborts), (1, 1));
+    network.abort_busy = false;
+    let retry_at = disconnected_at + INITIAL_RETRY_MS;
+    client
+        .poll(
+            retry_at,
+            options(None, 20),
+            &mut buf,
+            &mut network,
+            &mut app,
+        )
+        .unwrap();
+    assert_eq!(
+        (network.attempts, network.aborts, network.closes),
+        (2, 2, 1)
+    );
+    assert!(network.tx.is_empty());
+    // No DISCONNECT followed the incomplete PUBLISH. No application callback
+    // claimed the partial reply was sent on the old socket.
+    assert_eq!(network.packets.len(), 1);
+    for step in 1..100 {
+        client
+            .poll(
+                retry_at + step * 10,
+                options(None, 20),
+                &mut buf,
+                &mut network,
+                &mut app,
+            )
+            .unwrap();
+    }
+    assert!(client.is_connected());
+    assert_eq!((app.connected, app.received, app.published), (2, 1, 0));
+    assert_eq!(network.packets.len(), 2);
+    assert_eq!(network.packets[1][0], 0x10);
 }
 
 #[test]

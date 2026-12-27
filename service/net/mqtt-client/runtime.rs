@@ -16,6 +16,9 @@ pub trait Transport {
     fn send(&mut self, sock: SocketId, bytes: &[u8]) -> Result<usize, HalError>;
     fn recv(&mut self, sock: SocketId, bytes: &mut [u8]) -> Result<usize, HalError>;
     fn close(&mut self, sock: SocketId) -> Result<(), HalError>;
+    fn abort(&mut self, sock: SocketId) -> Result<(), HalError> {
+        self.close(sock)
+    }
 }
 
 /// Adapter for the OS's currently selected NetStack device. Each operation has
@@ -26,7 +29,7 @@ impl Transport for DeviceTransport {
         device::with_net(|net| net.tcp_connect(host, port))
     }
     fn connected(&mut self, sock: SocketId) -> Result<bool, HalError> {
-        device::with_net(|net| Ok(net.tcp_is_connected(sock)))
+        device::with_net(|net| net.tcp_connection_status(sock))
     }
     fn send(&mut self, sock: SocketId, bytes: &[u8]) -> Result<usize, HalError> {
         device::with_net(|net| net.tcp_send(sock, bytes))
@@ -36,6 +39,9 @@ impl Transport for DeviceTransport {
     }
     fn close(&mut self, sock: SocketId) -> Result<(), HalError> {
         device::with_net(|net| net.tcp_close(sock))
+    }
+    fn abort(&mut self, sock: SocketId) -> Result<(), HalError> {
+        device::with_net(|net| net.tcp_abort(sock))
     }
 }
 
@@ -51,6 +57,8 @@ pub struct ConnectionOptions<'a> {
     pub will: Option<MqttWill<'a>>,
     /// Zero disables MQTT keepalive.
     pub keep_alive_secs: u16,
+    /// Maximum reconnect delay. Failed attempts back off exponentially from
+    /// 250 ms up to this limit (at least one millisecond).
     pub retry_ms: u32,
 }
 
@@ -149,6 +157,7 @@ impl Phase {
 const TX_STALL_MS: u32 = 3_000;
 const TX_TOTAL_MS: u32 = 8_000;
 const HANDSHAKE_MS: u32 = 2_500;
+const INITIAL_RETRY_MS: u32 = 250;
 const TX_CHUNK: usize = if cfg!(feature = "sdk-hosted") {
     512
 } else {
@@ -176,7 +185,8 @@ struct TxCursor {
 pub struct MqttClient {
     phase: Phase,
     tx: Option<TxCursor>,
-    last_connect_attempt: Option<u32>,
+    retry: Option<(u32, u32)>, // (failure time, delay)
+    closing: Option<(SocketId, u32)>,
     last_ping_ms: u32,
     ping_pending_since: Option<u32>,
 }
@@ -186,7 +196,8 @@ impl MqttClient {
         Self {
             phase: Phase::Disconnected,
             tx: None,
-            last_connect_attempt: None,
+            retry: None,
+            closing: None,
             last_ping_ms: 0,
             ping_pending_since: None,
         }
@@ -196,24 +207,65 @@ impl MqttClient {
         matches!(self.phase, Phase::Connected { .. })
     }
 
+    fn needs_close_retry(result: Result<(), HalError>) -> bool {
+        matches!(result, Err(HalError::Busy | HalError::Timeout))
+    }
+
     fn close(
         &mut self,
+        now: u32,
+        buf: &mut ClientBuffers,
         transport: &mut impl Transport,
         app: &mut impl Application,
         graceful: bool,
     ) {
-        if let Some(sock) = self.phase.socket() {
-            // A partial frame must never be followed by another control packet.
-            // Graceful DISCONNECT is best effort before the socket is closed.
-            if graceful && self.tx.is_none() && self.is_connected() {
-                let _ = transport.send(sock, &encode_disconnect());
-            }
-            let _ = transport.close(sock);
+        let Some(sock) = self.phase.socket() else {
+            return;
+        };
+        // A partial frame must never be followed by another control packet.
+        // Even DISCONNECT may be a short write. Abort unless a deliberate
+        // restart could hand off that entire packet to the transport.
+        let packet = encode_disconnect();
+        let result = if graceful
+            && self.tx.is_none()
+            && self.is_connected()
+            && transport.send(sock, &packet) == Ok(packet.len())
+        {
+            transport.close(sock)
+        } else {
+            transport.abort(sock)
+        };
+        if Self::needs_close_retry(result) {
+            // A busy device lease may have prevented the close entirely.
+            // Retain ownership until a subsequent abort can release it.
+            self.closing = Some((sock, now));
         }
         self.phase = Phase::Disconnected;
         self.tx = None;
+        buf.accum.clear();
         self.ping_pending_since = None;
         app.disconnected();
+    }
+
+    fn closing_done(&mut self, now: u32, transport: &mut impl Transport) -> bool {
+        if let Some((sock, last)) = self.closing {
+            if now.wrapping_sub(last) < INITIAL_RETRY_MS {
+                return false;
+            }
+            if Self::needs_close_retry(transport.abort(sock)) {
+                self.closing = Some((sock, now));
+                return false;
+            }
+            self.closing = None;
+        }
+        true
+    }
+
+    fn delay_retry(&mut self, now: u32, maximum_ms: u32) {
+        let delay = self
+            .retry
+            .map_or(INITIAL_RETRY_MS, |(_, delay)| delay.saturating_mul(2));
+        self.retry = Some((now, delay.min(maximum_ms.max(1))));
     }
 
     fn queue(&mut self, now: u32, len: usize, after: AfterSend) -> Result<(), HalError> {
@@ -298,27 +350,29 @@ impl MqttClient {
         transport: &mut impl Transport,
         app: &mut impl Application,
     ) -> Result<(), HalError> {
-        if config.restart {
-            self.close(transport, app, true);
-            self.last_connect_attempt = None;
+        let enabled = config.enabled && !config.host.is_empty() && config.port != 0;
+        if !enabled || config.restart {
+            self.close(now, buf, transport, app, enabled);
+            // The next usable station snapshot/explicit restart starts a
+            // fresh retry series regardless of the old broker's backoff.
+            self.retry = None;
         }
-        if !config.enabled || config.host.is_empty() || config.port == 0 {
-            if !matches!(self.phase, Phase::Disconnected) {
-                self.close(transport, app, false);
-            }
-            self.last_connect_attempt = None;
+        if !self.closing_done(now, transport) || !enabled {
             return Ok(());
         }
 
+        let retry_ms = config.retry_ms;
         let result = self.drive(now, config, buf, transport, app);
         if result.is_err() {
-            self.close(transport, app, false);
+            self.close(now, buf, transport, app, false);
+            self.delay_retry(now, retry_ms);
         }
         result
     }
 
     fn finish_handshake(&mut self, sock: SocketId, now: u32, app: &mut impl Application) {
         self.phase = Phase::Connected { sock };
+        self.retry = None;
         self.last_ping_ms = now;
         self.ping_pending_since = None;
         app.connected(now);
@@ -334,17 +388,15 @@ impl MqttClient {
     ) -> Result<(), HalError> {
         if matches!(self.phase, Phase::Disconnected) {
             if self
-                .last_connect_attempt
-                .map_or(true, |last| now.wrapping_sub(last) >= config.retry_ms)
+                .retry
+                .map_or(true, |(last, delay)| now.wrapping_sub(last) >= delay)
             {
-                self.last_connect_attempt = Some(now);
-                if let Ok(sock) = transport.connect(config.host, config.port) {
-                    buf.accum.clear();
-                    self.phase = Phase::ConnectingTcp {
-                        sock,
-                        since_ms: now,
-                    };
-                }
+                let sock = transport.connect(config.host, config.port)?;
+                buf.accum.clear();
+                self.phase = Phase::ConnectingTcp {
+                    sock,
+                    since_ms: now,
+                };
             }
             return Ok(());
         }
@@ -355,7 +407,11 @@ impl MqttClient {
                     return Ok(());
                 }
             }
-            return Err(HalError::NotAttached);
+            return Err(if matches!(self.phase, Phase::ConnectingTcp { .. }) {
+                HalError::Timeout
+            } else {
+                HalError::NotAttached
+            });
         }
 
         let mut writes = 0;

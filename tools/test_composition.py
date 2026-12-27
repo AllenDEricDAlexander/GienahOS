@@ -58,7 +58,7 @@ class Composition(unittest.TestCase):
             if board == ESP:
                 profiles.append("lab")
             if board == STM32_CORE:
-                profiles += ["files", "panel", "panel-boot", "panel-paired", "panel-paired-pf", "panel-paired-pg"]
+                profiles += ["files", "panel", "panel-boot", "panel-paired"]
             if board == SDK:
                 profiles.append("node-gateway")
             for profile in profiles:

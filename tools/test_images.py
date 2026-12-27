@@ -19,7 +19,7 @@ MATRIX = {
     ESP: [*ESP_PROFILES, "files", "diagnostics"],
     SDK: [*ESP_PROFILES, "node-gateway"],
     ARM: ["core", "diagnostics"],
-    STM32_CORE: ["core", "diagnostics", "files", "panel", "panel-boot", "panel-paired", "panel-paired-pf", "panel-paired-pg"],
+    STM32_CORE: ["core", "diagnostics", "files", "panel", "panel-boot", "panel-paired"],
 }
 
 
@@ -67,18 +67,12 @@ def check_stm32(plan, meta, body):
         )
         if plan.paired:
             (usart3,) = struct.unpack_from("<I", body, app + (16 + 39) * 4)
-            if "panel-gpio" in plan.features:
-                (usart2,) = struct.unpack_from("<I", body, app + (16 + 38) * 4)
-                require(usart2 == usart3 == default_isr, "GPIO UART must leave USART2/3 free")
-                pins = b"PG14 TX / PG15 RX" if "panel-gpio-pg" in plan.features else b"PF6 TX / PF7 RX"
-                require(pins in body and b"TF shell" in body, "Missing timer UART or TF support")
-            else:
-                require(
-                    usart3 not in (default_isr, rx_isr)
-                    and usart3 & 1
-                    and app < (usart3 & ~1) - layout["base"] < len(body),
-                    "USART3 must have its own application interrupt handler",
-                )
+            require(
+                usart3 not in (default_isr, rx_isr)
+                and usart3 & 1
+                and app < (usart3 & ~1) - layout["base"] < len(body),
+                "USART3 must have its own application interrupt handler",
+            )
 
 
 def check_gateway(plan, directory):

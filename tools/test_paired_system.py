@@ -15,7 +15,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from paired_qemu import EVIDENCE, PANEL_PROFILES, System, prepare
+from paired_qemu import EVIDENCE, System, prepare
 from panel_wire import ARM_SIDE, ESP_SIDE, RESULT, SET, check
 
 
@@ -392,7 +392,6 @@ def run(images, options):
     report = {
         "status": "FAIL",
         "scope": "QEMU Cortex-M3 + LX106 OpenCores Ethernet, loopback Axum/MQTT/SQLite",
-        "profiles": {side: plan.profile for side, (plan, _) in images.items()},
         "images": {
             side: hashlib.sha256(path.read_bytes()).hexdigest()
             for side, (_, path) in images.items()
@@ -450,11 +449,9 @@ def main():
         action="store_true",
         help="Verify existing QEMU images instead of rebuilding",
     )
-    ap.add_argument("--panel-profile", choices=PANEL_PROFILES, default=PANEL_PROFILES[0])
     ap.add_argument("--output", type=Path, default=EVIDENCE)
     options = ap.parse_args()
-    images = prepare(browser=options.browser, reuse=options.reuse, panel_profile=options.panel_profile)
-    run(images, options)
+    run(prepare(browser=options.browser, reuse=options.reuse), options)
 
 
 if __name__ == "__main__":

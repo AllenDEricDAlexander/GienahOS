@@ -44,6 +44,7 @@ pub struct GatewayEndpoint {
     status_at: Option<u32>,
     status_flags: (bool, bool),
     awaiting_stats: bool,
+    events_due: bool,
     rtt_max_ms: Option<u32>,
     history: Reader,
 }
@@ -61,6 +62,7 @@ impl GatewayEndpoint {
             status_at: None,
             status_flags: (false, false),
             awaiting_stats: false,
+            events_due: false,
             rtt_max_ms: None,
             history: Reader::default(),
         }
@@ -132,6 +134,9 @@ impl GatewayEndpoint {
         match event {
             Event::Tx(frame) => {
                 if self.port.write(io, &frame) && frame.kind == SET_BRIGHTNESS {
+                    // Only three panel events fit in a diagnostic reply. Ask
+                    // for them after a SET or retry even if RESULT is lost.
+                    self.events_due = true;
                     emit(GatewayEvent::Sent {
                         seq: frame.seq,
                         retry,
@@ -210,7 +215,17 @@ impl GatewayEndpoint {
         }
         status.mqtt &= status.wifi;
         let flags = (status.wifi, status.mqtt);
-        if self.status_flags == flags && self.status_at.is_some_and(|t| now.wrapping_sub(t) < 1000)
+        // Coalesce command bursts and avoid replacing an outstanding query
+        // before its reply can arrive. Idle traffic stays at one per second.
+        let interval = match (self.events_due, self.awaiting_stats) {
+            (false, _) => 1000,
+            (true, true) => 150,
+            (true, false) => 40,
+        };
+        if self.status_flags == flags
+            && self
+                .status_at
+                .is_some_and(|t| now.wrapping_sub(t) < interval)
         {
             return;
         }
@@ -225,6 +240,7 @@ impl GatewayEndpoint {
             return;
         };
         self.awaiting_stats = self.port.write(io, &f);
+        self.events_due = !self.awaiting_stats;
         self.status_at = Some(now);
         self.status_flags = flags;
     }
@@ -268,6 +284,7 @@ impl GatewayEndpoint {
                 }
                 self.status_at = None;
                 self.awaiting_stats = false;
+                self.events_due = false;
                 self.rtt_max_ms = None;
                 if let Some(first) = self.session.sample {
                     self.history.bind(first.tick_ms);

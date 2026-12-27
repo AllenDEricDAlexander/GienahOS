@@ -165,6 +165,37 @@ fn backfill_reports_once_and_does_not_keep_a_dead_link_alive() {
 }
 
 #[test]
+fn rapid_controls_reach_the_event_log_before_the_next_periodic_report() {
+    let mut pair = Pair::connect();
+    for seq in 1..=9 {
+        let start = 5 + u32::from(seq - 1) * 60;
+        pair.gateway
+            .set_brightness(start, &mut pair.g, seq, 75, 5000, |ev| pair.events.push(ev));
+        for t in start..start + 60 {
+            pair.cycle(t);
+        }
+    }
+    let applied: Vec<_> = pair
+        .events
+        .iter()
+        .filter_map(|ev| match ev {
+            GatewayEvent::Panel(e) if e.kind == "SET" => Some(e.seq),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(applied, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert!(!pair
+        .events
+        .iter()
+        .any(|e| matches!(e, GatewayEvent::Missed(_))));
+    let before = pair.gateway.snapshot(550).traffic.tx_frames;
+    for t in 550..950 {
+        pair.cycle(t);
+    }
+    assert_eq!(pair.gateway.snapshot(950).traffic.tx_frames, before);
+}
+
+#[test]
 fn status_expires_even_if_heartbeats_keep_arriving() {
     let mut pair = Pair::connect();
     for t in (500..=5000).step_by(500) {

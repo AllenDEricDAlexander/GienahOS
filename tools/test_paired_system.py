@@ -497,6 +497,7 @@ def network_recovery(r, outage_seconds=0):
 def server_recovery(r):
     r.case("mqtt_loss_local_web_and_persistence")
     previous = history_count(r)
+    drops_before = r.node.request("/api/link")["logDrops"]
     before = r.api("panel")
     last_id = before["lastCommand"]["commandId"]
     offline_ids = []
@@ -539,16 +540,33 @@ def server_recovery(r):
         restored["session"] == before["session"],
         "a server restart must not invalidate the UART session",
     )
+    # A gateway RESULT alone cannot prove the panel's own event survived
+    # the burst. Require all three records for each original command ID.
+    expected = {
+        (cid, source, kind)
+        for cid in offline_ids
+        for source, kind in [
+            ("gateway", "SET"),
+            ("gateway", "RESULT"),
+            ("panel", "SET"),
+        ]
+    }
     r.wait(
-        lambda: r.api("link/events?commandId=" + offline_ids[0]),
-        lambda data: {"SET", "RESULT"}.issubset({e["kind"] for e in data["items"]}),
+        lambda: r.api("link/events?limit=100")["items"],
+        lambda rows: expected.issubset(
+            {(e["commandId"], e["source"], e["kind"]) for e in rows}
+        ),
         25,
     )
+    drops = r.node.request("/api/link")["logDrops"] - drops_before
+    check(drops == 0, f"lost {drops} communication events during local control")
     stats = verify_replay(r, before, previous, restored)
     r.passed(
         localReadback=52,
         previousCommandId=last_id,
         offlineCommands=offline_ids,
+        offlineTraceEvents=len(expected),
+        eventDrops=drops,
         loginRestored=True,
         **stats,
     )

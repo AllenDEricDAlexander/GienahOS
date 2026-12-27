@@ -174,6 +174,8 @@ Server 会分别判断网关是否连接、UART 是否正常和最近采样是�
 
 `link status` 的 `format_uart`、`format_decode`、`format_invalid` 分别反映 UART 外设报告的接收错误、编解码失败、无效的协议载荷。CRC 和旧会话拒绝各有独立计数。覆盖或会话变更导致的未补传采样数为估计值，不能据此判断光照、温度等传感器在掉电期间的实际变化。
 
+每次链路诊断最多带回 3 条 STM32 事件。空闲时约每秒查询一次，网关发送调光或重试后提前读取，避免连续调光覆盖面板日志。Server 不可达时，ESP8266 最多暂存 32 条通信事件，调光一次通常产生网关发送、面板执行和网关回执 3 条记录。超过容量仍可能丢失较早的事件，`logDrops` 与历史采样的丢弃估计分开统计。
+
 ## 7. 验收边界
 
 - [双机环境](../../../tools/paired_qemu.py) 让 Cortex-M3 与 LX106 分别运行自己的 GienahOS 产品镜像。Cortex-M3 使用 LM3S 的 PL011 UART0 作为 Shell、UART1 作为板间通信、UART2 输出测试用图像。无 Flash 写入的 [QEMU loader](https://www.qemu.org/docs/master/system/generic-loader.html) 为仿真备份域提供启动号。屏幕使用实际 Rust 绘图与 [RGB565 解码](../../../tools/panel_capture.py)，抓屏不占用业务 UART。

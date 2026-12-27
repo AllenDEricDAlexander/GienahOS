@@ -4,6 +4,7 @@ use std::{env, path::PathBuf, process::Command};
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=GIENAH_FIRMWARE_VERSION");
 
     println!("cargo:rerun-if-env-changed=GIENAH_DEVICE_ID");
     let device = env::var("GIENAH_DEVICE_ID").unwrap_or_else(|_| "esp8266-001".into());

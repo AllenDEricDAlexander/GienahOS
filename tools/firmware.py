@@ -57,11 +57,29 @@ def startup_file(plan):
 
 THUMB = "thumbv7m-none-eabi"
 XTENSA = "xtensa-esp8266-none-elf"
+DEFAULT_FIRMWARE_VERSION = "2.0.0-gienah"
 
 
-def environment(plan):
+def validate_version(version: str | None) -> str | None:
+    if version is None or version == "":
+        return None
+    if not (1 <= len(version) <= 23) or any(
+        ord(ch) <= 0x20 or ord(ch) > 0x7E or ch in ('"', "\\") for ch in version
+    ):
+        raise ValueError(
+            "Firmware version must be 1..23 printable ASCII characters without spaces, quotes or backslashes"
+        )
+    return version
+
+
+def environment(plan, version: str | None = None):
     env = os.environ.copy()
     env.update(plan.limits())
+    checked = validate_version(version)
+    if checked:
+        env["GIENAH_FIRMWARE_VERSION"] = checked
+    else:
+        env.pop("GIENAH_FIRMWARE_VERSION", None)
     if plan.board in STM32:
         # The physical F103C8 has 64 KiB, including loader and metadata.
         env["CARGO_PROFILE_RELEASE_OPT_LEVEL"] = "z"
@@ -123,18 +141,18 @@ def build_esp(plan, env, cache, out):
     firmware = out / "firmware.elf"
     binary = out / "factory.bin"
     if plan.board == SDK:
-        run(
-            [
-                sys.executable,
-                ROOT / "tools/build_esp8266_onboard_wifi.py",
-                "--no-credentials",
-                "--features",
-                ",".join(plan.features),
-                "--target-dir",
-                cache,
-            ],
-            env,
-        )
+        sdk_cmd = [
+            sys.executable,
+            ROOT / "tools/build_esp8266_onboard_wifi.py",
+            "--no-credentials",
+            "--features",
+            ",".join(plan.features),
+            "--target-dir",
+            cache,
+        ]
+        if env.get("GIENAH_FIRMWARE_VERSION"):
+            sdk_cmd.extend(["--version", env["GIENAH_FIRMWARE_VERSION"]])
+        run(sdk_cmd, env)
         shutil.copyfile(cache / "sdk_build/gienah-esp8266-onboard-wifi.elf", firmware)
         shutil.copyfile(cache / "gienah-esp8266-onboard-wifi.bin", binary)
     else:
@@ -305,7 +323,8 @@ def expected_artifacts(plan: Plan) -> set[str]:
     return files
 
 
-def build(plan: Plan):
+def build(plan: Plan, version: str | None = None):
+    checked_version = validate_version(version)
     mode = "qemu" if plan.qemu else "hardware"
     cache = CACHE / plan.board / mode
     out = OUTPUT / plan.board / plan.profile / mode / plan.boot
@@ -319,13 +338,17 @@ def build(plan: Plan):
     ):
         fcntl.flock(lock, fcntl.LOCK_EX)
         work = Path(temp)
-        env = environment(plan)
+        env = environment(plan, checked_version)
         builder = build_arm if plan.board in STM32 else build_esp
         image = builder(plan, env, cache, work)
         stats = elf_map(work / "firmware.elf")
         if not image.stat().st_size:
             raise ValueError("Empty firmware image")
-        extra_meta = {}
+        extra_meta = (
+            {"firmware_version": checked_version or DEFAULT_FIRMWARE_VERSION}
+            if plan.iot
+            else {}
+        )
         if plan.board in STM32 and not plan.qemu:
             platform = STM32[plan.board]
             layout = stm32_boot_image.LAYOUTS[platform]
@@ -434,15 +457,20 @@ def main():
     parser.add_argument("--board", choices=BOARDS)
     parser.add_argument("--profile", default="core", help="Built-in name or TOML file")
     parser.add_argument("--qemu", action="store_true", help="Build for QEMU instead of hardware")
+    parser.add_argument("--version", default="", help="Firmware version tag (1..23 ASCII chars)")
     parser.add_argument("--port", default="auto", help="ESP serial port for explicit flash")
     args = parser.parse_args()
+    checked_version = validate_version(args.version)
     if args.action == "list":
         for name, path in PROFILES.items():
             print(f"{name:16} {path.relative_to(ROOT)}")
         return
     plan = load(args.profile, args.board, args.qemu or args.action in {"test", "run"})
     if args.action == "plan":
-        print(json.dumps(plan.manifest(), indent=2))
+        manifest = plan.manifest()
+        if plan.iot and checked_version:
+            manifest["firmware_version"] = checked_version
+        print(json.dumps(manifest, indent=2))
         return
     if args.action == "flash" and (plan.qemu or plan.board in STM32):
         raise ValueError(
@@ -456,7 +484,7 @@ def main():
         return
     if args.action == "test" and not (plan.shell or plan.web):
         raise ValueError("The test suite requires a shell or a headless web listener")
-    image = build(plan)
+    image = build(plan, checked_version)
     verify(plan, image)
     if args.action == "run":
         subprocess.run(qemu_command(plan, image), check=True)

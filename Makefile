@@ -11,10 +11,12 @@ ESP8266_WIFI_BIN := boards/esp8266-onboard-wifi/target/gienah-esp8266-onboard-wi
 PORT ?= auto
 PROFILE ?= core
 BOARD ?=
+VERSION ?=
 BOARD_OPT = $(if $(BOARD),--board "$(BOARD)")
+VERSION_OPT = $(if $(VERSION),--version "$(VERSION)")
 PYTHON ?= python3
 FIRMWARE = $(PYTHON) tools/firmware.py
-SELECT = --profile "$(PROFILE)" $(BOARD_OPT)
+SELECT = --profile "$(PROFILE)" $(BOARD_OPT) $(VERSION_OPT)
 
 .PHONY: test-panel-link test-paired test-paired-ui qemu-paired
 .PHONY: all test build-esp8266 image-esp8266 image-esp8266-wifi probe-esp8266 \

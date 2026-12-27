@@ -79,6 +79,7 @@ def discover_arduino_esp8266_platform():
 def main() -> int:
     parser = argparse.ArgumentParser(description="Link GienahOS against the ESP8266 NONOS SDK")
     parser.add_argument("--features", help="Explicit comma-separated features, omitting defaults")
+    parser.add_argument("--version", default="", help="Override compiled Gienah Node firmware version")
     parser.add_argument(
         "--no-credentials",
         action="store_true",
@@ -156,6 +157,11 @@ def main() -> int:
     env["GIENAH_WIFI_PWD"] = wifi_pwd
     env["GIENAH_MQTT_HOST"] = mqtt_host
     env["GIENAH_MQTT_PORT"] = str(mqtt_port)
+    fw_version = args.version.strip() or ("" if args.no_credentials else env.get("GIENAH_FIRMWARE_VERSION", "").strip())
+    if fw_version:
+        env["GIENAH_FIRMWARE_VERSION"] = fw_version
+    else:
+        env.pop("GIENAH_FIRMWARE_VERSION", None)
     env["PATH"] = os.pathsep.join((gcc_bin, os.path.expanduser("~/.cargo/bin"), env["PATH"]))
     if args.no_credentials:
         from xtensa_release import build_release

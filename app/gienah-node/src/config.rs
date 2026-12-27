@@ -5,7 +5,10 @@ use gienah_service::crypto::{constant_time_eq_32, derive_password, fnv32};
 
 pub const DEVICE_ID: &str = env!("GIENAH_NODE_DEVICE_ID");
 pub const TARGET_MODEL: &str = "NodeMCU-ESP8266-12E";
-pub const FIRMWARE_VERSION: &str = "2.0.0-gienah";
+pub const FIRMWARE_VERSION: &str = match option_env!("GIENAH_FIRMWARE_VERSION") {
+    Some(v) => v,
+    None => "2.0.0-gienah",
+};
 pub const FIRMWARE_TAG: &str = "GIENAH-RUST-IOT";
 pub const BUILD_TIME: &str = "2026-12-24 Rust/GienahOS";
 

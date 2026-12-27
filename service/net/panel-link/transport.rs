@@ -79,10 +79,16 @@ impl Port {
     }
 
     pub fn write(&mut self, io: &mut impl PanelIo, frame: &Frame) -> bool {
-        let mut packet = [0; MAX_WIRE];
-        let n = frame
-            .encode(&mut packet)
-            .expect("frame bounded at construction");
+        let mut packet = [0; MAX_WIRE + 1];
+        // A peer resetting mid-frame can leave the opposite receiver in
+        // discard mode until the next delimiter. Fence a new handshake so
+        // even the first HELLO/ACK survives that boundary. Other frames
+        // keep their original wire size, including maximum-length reports.
+        let prefix = usize::from(matches!(frame.kind, super::HELLO | super::HELLO_ACK));
+        let n = prefix
+            + frame
+                .encode(&mut packet[prefix..])
+                .expect("frame bounded at construction");
         if !io.try_write(&packet[..n]) {
             // Backpressure is handled by the existing heartbeat / command
             // retry policy. Do not send expired controls after a reconnect.

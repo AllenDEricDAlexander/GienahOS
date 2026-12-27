@@ -8,6 +8,7 @@ use std::{collections::VecDeque, vec::Vec};
 #[derive(Default)]
 struct Io {
     incoming: VecDeque<u8>,
+    leading_delimiters: usize,
     sent: VecDeque<Frame>,
     busy: bool,
     lose_during_read: bool,
@@ -16,6 +17,9 @@ struct Io {
 
 impl Io {
     fn deliver(&mut self, source: &mut Io) {
+        for _ in 0..core::mem::take(&mut source.leading_delimiters) {
+            self.incoming.push_back(0);
+        }
         while let Some(frame) = source.sent.pop_front() {
             let mut wire = [0; MAX_WIRE];
             let n = frame.encode(&mut wire).unwrap();
@@ -38,6 +42,7 @@ impl PanelIo for Io {
         if self.busy {
             return false;
         }
+        self.leading_delimiters += packet.iter().take_while(|&&b| b == 0).count();
         let mut decoder = Decoder::new();
         let frame = packet
             .iter()
@@ -495,4 +500,37 @@ fn a_legacy_panel_never_receives_history_requests() {
     }
     assert_eq!(pair.panel.status(2011).format_errors, 0);
     assert_eq!(pair.gateway.history_stats().pending, 0);
+}
+#[test]
+fn first_handshake_after_a_reset_starts_at_a_frame_boundary() {
+    struct Captured(Vec<u8>);
+    impl PanelIo for Captured {
+        fn read(&mut self, _: &mut [u8]) -> usize {
+            0
+        }
+        fn try_write(&mut self, bytes: &[u8]) -> bool {
+            self.0.extend_from_slice(bytes);
+            true
+        }
+        fn stats(&self) -> UartStats {
+            UartStats::default()
+        }
+    }
+    let mut tx = Port::new();
+    for kind in [crate::panel_link::HELLO, crate::panel_link::HELLO_ACK] {
+        let mut io = Captured(Vec::new());
+        let frame = Frame::new(kind, 1, 2, 1, &[1, 2, 3, 4, 5]).unwrap();
+        assert!(tx.write(&mut io, &frame));
+        assert_eq!(io.0[0], 0);
+        let mut rx = Port::new();
+        // A truncated pre-reset message still counts as a format error, but
+        // the first valid new frame must not be consumed by resynchronization.
+        assert!(rx.push(25).is_none());
+        assert_eq!(io.0.into_iter().find_map(|b| rx.push(b)), Some(frame));
+        assert_eq!(rx.traffic.format_errors, 1);
+    }
+    let mut io = Captured(Vec::new());
+    let ping = Frame::new(crate::panel_link::PING, 1, 2, 3, &[1, 2, 3, 4]).unwrap();
+    assert!(tx.write(&mut io, &ping));
+    assert_ne!(io.0[0], 0);
 }

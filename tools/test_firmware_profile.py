@@ -213,6 +213,8 @@ class Profiles(unittest.TestCase):
             self.assertTrue(p.panel and p.paired and p.shell and not p.iot)
             self.assertEqual(p.task_slots_needed, 8)
             self.assertEqual(p.task_stacks["panel_link"], 3072)
+            self.assertEqual(p.heap_bytes, 11264 if qemu else 16384)
+            self.assertGreaterEqual(p.heap_bytes, p.heap_min_bytes)
             self.assertIn("pl011-uart1" if qemu else "usart3", p.drivers)
             n = load("node-gateway", qemu=qemu)
             self.assertEqual(n.board, ESP if qemu else SDK)

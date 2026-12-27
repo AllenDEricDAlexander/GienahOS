@@ -1,6 +1,7 @@
 //! Panel endpoint, including bounded event history and network-state display.
 use super::transport::{word, GatewayStatus, PanelCounters, PanelIo, Port};
 use super::{Event, Frame, Role, Sample, Session, Status, GATEWAY_STATUS, LINK_STATS, RESULT};
+use super::{SampleHistory, HISTORY, HISTORY_READ, HISTORY_REPLY, SAMPLE};
 use crate::panel_wire::MAX_PAYLOAD;
 
 const STATUS_STALE_MS: u32 = 3_000;
@@ -241,6 +242,27 @@ impl PanelEndpoint {
     }
 
     pub fn poll(&mut self, now: u32, io: &mut impl PanelIo) {
+        self.poll_inner(now, io, None);
+    }
+
+    /// Supply the same task-owned buffer on every poll. Only these panels
+    /// advertise history, leaving existing firmware and small targets usable.
+    pub fn poll_with_history(
+        &mut self,
+        now: u32,
+        io: &mut impl PanelIo,
+        history: &mut SampleHistory,
+    ) {
+        self.poll_inner(now, io, Some(history));
+    }
+
+    fn poll_inner(
+        &mut self,
+        now: u32,
+        io: &mut impl PanelIo,
+        mut history: Option<&mut SampleHistory>,
+    ) {
+        self.session.offered = super::DIAGNOSTICS | if history.is_some() { HISTORY } else { 0 };
         self.session.poll(now);
         self.on_link_change(now);
         let before = self.counters();
@@ -253,11 +275,29 @@ impl PanelEndpoint {
             let duplicates = self.session.counters.duplicates;
             let reply = if f.kind == GATEWAY_STATUS {
                 self.diagnostics(now, &f)
+            } else if f.kind == HISTORY_READ && self.session.capabilities & HISTORY != 0 {
+                let Some(query) = self.session.extra(now, &f) else {
+                    continue;
+                };
+                let mut out = [0; 4 + Sample::SIZE];
+                let Some(len) = history
+                    .as_ref()
+                    .and_then(|h| h.read(self.session.epoch(), query, &mut out))
+                else {
+                    self.session.counters.invalid += 1;
+                    continue;
+                };
+                self.session.send(HISTORY_REPLY, f.seq, &out[..len])
             } else {
                 self.session.receive(now, &f)
             };
             self.on_link_change(now);
             if let Event::Tx(tx) = reply {
+                if tx.kind == SAMPLE && self.session.capabilities & HISTORY != 0 {
+                    if let Some(h) = history.as_deref_mut() {
+                        h.observe(self.session.epoch(), tx.payload());
+                    }
+                }
                 if tx.kind == RESULT {
                     let kind = if self.session.counters.duplicates != duplicates {
                         "DUPLICATE"

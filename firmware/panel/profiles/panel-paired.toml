@@ -11,6 +11,9 @@ qemu_enabled = false
 max_tasks = 8
 max_timers = 4
 heap_bytes = 16384
+# LM3S also models four 4 KiB SPI NOR sectors in SRAM. Keep the full
+# panel history, both dynamic stacks and the 4 KiB startup/IRQ reserve.
+qemu_heap_bytes = 11264
 
 [os]
 filesystem = "flash"

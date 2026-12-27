@@ -4,11 +4,14 @@ use crate::panel_wire::Frame;
 
 #[path = "gateway.rs"]
 mod gateway;
+#[path = "history.rs"]
+mod history;
 #[path = "panel.rs"]
 mod panel;
 #[path = "transport.rs"]
 mod transport;
 pub use gateway::{GatewayEndpoint, GatewayEvent, GatewaySnapshot};
+pub use history::{HistoryStats, SampleHistory, HISTORY_CAPACITY};
 pub use panel::{PanelEndpoint, PanelEvent, PanelStatus};
 pub use transport::{GatewayStatus, PanelCounters, PanelIo, Traffic, UartStats};
 
@@ -20,7 +23,10 @@ pub const SET_BRIGHTNESS: u8 = 0x10;
 pub const RESULT: u8 = 0x11;
 pub const GATEWAY_STATUS: u8 = 0x20;
 pub const LINK_STATS: u8 = 0x21;
+pub const HISTORY_READ: u8 = 0x22;
+pub const HISTORY_REPLY: u8 = 0x23;
 const DIAGNOSTICS: u8 = 1;
+const HISTORY: u8 = 2;
 pub const PERIOD_MS: u32 = 500;
 pub const OFFLINE_MS: u32 = 2_000;
 pub const RETRY_MS: u32 = 350;
@@ -193,7 +199,7 @@ pub struct Session {
     peer: u32,
     epoch: u32,
     next_epoch: u32,
-    extended: bool,
+    offered: u8,
     capabilities: u8,
     // Panel: outstanding offer. Gateway: current HELLO or PING awaiting reply.
     probe: Option<Probe>,
@@ -217,7 +223,7 @@ impl Session {
             peer: 0,
             epoch: 0,
             next_epoch: 0,
-            extended: false,
+            offered: 0,
             capabilities: 0,
             probe: None,
             last_rx: None,
@@ -236,7 +242,7 @@ impl Session {
     }
     fn paired(role: Role, boot: u32) -> Self {
         let mut session = Self::new(role, boot);
-        session.extended = true;
+        session.offered = DIAGNOSTICS;
         session
     }
 
@@ -419,14 +425,14 @@ impl Session {
                 epoch: 0,
                 seq,
                 at: now,
-                capabilities: if self.extended { DIAGNOSTICS } else { 0 },
+                capabilities: self.offered,
             });
             // A power loss can erase a panel's backup domain. The gateway
             // supplies a floor so even an identical panel boot ID can rejoin
             // without reusing any previous session on this gateway.
-            let mut offer = [DIAGNOSTICS; 5];
+            let mut offer = [self.offered; 5];
             offer[1..].copy_from_slice(&self.epoch.saturating_add(1).to_le_bytes());
-            let body: &[u8] = if self.extended { &offer } else { &[] };
+            let body: &[u8] = if self.offered != 0 { &offer } else { &[] };
             Event::Tx(Frame::new(HELLO, self.boot, 0, seq, body).expect("bounded HELLO"))
         }
     }
@@ -446,8 +452,8 @@ impl Session {
         if f.kind == HELLO && matches!(self.role, Role::Panel { .. }) && f.peer_boot == 0 {
             let (capabilities, floor) = match f.payload() {
                 [] => (0, 1),
-                [mask, a, b, c, d] if self.extended => {
-                    (*mask & DIAGNOSTICS, u32::from_le_bytes([*a, *b, *c, *d]))
+                [mask, a, b, c, d] if self.offered != 0 => {
+                    (*mask & self.offered, u32::from_le_bytes([*a, *b, *c, *d]))
                 }
                 _ => return self.stale(),
             };
@@ -486,9 +492,9 @@ impl Session {
             (Role::Gateway, HELLO_ACK, [] | [_]) => {
                 let capabilities = data.first().copied().unwrap_or(0);
                 if !pending.is_some_and(|p| p.peer == 0 && capabilities & !p.capabilities == 0)
-                    || self.extended == data.is_empty()
+                    || (self.offered != 0) == data.is_empty()
                     || self.online(now)
-                    || ((self.extended || f.boot_id == self.peer) && epoch <= self.epoch)
+                    || ((self.offered != 0 || f.boot_id == self.peer) && epoch <= self.epoch)
                 {
                     return self.stale();
                 }

@@ -6,7 +6,7 @@ use cortex_m::interrupt::{free, Mutex};
 use gienah_kernel::{delay_ms, spawn, tick_count, KernelError};
 use gienah_os::{cell::SyncCell, watchdog};
 use gienah_service::{
-    panel_link::{PanelEndpoint, PanelIo, PanelStatus, UartStats},
+    panel_link::{PanelEndpoint, PanelIo, PanelStatus, SampleHistory, UartStats},
     tft::monitor::{LinkEvent, LinkView},
 };
 use gienah_stm32f1_hal::PanelUart;
@@ -49,6 +49,8 @@ struct Observation {
 }
 
 static TASK: SyncCell<Option<LinkTask>> = SyncCell::new(None);
+// Separate zero-initialized storage keeps the ring off the 3 KiB task stack.
+static HISTORY: SyncCell<SampleHistory> = SyncCell::new(SampleHistory::new());
 static STATUS: Mutex<RefCell<Option<Observation>>> = Mutex::new(RefCell::new(None));
 
 pub(super) fn start(port: PanelUart, boot: u32) -> Result<(), KernelError> {
@@ -79,7 +81,10 @@ fn run(_: *mut ()) {
         let now = tick_count();
         TASK.try_with(|slot| {
             let Some(task) = slot else { return };
-            task.endpoint.poll(now, &mut task.port);
+            HISTORY.try_with(|history| {
+                task.endpoint
+                    .poll_with_history(now, &mut task.port, history);
+            });
             if now.wrapping_sub(published) >= 50 {
                 published = now;
                 let observation = Observation {

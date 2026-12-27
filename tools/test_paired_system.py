@@ -120,7 +120,7 @@ def check_telemetry(r):
         "lightPct": 71,
         "tasks": 8,
         "watchdog": True,
-        "heapTotal": 16384,
+        "heapTotal": r.images[ARM_SIDE][0].heap_bytes,
         "mcuCentiC": 3013,
         "mpuCentiC": 3753,
         "accelMg": [500, -250, 1000],

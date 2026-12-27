@@ -25,7 +25,7 @@ LEGACY_SERVICES = {"web": "http-server", "mqtt": "mqtt-client"}
 SCHEMA = {
     "board": {"name"},
     "bootloader": {"enabled", "rollback", "qemu_enabled"},
-    "kernel": {"max_tasks", "max_timers", "time_slice_ticks", "tick_hz", "heap_bytes"},
+    "kernel": {"max_tasks", "max_timers", "time_slice_ticks", "tick_hz", "heap_bytes", "qemu_heap_bytes"},
     "os": {"filesystem", "watchdog", "demo"},
     "drivers": {"enabled"},
     "app": {"name"},
@@ -312,6 +312,8 @@ def resolve(data, board, name, qemu=False):
     limit("tick_hz", 1000, 1000, 1000)
     default_heap = {SDK: 1024, ARM: 6144, STM32_CORE: 16384, ESP: 20480}
     heap = limit("heap_bytes", default_heap[board], 1024, 65536)
+    if qemu:
+        heap = limit("qemu_heap_bytes", heap, 1024, 65536)
     if heap % 16:
         raise ValueError("heap_bytes must be 16-byte aligned")
     if needed > max_tasks:

@@ -184,7 +184,9 @@ fn diagnostic_counters_distinguish_receiver_loss_bad_frames_and_retired_peer() {
     assert_eq!(decoder.format_errors, before.format_errors + 2);
 
     let epoch = pair.gateway.snapshot(7).session.to_le_bytes();
-    pair.g.sent.push_back(Frame::new(GATEWAY_STATUS, 45, 17, 100, &epoch).unwrap());
+    pair.g
+        .sent
+        .push_back(Frame::new(GATEWAY_STATUS, 45, 17, 100, &epoch).unwrap());
     pair.p.deliver(&mut pair.g);
     pair.panel.poll(8, &mut pair.p);
     let invalid = pair.panel.status(8);
@@ -193,7 +195,9 @@ fn diagnostic_counters_distinguish_receiver_loss_bad_frames_and_retired_peer() {
 
     // Valid wire/CRC from a retired peer is not a framing failure or a
     // reason to discard the active session.
-    pair.g.sent.push_back(Frame::new(PING, 44, 17, 101, &epoch).unwrap());
+    pair.g
+        .sent
+        .push_back(Frame::new(PING, 44, 17, 101, &epoch).unwrap());
     pair.p.deliver(&mut pair.g);
     pair.panel.poll(9, &mut pair.p);
     let stale = pair.panel.status(9);
@@ -351,4 +355,144 @@ fn same_id_panel_reset_restarts_event_counter_without_hiding_new_events() {
         })
         .collect();
     assert_eq!(sessions, [first, next]);
+}
+#[test]
+fn negotiated_backfill_is_paced_fenced_and_independent_of_liveness() {
+    use crate::panel_link::{SampleHistory, HISTORY_READ, HISTORY_REPLY};
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static TICK: AtomicU32 = AtomicU32::new(0);
+    let mut panel = PanelEndpoint::new(
+        17,
+        || Sample {
+            tick_ms: TICK.load(Ordering::Relaxed),
+            brightness: 71,
+            ..Default::default()
+        },
+        Some,
+    );
+    let mut history = SampleHistory::new();
+    let mut gateway = GatewayEndpoint::new(45);
+    let mut g = Io::default();
+    let mut p = Io::default();
+    let cycle = |t,
+                 connected,
+                 gateway: &mut GatewayEndpoint,
+                 panel: &mut PanelEndpoint,
+                 h: &mut SampleHistory,
+                 g: &mut Io,
+                 p: &mut Io| {
+        TICK.store(t, Ordering::Relaxed);
+        g.deliver(p);
+        gateway.poll(
+            t,
+            g,
+            GatewayStatus {
+                wifi: connected,
+                mqtt: connected,
+                ..Default::default()
+            },
+            |_| {},
+        );
+        p.deliver(g);
+        panel.poll_with_history(t, p, h);
+    };
+    for t in 0..=6504 {
+        cycle(
+            t,
+            t < 100 || t >= 6500,
+            &mut gateway,
+            &mut panel,
+            &mut history,
+            &mut g,
+            &mut p,
+        );
+        if t == 5 {
+            let first = gateway.snapshot(t);
+            gateway.sample_stored(
+                t,
+                45,
+                17,
+                first.session,
+                first.sample.unwrap().tick_ms,
+                false,
+            );
+        }
+    }
+    let s = gateway.snapshot(6504);
+    assert_eq!(
+        gateway.history_stats().capacity,
+        crate::panel_link::HISTORY_CAPACITY as u32
+    );
+    let latest = s.sample.unwrap().tick_ms;
+    gateway.sample_stored(6504, 45, 17, s.session, latest, false);
+    cycle(
+        6505,
+        true,
+        &mut gateway,
+        &mut panel,
+        &mut history,
+        &mut g,
+        &mut p,
+    );
+    let frame = p
+        .sent
+        .iter()
+        .find(|f| f.kind == HISTORY_REPLY)
+        .unwrap()
+        .clone();
+    assert_eq!(frame.payload().len(), 4 + Sample::SIZE + 4);
+    // Lose the reply and verify retry is paced without affecting control.
+    p.sent.clear();
+    let mut got = Vec::new();
+    for t in 6506..=7480 {
+        cycle(
+            t,
+            true,
+            &mut gateway,
+            &mut panel,
+            &mut history,
+            &mut g,
+            &mut p,
+        );
+        if let Some(sample) = gateway.history_sample(t).copied() {
+            assert!(sample.tick_ms < latest);
+            assert!(gateway.snapshot(t).sample.unwrap().tick_ms >= latest);
+            if got.is_empty() {
+                assert!(t >= 6855);
+                gateway.sample_stored(t, 45, 17, s.session + 1, sample.tick_ms, true);
+                assert_eq!(gateway.history_sample(t), Some(&sample));
+                p.sent.push_back(frame.clone());
+            }
+            got.push(sample.tick_ms);
+            gateway.sample_stored(t, 45, 17, s.session, sample.tick_ms, true);
+        }
+    }
+    assert_eq!(got, [1001, 2001, 3001, 4001, 5001, 6001]);
+    assert_eq!(gateway.history_stats().replayed, 6);
+    assert_eq!(gateway.snapshot(7481).counters.stale, 1);
+    // Neither a wrong-session pull nor replay traffic can keep one end alive.
+    let mut stale = std::vec![0;12];
+    stale[4..8].copy_from_slice(&10000u32.to_le_bytes());
+    stale[8..].copy_from_slice(&(s.session + 1).to_le_bytes());
+    for t in [7800, 8200, 9500] {
+        g.sent.clear();
+        g.sent
+            .push_back(Frame::new(HISTORY_READ, 45, 17, 10, &stale).unwrap());
+        p.deliver(&mut g);
+        panel.poll_with_history(t, &mut p, &mut history);
+        assert!(p.sent.iter().all(|f| f.kind != HISTORY_REPLY));
+    }
+    assert!(!panel.status(9500).online);
+}
+
+#[test]
+fn a_legacy_panel_never_receives_history_requests() {
+    let mut pair = Pair::connect();
+    assert_eq!(pair.gateway.history_stats().capacity, 0);
+    pair.gateway.sample_stored(10, 45, 17, 1, 0, false);
+    for t in 11..2011 {
+        pair.cycle(t);
+    }
+    assert_eq!(pair.panel.status(2011).format_errors, 0);
+    assert_eq!(pair.gateway.history_stats().pending, 0);
 }

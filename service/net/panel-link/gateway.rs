@@ -1,6 +1,7 @@
 //! Nonblocking gateway peer. Applications own command IDs and publication.
 //! This endpoint owns the UART sequence, session and diagnostic negotiation.
 use super::transport::Port;
+use super::{history::Reader, HistoryStats, HISTORY, HISTORY_READ, HISTORY_REPLY};
 use super::{
     Counters, Event, Frame, GatewayStatus, PanelCounters, PanelEvent, PanelIo, Role, Sample,
     Session, Status, Traffic, GATEWAY_STATUS, LINK_STATS, SET_BRIGHTNESS,
@@ -44,13 +45,16 @@ pub struct GatewayEndpoint {
     status_flags: (bool, bool),
     awaiting_stats: bool,
     rtt_max_ms: Option<u32>,
+    history: Reader,
 }
 
 impl GatewayEndpoint {
     pub fn new(boot: u32) -> Self {
+        let mut session = Session::paired(Role::Gateway, boot);
+        session.offered |= HISTORY;
         Self {
             port: Port::new(),
-            session: Session::paired(Role::Gateway, boot),
+            session,
             panel: None,
             panel_cursor: (0, 0),
             next_status_seq: 0,
@@ -58,6 +62,41 @@ impl GatewayEndpoint {
             status_flags: (false, false),
             awaiting_stats: false,
             rtt_max_ms: None,
+            history: Reader::default(),
+        }
+    }
+
+    pub fn history_stats(&self) -> HistoryStats {
+        self.history.stats(self.session.capabilities & HISTORY != 0)
+    }
+
+    /// A history frame never refreshes heartbeat, telemetry or command state.
+    pub fn history_sample(&self, now: u32) -> Option<&Sample> {
+        (self.session.online(now) && self.session.capabilities & HISTORY != 0)
+            .then(|| self.history.pending_sample())
+            .flatten()
+    }
+
+    /// Only advance after a receipt from the store for this exact UART epoch.
+    pub fn sample_stored(
+        &mut self,
+        now: u32,
+        gateway: u32,
+        panel: u32,
+        epoch: u32,
+        tick: u32,
+        replay: bool,
+    ) {
+        let s = &self.session;
+        if s.capabilities & HISTORY != 0
+            && s.boot == gateway
+            && s.peer() == panel
+            && s.epoch() == epoch
+            && s.online(now)
+            && s.sample
+                .is_some_and(|last| last.tick_ms.wrapping_sub(tick) as i32 >= 0)
+        {
+            self.history.stored(now, tick, replay);
         }
     }
 
@@ -211,6 +250,14 @@ impl GatewayEndpoint {
                 self.on_report(now, &f, &mut emit);
                 continue;
             }
+            if f.kind == HISTORY_REPLY && self.session.capabilities & HISTORY != 0 {
+                if let Some(data) = self.session.extra(now, &f) {
+                    if !self.history.accept(f.seq, data) {
+                        self.session.stale();
+                    }
+                }
+                continue;
+            }
             let prior = (self.session.peer(), self.session.epoch());
             let event = self.session.receive(now, &f);
             if prior != (self.session.peer(), self.session.epoch()) {
@@ -222,8 +269,17 @@ impl GatewayEndpoint {
                 self.status_at = None;
                 self.awaiting_stats = false;
                 self.rtt_max_ms = None;
+                if let Some(first) = self.session.sample {
+                    self.history.bind(first.tick_ms);
+                }
             }
             self.process(io, event, false, &mut emit);
+        }
+        if self.session.capabilities & HISTORY != 0 {
+            if let Some(sample) = &self.session.sample {
+                self.history
+                    .observe(now, network.wifi && network.mqtt, sample.tick_ms);
+            }
         }
         if let Some(rtt) = self.session.counters.ping_rtt_ms {
             self.rtt_max_ms = Some(self.rtt_max_ms.unwrap_or(0).max(rtt));
@@ -231,6 +287,19 @@ impl GatewayEndpoint {
         let action = self.session.transmit(now);
         self.process(io, action, true, &mut emit);
         self.publish_status(now, io, network);
+        if network.wifi
+            && network.mqtt
+            && self.session.diagnostics(now)
+            && self.session.capabilities & HISTORY != 0
+            && self.session.request.is_none()
+            && self.session.last_tx != Some(now)
+            && self.status_at != Some(now)
+        {
+            if let Some((seq, data)) = self.history.pull(now) {
+                let read = self.session.send(HISTORY_READ, seq, &data);
+                self.process(io, read, false, &mut emit);
+            }
+        }
     }
 }
 

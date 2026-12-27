@@ -26,6 +26,8 @@ KIND_NAMES = {
     STATS: "STATS",
     0x20: "GATEWAY_STATUS",
     0x21: "LINK_STATS",
+    0x22: "HISTORY_READ",
+    0x23: "HISTORY_REPLY",
     COMMAND_RESULT: "COMMAND_RESULT",
 }
 HEADER = struct.Struct("<BBIIHH")
@@ -143,7 +145,7 @@ class Frame:
 
     @property
     def session(self):
-        if (self.kind in SESSION_PAYLOAD_BYTES or self.kind in (0x20, 0x21)) and len(
+        if (self.kind in SESSION_PAYLOAD_BYTES or self.kind in (0x20, 0x21, 0x22, 0x23)) and len(
             self.payload
         ) >= 4:
             return struct.unpack("<I", self.payload[-4:])[0]

@@ -10,6 +10,7 @@ ESP_SIDE = "esp8266"
 PEER = {ARM_SIDE: ESP_SIDE, ESP_SIDE: ARM_SIDE}
 HELLO, HELLO_ACK, SAMPLE, PING = 1, 2, 3, 4
 SET, RESULT = 0x10, 0x11
+HISTORY_READ, HISTORY_REPLY = 0x22, 0x23
 BOOT, COMMAND, QUERY, STATS, COMMAND_RESULT = range(0xF0, 0xF5)
 NORMAL_KINDS = {HELLO, HELLO_ACK, SAMPLE, PING, SET, RESULT}
 DEBUG_KINDS = {BOOT, COMMAND, QUERY, STATS, COMMAND_RESULT}
@@ -26,8 +27,8 @@ KIND_NAMES = {
     STATS: "STATS",
     0x20: "GATEWAY_STATUS",
     0x21: "LINK_STATS",
-    0x22: "HISTORY_READ",
-    0x23: "HISTORY_REPLY",
+    HISTORY_READ: "HISTORY_READ",
+    HISTORY_REPLY: "HISTORY_REPLY",
     COMMAND_RESULT: "COMMAND_RESULT",
 }
 HEADER = struct.Struct("<BBIIHH")
@@ -145,9 +146,10 @@ class Frame:
 
     @property
     def session(self):
-        if (self.kind in SESSION_PAYLOAD_BYTES or self.kind in (0x20, 0x21, 0x22, 0x23)) and len(
-            self.payload
-        ) >= 4:
+        if (
+            self.kind in SESSION_PAYLOAD_BYTES
+            or self.kind in (0x20, 0x21, HISTORY_READ, HISTORY_REPLY)
+        ) and len(self.payload) >= 4:
             return struct.unpack("<I", self.payload[-4:])[0]
         return None
 

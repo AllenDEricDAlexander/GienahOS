@@ -13,6 +13,7 @@ import json
 import re
 import time
 from collections import Counter
+from datetime import datetime
 from pathlib import Path
 
 from paired_qemu import EVIDENCE, System, prepare
@@ -138,7 +139,11 @@ def check_telemetry(r):
     history = r.wait(
         lambda: r.api("panel/history?limit=4"), lambda h: len(h["items"]) >= 2
     )
-    check(history["items"][0]["id"] > history["items"][1]["id"], "history not ordered")
+    check(
+        datetime.fromisoformat(history["items"][0]["sampledAt"])
+        >= datetime.fromisoformat(history["items"][1]["sampledAt"]),
+        "history not ordered by acquisition time",
+    )
     link = r.wait(
         lambda: r.api("link"), lambda d: d["metrics"] and d["metrics"]["panel"]
     )
@@ -283,8 +288,215 @@ def faults(r):
     r.passed(**remote(r, 64), screenshot=r.capture("communication", "recovered"))
 
 
+def history_count(r):
+    return r.wait(
+        lambda: r.api("link"),
+        lambda x: (
+            not x["stale"] and x["metrics"] and x["metrics"]["historyCapacity"] == 120
+        ),
+        16,
+    )["metrics"]["historyReplayed"]
+
+
+def verify_replay(r, before, previous, online, *, expected=None):
+    """Look for actual recovered measurements and a drained storage cursor."""
+    check(
+        all(before[k] == online[k] for k in ("panelBoot", "gatewayBoot", "session")),
+        "a network failure reset one of the boards or the UART",
+    )
+    limit = 55
+    metrics = r.wait(
+        lambda: r.api("link"),
+        lambda x: (
+            x["metrics"]
+            and not x["stale"]
+            and x["metrics"]["historyReplayed"] > previous
+            and x["metrics"]["historyPending"] == 0
+        ),
+        limit,
+    )["metrics"]
+    data = r.api("panel/history?limit=240")["items"]
+    sample_times = [datetime.fromisoformat(p["sampledAt"]) for p in data]
+    check(
+        sample_times == sorted(sample_times, reverse=True),
+        "history not in sample order",
+    )
+    recovered = [
+        p
+        for p in data
+        if p["backfilled"]
+        and p["session"] == before["session"]
+        and before["sample"]["tickMs"]
+        < p["sample"]["tickMs"]
+        < online["sample"]["tickMs"]
+    ]
+    check(recovered, "no historical data in outage interval")
+    check(
+        len({p["sample"]["tickMs"] for p in recovered}) == len(recovered),
+        "duplicate backfill",
+    )
+    check(
+        all(p["sampledAt"] < p["receivedAt"] for p in recovered),
+        "arrival used as sample time",
+    )
+    check(metrics["historyDropped"] == 0, "short outage overflowed the panel history")
+    if expected is not None:
+        check(
+            any(p["sample"]["brightness"] == expected for p in recovered),
+            "an offline-only panel reading was not recovered",
+        )
+    latest = r.api("panel")
+    check(
+        latest["online"] and latest["sample"]["tickMs"] >= online["sample"]["tickMs"],
+        "history overwrote live data",
+    )
+    return {
+        "recovered": len(recovered),
+        "replayedTotal": metrics["historyReplayed"],
+        "pending": metrics["historyPending"],
+        "dropped": metrics["historyDropped"],
+    }
+
+
+def network_recovery(r, outage_seconds=0):
+    r.case("network_loss_lost_history_reply_and_reconnect")
+    previous = history_count(r)
+    before = r.api("panel")
+    offset = len(r.link.records)
+    started = time.monotonic()
+    r.set_network(False)
+    try:
+        r.wait(
+            lambda: r.shell("link status"),
+            lambda s: "uart=online wifi=offline mqtt=offline" in s,
+        )
+        check(
+            "brightness=39 " in r.shell("io brightness 39"),
+            "panel local write during network outage",
+        )
+        stale = r.wait(
+            lambda: r.api("panel"), lambda s: s["stale"] and not s["online"], 16
+        )
+        check(
+            stale["gatewayReportAgeMs"] is None or stale["gatewayReportAgeMs"] > 3000,
+            "an expired report was treated as fresh",
+        )
+        r.api("panel/brightness", {"value": 92}, expected=409)
+        r.wait(
+            lambda: r.shell("io status"), lambda s: "brightness_store=saved" in s, 18
+        )
+        offline = r.capture("communication", "network-down")
+        if outage_seconds:
+            # Measure duration on the panel, as two emulators do not run
+            # at wall-clock speed. Use real decoded UART samples as a clock.
+            def panel_elapsed():
+                for frame in reversed(r.link.records[offset:]):
+                    if frame["kind"] == "SAMPLE":
+                        payload = bytes.fromhex(frame["payload"])
+                        return (
+                            int.from_bytes(payload[4:8], "little")
+                            - before["sample"]["tickMs"]
+                        )
+                return 0
+
+            r.wait(
+                panel_elapsed,
+                lambda ms: ms >= outage_seconds * 1000,
+                4 * outage_seconds + 30,
+            )
+            check(
+                "uart=online wifi=offline mqtt=offline" in r.shell("link status"),
+                "panel lost UART while gateway was offline",
+            )
+        # Hold an offline-only level until at least two real UART samples
+        # were produced, then restore the original level before reconnecting.
+        r.wait(
+            lambda: r.link.records[offset:],
+            lambda rows: (
+                sum(
+                    e["kind"] == "SAMPLE" and e["payload"].startswith("27")
+                    for e in rows
+                )
+                >= 3
+            ),
+            16,
+        )
+        r.shell("io brightness " + str(before["sample"]["brightness"]))
+        r.wait(
+            lambda: r.link.records[-8:],
+            lambda rows: any(
+                e["kind"] == "SAMPLE"
+                and e["payload"].startswith(f"{before['sample']['brightness']:02x}")
+                for e in rows
+            ),
+            10,
+        )
+        r.link.drop_history = 1
+    finally:
+        up = time.monotonic()
+        r.set_network(True)
+    online = r.wait(lambda: r.api("panel"), lambda s: s["online"], 20)
+    recovery_ms = round((time.monotonic() - up) * 1000)
+    check(
+        online["sample"]["brightness"] == before["sample"]["brightness"],
+        "stale brightness surfaced as live",
+    )
+    stats = verify_replay(r, before, previous, online, expected=39)
+    if outage_seconds:
+        check(
+            stats["recovered"] >= outage_seconds - 2,
+            "incomplete extended history replay",
+        )
+    check(r.link.drop_history == 0, "history reply loss not exercised")
+    check(
+        not any(e["kind_number"] == SET for e in r.link.records[offset:]),
+        "offline command replayed on reconnect",
+    )
+    state = r.node.request("/api/status")
+    check(
+        state["mqttConnected"] and state["wifiConnected"],
+        "guest network state not restored",
+    )
+    r.wait(
+        lambda: r.shell("link status"),
+        lambda s: "uart=online wifi=online mqtt=online" in s,
+    )
+    events = r.wait(
+        lambda: r.api("link/events?limit=100")["items"],
+        lambda rows: all(
+            any(
+                e["source"] == "gateway"
+                and e["kind"] == k
+                and e["gatewayTick"] >= before["gatewayTick"]
+                for e in rows
+            )
+            for k in ["WIFI_DOWN", "MQTT_DOWN", "WIFI_UP", "MQTT_UP"]
+        ),
+        15,
+    )
+    ticks = {
+        e["kind"]: e["gatewayTick"]
+        for e in events
+        if e["source"] == "gateway" and e["gatewayTick"] >= before["gatewayTick"]
+    }
+    # Both events use the gateway's clock. In this test the loopback broker
+    # never went away, so an old retry timer or dead TCP handshake must not
+    # consume a whole 2.5 s handshake interval after link-up.
+    reconnect_ms = (ticks["MQTT_UP"] - ticks["WIFI_UP"]) & 0xFFFFFFFF
+    check(reconnect_ms < 2500, f"MQTT stalled after link-up: {reconnect_ms} ms")
+    r.passed(
+        **stats,
+        outageHostMs=round((up - started) * 1000),
+        panelGapMs=online["sample"]["tickMs"] - before["sample"]["tickMs"],
+        networkUpToMqttMs=reconnect_ms,
+        hostLinkUpToLiveMs=recovery_ms,
+        screenshot=offline,
+    )
+
+
 def server_recovery(r):
     r.case("mqtt_loss_local_web_and_persistence")
+    previous = history_count(r)
     before = r.api("panel")
     last_id = before["lastCommand"]["commandId"]
     offline_ids = []
@@ -332,7 +544,14 @@ def server_recovery(r):
         lambda data: {"SET", "RESULT"}.issubset({e["kind"] for e in data["items"]}),
         25,
     )
-    r.passed(localReadback=52, previousCommandId=last_id, offlineCommands=offline_ids)
+    stats = verify_replay(r, before, previous, restored)
+    r.passed(
+        localReadback=52,
+        previousCommandId=last_id,
+        offlineCommands=offline_ids,
+        loginRestored=True,
+        **stats,
+    )
     r.case("post_broker_recovery_control")
     r.passed(**remote(r, 74))
 
@@ -405,6 +624,7 @@ def run(images, options):
             check_commands(r)
             faults(r)
             panel_recovery(r)
+            network_recovery(r, options.outage_seconds)
             server_recovery(r)
             if options.browser:
                 from paired_browser import verify_ui
@@ -450,7 +670,15 @@ def main():
         help="Verify existing QEMU images instead of rebuilding",
     )
     ap.add_argument("--output", type=Path, default=EVIDENCE)
+    ap.add_argument(
+        "--outage-seconds",
+        type=int,
+        default=0,
+        help="Hold the simulated network down for 0..95 seconds on the panel clock",
+    )
     options = ap.parse_args()
+    if not 0 <= options.outage_seconds <= 95:
+        ap.error("--outage-seconds must be in 0..95")
     run(prepare(browser=options.browser, reuse=options.reuse), options)
 
 

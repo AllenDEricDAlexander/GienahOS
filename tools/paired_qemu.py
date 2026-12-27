@@ -27,7 +27,17 @@ from pathlib import Path
 
 from firmware_profile import load
 from panel_capture import wait_capture
-from panel_wire import ARM_SIDE, ESP_SIDE, PEER, RESULT, SET, Frame, check, corrupt_crc
+from panel_wire import (
+    ARM_SIDE,
+    ESP_SIDE,
+    HISTORY_REPLY,
+    PEER,
+    RESULT,
+    SET,
+    Frame,
+    check,
+    corrupt_crc,
+)
 
 from firmware import OUTPUT, ROOT, build, qemu_command, startup_file, verify
 
@@ -139,6 +149,7 @@ class Cable:
         self.stage = previous.stage if previous else "boot"
         self.cut = set()
         self.drop_results = 0
+        self.drop_history = 0
         self.corrupt_set = False
         self.records = previous.records if previous else []
         self.mode = "a" if previous else "w"
@@ -187,6 +198,9 @@ class Cable:
                             raw = bytes(buf[:end])
                             del buf[:end]
                             if len(raw) == 1:
+                                # Forward resync delimiters as bytes, not frames.
+                                if side not in self.cut:
+                                    self.streams[PEER[side]].sendall(raw)
                                 continue
                             try:
                                 frame = Frame.decode(raw)
@@ -224,6 +238,10 @@ class Cable:
         elif frame.kind == RESULT and self.drop_results:
             self.drop_results -= 1
             event["fault"] = "drop_result"
+            transmit = None
+        elif frame.kind == HISTORY_REPLY and self.drop_history:
+            self.drop_history -= 1
+            event["fault"] = "drop_history"
             transmit = None
         elif frame.kind == SET and self.corrupt_set:
             self.corrupt_set = False
@@ -280,10 +298,11 @@ class System:
 
     def server_start(self):
         old_port = getattr(self, "mqtt_port", 0)
+        http_port = self.server.port if old_port else 0
         log = self.directory / ("restart.log" if old_port else "server.log")
         env = {
             **os.environ,
-            "GIENAH_HTTP_ADDR": HOST + ":0",
+            "GIENAH_HTTP_ADDR": f"{HOST}:{http_port}",
             "GIENAH_MQTT_ADDR": f"{HOST}:{old_port}",
             "GIENAH_AUTH_STORE": str(self.temp / "auth.json"),
             "GIENAH_PANEL_STORE": str(self.temp / "panel.sqlite"),
@@ -336,9 +355,12 @@ class System:
                 f"loader,addr=0x{sym[1]},data={self.panel_boot},data-len=4",
             ]
         else:
+            self.qmp_path = self.temp / "network.qmp"
             cmd += [
                 "-nic",
-                f"user,model=open_eth,mac=52:54:00:12:34:56,hostfwd=tcp:{HOST}:{self.node.port}-10.0.2.15:80",
+                f"user,id=panelnet,model=open_eth,mac=52:54:00:12:34:56,hostfwd=tcp:{HOST}:{self.node.port}-10.0.2.15:80",
+                "-qmp",
+                f"unix:{self.qmp_path},server=on,wait=off",
             ]
         cmd += ["-serial", f"unix:{path}"]
         if side == ARM_SIDE:
@@ -384,16 +406,41 @@ class System:
         self.resources.callback(self.link.close)
         self.shell_read()
 
+    def set_network(self, up):
+        """Only change this LX106 guest's virtual NIC. No host Wi-Fi access."""
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(3)
+            client.connect(str(self.qmp_path))
+            with client.makefile("rb") as stream:
+                check("QMP" in json.loads(stream.readline()), "missing QMP greeting")
+                for cmd in (
+                    {"execute": "qmp_capabilities"},
+                    {
+                        "execute": "set_link",
+                        "arguments": {"name": "panelnet", "up": up},
+                    },
+                ):
+                    client.sendall((json.dumps(cmd) + "\n").encode())
+                    while True:
+                        event = json.loads(stream.readline())
+                        if "return" in event:
+                            break
+                        check("error" not in event, f"QMP link change failed: {event}")
+
     def restart_server(self, local_control):
-        # Keep both guests alive. Re-open the same SQLite file and MQTT port
-        # but always log back into a fresh HTTP process.
+        # Re-use the login and verify its original cookie/CSRF still work.
+        session = self.server
         stop(self.server_proc)
         try:
             local_control(self.node)
         finally:
             self.server_start()
-        self.server.request(
-            "/api/auth/login", {"username": "admin", "password": self.password}
+        self.server.cookies = session.cookies.copy()
+        self.server.csrf = session.csrf
+        me = self.server.request("/api/auth/me")
+        check(
+            me["authenticated"] and me["csrfToken"] == session.csrf,
+            "Server restart invalidated or replaced an unexpired login",
         )
         self.check()
 
@@ -433,7 +480,13 @@ class System:
     def capture(self, page, name):
         check(f"page={page} " in self.shell(f"io page {page}"), "wrong TFT page")
         offset = self.tft_wire.stat().st_size
-        response = self.shell("board lcd capture")
+        # The display task may still own the LCD while painting a page
+        # transition. Only retry a rejected (never armed) capture.
+        response = self.wait(
+            lambda: self.shell("board lcd capture"),
+            lambda text: "TFT capture error: Busy" not in text,
+            4,
+        )
         match = re.search(r"TFT capture=(\d+)", response)
         check(match, f"TFT capture refused: {response}")
         png = self.directory / f"tft-{name}.png"

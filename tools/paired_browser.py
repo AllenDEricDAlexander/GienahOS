@@ -134,11 +134,61 @@ def verify_ui(r):
             expect(web.locator("#panelLogText")).to_have_value("")
             r.passed(value=29)
 
+            topology = spa.locator(".panel-topology")
+            r.case("browser_network_loss_and_recovery")
+            r.set_network(False)
+            try:
+                expect(apply).to_be_disabled(timeout=13000)
+                expect(topology).to_contain_text("状态未知")
+                expect(topology).not_to_contain_text("网关在线")
+                expect(post).to_be_disabled(timeout=12000)
+                expect(web.locator("#wifiPill")).to_have_text("网络未知", timeout=18000)
+                expect(web.locator("#panelMqtt")).to_have_text("MQTT 未知")
+                capture(spa, "server-report-timeout")
+                capture(web, "gateway-unreachable")
+            finally:
+                r.set_network(True)
+            expect(topology).to_contain_text("双向通信正常", timeout=20000)
+            expect(web.locator("#panelMqtt")).to_have_text("MQTT 已连接", timeout=25000)
+            expect(web.locator("#wifiPill")).to_have_text("QEMU 有线")
+            expect(post).to_be_enabled(timeout=20000)
+            expect(apply).to_be_enabled()
+            expect(spa.locator(".history-card")).to_contain_text(
+                "条补传采样", timeout=20000
+            )
+            r.passed(autoRefresh=True)
+
+            r.case("browser_server_restart_retains_session_and_local_control")
+
+            def during_restart(_node):
+                expect(apply).to_be_disabled(timeout=14000)
+                expect(topology).to_contain_text("状态未知")
+                expect(web.locator("#panelMqtt")).to_have_text(
+                    "MQTT 未连接", timeout=20000
+                )
+                expect(web.locator("#panelUart")).to_have_text("双向通信正常")
+                expect(post).to_be_enabled()
+                web.locator("#panelBrightness").fill("32")
+                post.click()
+                expect(reading).to_have_text("32%", timeout=18000)
+                expect(web.locator("#panelCommandActual")).to_have_text("32%")
+                capture(web, "gateway-local-only")
+                capture(spa, "server-unavailable")
+
+            r.restart_server(during_restart)
+            expect(current).to_have_text("32%", timeout=18000)
+            expect(apply).to_be_enabled(timeout=14000)
+            expect(topology).to_contain_text("网关在线")
+            expect(web.locator("#panelMqtt")).to_have_text("MQTT 已连接", timeout=18000)
+            r.passed(loginRestored=True, localReadback=32)
+
             r.case("browser_offline_and_local_recovery")
             r.link.cut = {ARM_SIDE, ESP_SIDE}
             expect(apply).to_be_disabled(timeout=20000)
             expect(post).to_be_disabled(timeout=20000)
-            expect(web.locator("#panelUart")).not_to_have_text("在线")
+            expect(web.locator("#panelUart")).to_have_text("UART 失联", timeout=12000)
+            expect(topology).to_contain_text("网关在线")
+            expect(topology).to_contain_text("面板未连接")
             capture(spa, "server-offline")
             capture(web, "gateway-offline")
             check(
@@ -217,6 +267,20 @@ def verify_ui(r):
             )
             check(not issues, f"browser page exceptions {issues}")
             r.passed(screenshots=screenshots, errors=issues)
+
+            r.case("browser_expired_gateway_login_explains_reauthentication")
+            # Another login replaces the single ESP session just as a reset
+            # would. Only this temporary emulator and its credentials are used.
+            r.node.request("/api/login", {"username": "admin", "password": r.password})
+            expect(web.locator("#loginForm")).to_be_visible(timeout=20000)
+            expect(web.locator(".subhead")).to_contain_text("重新登录")
+            web.locator("#password").fill(r.password)
+            web.locator("#submitBtn").click()
+            expect(web.locator("#panelUart")).to_have_text(
+                "双向通信正常", timeout=18000
+            )
+            check(not issues, f"gateway sign-in errors {issues}")
+            r.passed()
         except Exception:
             for name, tab in (("server", spa), ("gateway", web)):
                 if (

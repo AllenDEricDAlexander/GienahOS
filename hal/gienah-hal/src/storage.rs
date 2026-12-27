@@ -76,6 +76,11 @@ pub trait SystemControl {
     /// Size of the currently running firmware image in Flash (bytes).
     fn firmware_size_bytes(&self) -> u32;
 
+    /// Validate a staged OTA image at `ota_offset` (`image_size` bytes) without arming a reset.
+    fn validate_ota_image(&mut self, _ota_offset: u32, _image_size: u32) -> Result<(), HalError> {
+        Ok(())
+    }
+
     /// Arm the bootloader (e.g. `eboot` `RTC_MEM` command block) to copy `image_size` bytes from
     /// `ota_offset` into the active boot partition on next reset, then trigger a software reboot.
     fn apply_ota_and_reboot(&mut self, ota_offset: u32, image_size: u32) -> Result<(), HalError>;

@@ -491,7 +491,7 @@ impl SystemControl for Esp8266SysControl {
         }
     }
 
-    fn apply_ota_and_reboot(&mut self, ota_offset: u32, image_size: u32) -> Result<(), HalError> {
+    fn validate_ota_image(&mut self, ota_offset: u32, image_size: u32) -> Result<(), HalError> {
         if ota_offset != OTA_SLOT1_OFFSET || image_size == 0 || image_size > OTA_SLOT1_CAPACITY {
             return Err(HalError::InvalidChannel);
         }
@@ -514,6 +514,11 @@ impl SystemControl for Esp8266SysControl {
                 _ => HalError::ProtocolError,
             })?;
         }
+        Ok(())
+    }
+
+    fn apply_ota_and_reboot(&mut self, ota_offset: u32, image_size: u32) -> Result<(), HalError> {
+        self.validate_ota_image(ota_offset, image_size)?;
         self.last_ota_applied = Some((ota_offset, image_size));
 
         // Build exact 128-byte (32-word) `eboot_command` struct expected by ESP8266 `eboot.elf`

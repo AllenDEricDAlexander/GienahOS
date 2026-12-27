@@ -18,6 +18,7 @@ pub enum OtaState {
     WaitingTcp,
     ReadingHeaders,
     Downloading,
+    Uploading,
     Rebooting,
     AwaitingBoot,
 }
@@ -113,6 +114,7 @@ pub struct OtaManager {
     last_reported_pct: i32,
     last_status: &'static str,
     last_progress: i32,
+    last_message: FixedStr<96>,
 }
 
 impl OtaManager {
@@ -134,6 +136,7 @@ impl OtaManager {
             last_reported_pct: 0,
             last_status: "IDLE",
             last_progress: 0,
+            last_message: FixedStr::new(),
         }
     }
 
@@ -147,6 +150,10 @@ impl OtaManager {
 
     pub const fn last_progress(&self) -> i32 {
         self.last_progress
+    }
+
+    pub fn last_message(&self) -> &str {
+        self.last_message.as_str()
     }
 
     pub fn schedule(
@@ -179,6 +186,7 @@ impl OtaManager {
     fn make_progress(&mut self, status: &'static str, pct: i32, msg: &str) -> OtaStepEvent {
         self.last_status = status;
         self.last_progress = pct;
+        self.last_message.set_str(msg);
         let mut m = FixedStr::<96>::new();
         m.set_str(msg);
         OtaStepEvent::Progress {
@@ -186,6 +194,123 @@ impl OtaManager {
             status,
             progress: pct,
             message: m,
+        }
+    }
+
+    /// Begin a browser/HTTP direct streaming firmware upload into the OTA partition.
+    pub fn begin_upload(
+        &mut self,
+        command_id: &str,
+        version: &str,
+        total_size: u32,
+        expected_md5: Option<[u8; 32]>,
+        now_ms: u32,
+    ) -> Result<OtaStepEvent, &'static str> {
+        if self.is_busy() {
+            return Err("OTA busy");
+        }
+        if command_id.is_empty() || command_id.len() > 40 {
+            return Err("Invalid OTA command ID");
+        }
+        let layout = gienah_os_core::storage::with_ota_flash(|fl| {
+            let (o, c) = fl.ota_region();
+            Ok((o, c, fl.sector_size()))
+        });
+        let Ok((ota_off, ota_cap, sec_sz)) = layout else {
+            return Err("OTA Flash partition unavailable");
+        };
+        if total_size == 0 || total_size > ota_cap {
+            return Err("Invalid firmware size or insufficient flash");
+        }
+        self.command_id.set_str(command_id);
+        self.target_version.set_str(if version.is_empty() {
+            "web-upload"
+        } else {
+            version
+        });
+        self.url.clear();
+        self.expected_size = total_size;
+        self.staging.ota_base_offset = ota_off;
+        self.staging.ota_capacity = ota_cap;
+        self.staging.sector_size = sec_sz;
+        self.staging.total_size = total_size;
+        self.staging.written = 0;
+        self.staging.erased_up_to = 0;
+        self.staging.md5 = Md5::new();
+        self.expected_md5 = expected_md5;
+        self.last_reported_pct = 0;
+        self.last_data_ms = now_ms;
+        self.state = OtaState::Uploading;
+        Ok(self.make_progress("DOWNLOADING", 0, "Receiving firmware upload"))
+    }
+
+    /// Stage a chunk of direct-uploaded firmware bytes with readback & MD5 tracking.
+    pub fn write_upload_chunk(
+        &mut self,
+        data: &[u8],
+        now_ms: u32,
+    ) -> Result<OtaStepEvent, &'static str> {
+        if self.state != OtaState::Uploading {
+            return Err("No active OTA upload");
+        }
+        if data.is_empty() {
+            return Ok(OtaStepEvent::None);
+        }
+        self.last_data_ms = now_ms;
+        if let Err(err) = self.staging.write_chunk(data) {
+            let _ = self.abort(err);
+            return Err(err);
+        }
+        let pct =
+            ((self.staging.written as u64 * 100) / (self.staging.total_size.max(1) as u64)) as i32;
+        if pct >= self.last_reported_pct + 10 && pct < 100 {
+            self.last_reported_pct = (pct / 10) * 10;
+            return Ok(self.make_progress("DOWNLOADING", pct, "Flashing uploaded firmware"));
+        }
+        Ok(OtaStepEvent::None)
+    }
+
+    /// Verify complete uploaded length, optional MD5, and platform container/CRC before replying 200 OK.
+    pub fn finish_upload(&mut self, now_ms: u32) -> Result<OtaStepEvent, &'static str> {
+        if self.state != OtaState::Uploading {
+            return Err("No active OTA upload");
+        }
+        if self.staging.written != self.staging.total_size {
+            let msg = "Incomplete firmware upload";
+            let _ = self.abort(msg);
+            return Err(msg);
+        }
+        if let Some(expected_hex) = self.expected_md5 {
+            let actual_hex = self.staging.md5.finalize_hex();
+            if !actual_hex.eq_ignore_ascii_case(&expected_hex) {
+                let msg = "Update verify failed (MD5 mismatch)";
+                let _ = self.abort(msg);
+                return Err(msg);
+            }
+        }
+        let valid = device::with_sys_control(|sys| {
+            sys.validate_ota_image(self.staging.ota_base_offset, self.staging.total_size)
+        });
+        if valid.is_err() {
+            let msg = "Firmware container or CRC validation failed";
+            let _ = self.abort(msg);
+            return Err(msg);
+        }
+        self.reboot_at_ms = now_ms;
+        self.state = OtaState::Rebooting;
+        Ok(self.make_progress(
+            "REBOOT_PENDING",
+            100,
+            "Upload verified; awaiting bootloader handoff",
+        ))
+    }
+
+    /// Abort an interrupted direct upload connection so future OTA attempts are not blocked.
+    pub fn cancel_upload(&mut self, reason: &'static str) -> OtaStepEvent {
+        if self.state == OtaState::Uploading {
+            self.abort(reason)
+        } else {
+            OtaStepEvent::None
         }
     }
 
@@ -211,6 +336,13 @@ impl OtaManager {
             OtaState::WaitingTcp => self.step_waiting_tcp(now_ms),
             OtaState::ReadingHeaders => self.step_reading_headers(now_ms),
             OtaState::Downloading => self.step_downloading(now_ms),
+            OtaState::Uploading => {
+                if now_ms.wrapping_sub(self.last_data_ms) >= 15_000 {
+                    self.abort("OTA upload timeout")
+                } else {
+                    OtaStepEvent::None
+                }
+            }
             OtaState::Rebooting => {
                 if now_ms.wrapping_sub(self.reboot_at_ms) >= 350 {
                     let off = self.staging.ota_base_offset;

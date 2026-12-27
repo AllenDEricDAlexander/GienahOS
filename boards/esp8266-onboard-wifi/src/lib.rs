@@ -495,7 +495,7 @@ impl SystemControl for OnboardSdkSysControl {
         }
     }
 
-    fn apply_ota_and_reboot(&mut self, ota_offset: u32, image_size: u32) -> Result<(), HalError> {
+    fn validate_ota_image(&mut self, ota_offset: u32, image_size: u32) -> Result<(), HalError> {
         if ota_offset != OTA_SLOT1_OFFSET || image_size == 0 || image_size > OTA_SLOT1_CAPACITY {
             return Err(HalError::InvalidChannel);
         }
@@ -505,7 +505,11 @@ impl SystemControl for OnboardSdkSysControl {
             ota_offset,
             image_size,
         )
-        .map_err(|_| HalError::ProtocolError)?;
+        .map_err(|_| HalError::ProtocolError)
+    }
+
+    fn apply_ota_and_reboot(&mut self, ota_offset: u32, image_size: u32) -> Result<(), HalError> {
+        self.validate_ota_image(ota_offset, image_size)?;
         let mut words = [0u32; 32];
         words[0] = 0xEB00_1000;
         words[1] = 0x0000_0001;

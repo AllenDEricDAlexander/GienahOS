@@ -12,9 +12,7 @@ use core::alloc::Layout;
 use core::cell::UnsafeCell;
 use core::ptr::{self, NonNull};
 
-use crate::config::{
-    IDLE_TASK_STACK_SIZE, MAX_PRIORITIES, MAX_TASKS, TICK_RATE_HZ, TIME_SLICE_TICKS,
-};
+use crate::config::{IDLE_TASK_STACK_SIZE, MAX_TASKS, TICK_RATE_HZ, TIME_SLICE_TICKS};
 use crate::heap::SYSTEM_HEAP;
 use crate::port;
 use crate::task::{
@@ -26,74 +24,32 @@ const MIN_STACK_BYTES: usize = 192;
 #[cfg(test)]
 mod tests;
 
-/// Fixed-capacity circular FIFO queue of ready task slot indices at a single priority level.
+mod ready;
+use ready::ReadyQueues;
+
+/// One FIFO shared by all contended mutexes. Tasks occur at most once.
 #[derive(Clone, Copy)]
-struct ReadyRing {
+struct MutexWaiters {
     buf: [u8; MAX_TASKS],
-    head: u8,
-    len: u8,
+    len: usize,
 }
 
-impl ReadyRing {
-    const fn new() -> Self {
-        Self {
-            buf: [0; MAX_TASKS],
-            head: 0,
-            len: 0,
-        }
-    }
-
-    #[inline]
-    fn is_empty(&self) -> bool {
-        self.len == 0
+impl MutexWaiters {
+    fn slots(&self) -> &[u8] {
+        &self.buf[..self.len]
     }
 
     fn push_back(&mut self, slot: u8) {
-        if self.contains(slot) {
-            return;
-        }
-        debug_assert!((self.len as usize) < MAX_TASKS, "ReadyRing overflow");
-        let idx = ((self.head as usize) + (self.len as usize)) % MAX_TASKS;
-        self.buf[idx] = slot;
+        debug_assert!(!self.slots().contains(&slot));
+        self.buf[self.len] = slot;
         self.len += 1;
     }
 
-    fn pop_front(&mut self) -> Option<u8> {
-        if self.len == 0 {
-            return None;
+    fn remove(&mut self, slot: u8) {
+        if let Some(i) = self.slots().iter().position(|&s| s == slot) {
+            self.buf.copy_within(i + 1..self.len, i);
+            self.len -= 1;
         }
-        let slot = self.buf[self.head as usize];
-        self.head = ((self.head as usize + 1) % MAX_TASKS) as u8;
-        self.len -= 1;
-        Some(slot)
-    }
-
-    fn remove(&mut self, target: u8) -> bool {
-        let count = self.len as usize;
-        for i in 0..count {
-            let idx = (self.head as usize + i) % MAX_TASKS;
-            if self.buf[idx] == target {
-                for j in i..(count - 1) {
-                    let dst = (self.head as usize + j) % MAX_TASKS;
-                    let src = (self.head as usize + j + 1) % MAX_TASKS;
-                    self.buf[dst] = self.buf[src];
-                }
-                self.len -= 1;
-                return true;
-            }
-        }
-        false
-    }
-
-    fn contains(&self, target: u8) -> bool {
-        let count = self.len as usize;
-        for i in 0..count {
-            let idx = (self.head as usize + i) % MAX_TASKS;
-            if self.buf[idx] == target {
-                return true;
-            }
-        }
-        false
     }
 }
 
@@ -102,12 +58,11 @@ type StackOverflowHook = fn(TaskId, &'static str);
 
 struct SchedulerState {
     tcbs: [TaskControlBlock; MAX_TASKS],
-    ready_queues: [ReadyRing; MAX_PRIORITIES],
+    ready: ReadyQueues,
     /// All blocked mutex waiters share a single FIFO. Each TCB records its
     /// mutex identity and owner, so an individual RawMutex need not reserve
     /// a full MAX_TASKS wait array.
-    mutex_waiters: ReadyRing,
-    ready_bitmap: u32,
+    mutex_waiters: MutexWaiters,
     current_slot: Option<u8>,
     tick_count: u32,
     running: bool,
@@ -127,12 +82,13 @@ struct SchedulerState {
 impl SchedulerState {
     const fn new() -> Self {
         const EMPTY_TCB: TaskControlBlock = TaskControlBlock::empty();
-        const EMPTY_RING: ReadyRing = ReadyRing::new();
         Self {
             tcbs: [EMPTY_TCB; MAX_TASKS],
-            ready_queues: [EMPTY_RING; MAX_PRIORITIES],
-            mutex_waiters: EMPTY_RING,
-            ready_bitmap: 0,
+            ready: ReadyQueues::new(),
+            mutex_waiters: MutexWaiters {
+                buf: [0; MAX_TASKS],
+                len: 0,
+            },
             current_slot: None,
             tick_count: 0,
             running: false,
@@ -152,37 +108,15 @@ impl SchedulerState {
 
     #[inline]
     fn enqueue_ready(&mut self, slot: u8) {
-        let prio = self.tcbs[slot as usize].effective_priority as usize;
-        self.tcbs[slot as usize].state = TaskState::Ready;
-        self.ready_queues[prio].push_back(slot);
-        self.ready_bitmap |= 1u32 << prio;
+        let task = &mut self.tcbs[slot as usize];
+        task.state = TaskState::Ready;
+        self.ready.push(slot, task.effective_priority);
     }
 
     #[inline]
     fn dequeue_ready(&mut self, slot: u8) {
-        let prio = self.tcbs[slot as usize].effective_priority as usize;
-        if self.ready_queues[prio].remove(slot) && self.ready_queues[prio].is_empty() {
-            self.ready_bitmap &= !(1u32 << prio);
-        }
-    }
-
-    #[inline]
-    fn highest_ready_priority(&self) -> Option<Priority> {
-        if self.ready_bitmap == 0 {
-            None
-        } else {
-            Some((31 - self.ready_bitmap.leading_zeros()) as Priority)
-        }
-    }
-
-    #[inline]
-    fn pop_highest_ready(&mut self) -> Option<u8> {
-        let prio = self.highest_ready_priority()? as usize;
-        let slot = self.ready_queues[prio].pop_front()?;
-        if self.ready_queues[prio].is_empty() {
-            self.ready_bitmap &= !(1u32 << prio);
-        }
-        Some(slot)
+        self.ready
+            .remove(slot, self.tcbs[slot as usize].effective_priority);
     }
 
     #[inline]
@@ -193,7 +127,7 @@ impl SchedulerState {
         if self.tcbs[cur as usize].state != TaskState::Running {
             return true;
         }
-        if let Some(top_ready) = self.highest_ready_priority() {
+        if let Some(top_ready) = self.ready.highest() {
             top_ready > self.tcbs[cur as usize].effective_priority
         } else {
             false
@@ -275,8 +209,8 @@ impl SchedulerState {
     fn wake_mutex_waiters(&mut self, owner: TaskId, queue: Option<usize>) -> bool {
         let waiting = self.mutex_waiters;
         let mut changed = false;
-        for i in 0..waiting.len as usize {
-            let slot = waiting.buf[(waiting.head as usize + i) % MAX_TASKS] as usize;
+        for &slot in waiting.slots() {
+            let slot = slot as usize;
             let tcb = &self.tcbs[slot];
             if tcb.wait_owner == Some(owner) && queue.map_or(true, |key| tcb.wait_queue == key) {
                 self.clear_wait(slot);
@@ -1233,8 +1167,8 @@ pub(crate) unsafe fn mutex_released_locked(
         .ok_or(KernelError::NotOwner)?;
 
     let mut next: Option<usize> = None;
-    for i in 0..s.mutex_waiters.len as usize {
-        let waiter = s.mutex_waiters.buf[(s.mutex_waiters.head as usize + i) % MAX_TASKS] as usize;
+    for &waiter in s.mutex_waiters.slots() {
+        let waiter = waiter as usize;
         let tcb = &s.tcbs[waiter];
         if tcb.wait_owner == Some(id)
             && tcb.wait_queue == queue
@@ -1420,8 +1354,7 @@ fn on_tick_isr_inner() -> bool {
             return false;
         };
         let task = &s.tcbs[cur as usize];
-        let rotate = task.time_slice_remaining == 0
-            && !s.ready_queues[task.effective_priority as usize].is_empty();
+        let rotate = task.time_slice_remaining == 0 && s.ready.has_peers(task.effective_priority);
         let due = requested || rotate || s.should_preempt_current();
         if s.scheduler_suspended != 0 {
             s.pending_yield_on_resume |= due;
@@ -1491,7 +1424,7 @@ pub unsafe extern "C" fn switch_context(current_sp: *mut u8) -> *mut u8 {
             }
         }
 
-        let next_slot = s.pop_highest_ready().unwrap_or(0);
+        let next_slot = s.ready.pop().unwrap_or(0);
         let prev_slot = s.current_slot;
         s.current_slot = Some(next_slot);
         s.tcbs[next_slot as usize].state = TaskState::Running;
@@ -1556,7 +1489,7 @@ pub fn start_scheduler(cpu_hz: u32) -> ! {
         let s = state_mut();
         assert!(!s.running, "scheduler is already running");
         ensure_idle_task_created(s);
-        let first_slot = s.pop_highest_ready().unwrap_or(0);
+        let first_slot = s.ready.pop().unwrap_or(0);
         s.current_slot = Some(first_slot);
         s.tcbs[first_slot as usize].state = TaskState::Running;
         s.tcbs[first_slot as usize].time_slice_remaining = TIME_SLICE_TICKS;
@@ -1575,7 +1508,7 @@ pub fn test_start_simulated() -> TaskId {
     port::with_critical_section(|| unsafe {
         let s = state_mut();
         ensure_idle_task_created(s);
-        let first_slot = s.pop_highest_ready().unwrap_or(0);
+        let first_slot = s.ready.pop().unwrap_or(0);
         s.current_slot = Some(first_slot);
         s.tcbs[first_slot as usize].state = TaskState::Running;
         s.tcbs[first_slot as usize].time_slice_remaining = TIME_SLICE_TICKS;

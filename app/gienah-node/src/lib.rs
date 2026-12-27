@@ -82,6 +82,8 @@ pub struct IotState {
     pub probe: WifiProbeState,
     #[cfg(feature = "ota")]
     pub ota: OtaManager,
+    #[cfg(all(feature = "ota", feature = "mqtt"))]
+    pub pending_ota_event: Option<gienah_service::ota::OtaStepEvent>,
 }
 
 impl IotState {
@@ -119,6 +121,8 @@ impl IotState {
             probe: WifiProbeState::new(),
             #[cfg(feature = "ota")]
             ota: OtaManager::new(),
+            #[cfg(all(feature = "ota", feature = "mqtt"))]
+            pending_ota_event: None,
         }
     }
 
@@ -174,6 +178,17 @@ impl IotState {
         #[cfg(not(feature = "ota"))]
         {
             0
+        }
+    }
+
+    pub fn ota_message(&self) -> &str {
+        #[cfg(feature = "ota")]
+        {
+            self.ota.last_message()
+        }
+        #[cfg(not(feature = "ota"))]
+        {
+            ""
         }
     }
 
@@ -293,6 +308,10 @@ pub fn init_iot_state() {
         #[cfg(feature = "ota")]
         {
             st.ota = OtaManager::new();
+        }
+        #[cfg(all(feature = "ota", feature = "mqtt"))]
+        {
+            st.pending_ota_event = None;
         }
 
         match loaded_cfg {

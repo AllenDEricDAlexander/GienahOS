@@ -9,13 +9,14 @@ use crate::{
     diagnostics, wake_network, with_iot_state, IotState,
 };
 use core::fmt::Write;
-#[cfg(feature = "mqtt")]
+#[cfg(any(feature = "mqtt", feature = "ota"))]
 use gienah_hal::parse_ipv4;
 use gienah_os_core::{device, kinfo};
 use gienah_service::{
     crypto,
-    http::{extract_form_field, HttpMethod, ParsedHttpRequest},
+    http::{extract_form_field, HttpMethod, ParsedHttpHeaders, ParsedHttpRequest},
     http_server::BodyBuffer,
+    json::write_json_escaped,
 };
 
 pub enum HttpAction {
@@ -158,8 +159,7 @@ pub(super) fn handle_http_request_with_proof(
                  \"freeHeap\":{},\"maxFreeBlockSize\":{},\"heapFragmentation\":{},\
                  \"firmwareVersion\":\"{}\",\"firmwareTag\":\"{}\",\"buildTime\":\"{}\",\
                  \"sketchSize\":{},\"freeSketchSpace\":{},\"resetReason\":\"{}\",\"ledState\":\"{}\",\
-                 \"otaEnabled\":{},\"otaStatus\":\"{}\",\"otaProgress\":{},\
-                 \"wifiProbeEnabled\":{},\"wifiProbeInterval\":{},\"wifiScanCount\":{},\"wifiScanning\":{}}}",
+                 \"otaEnabled\":{},\"otaStatus\":\"{}\",\"otaProgress\":{},\"otaMessage\":\"",
                 DEVICE_ID,
                 st.boot_id.as_str(),
                 st.page_visits,
@@ -191,6 +191,11 @@ pub(super) fn handle_http_request_with_proof(
                 cfg!(feature = "ota"),
                 st.ota_status(),
                 st.ota_progress(),
+            );
+            write_json_escaped(body_out, st.ota_message());
+            let _ = write!(
+                body_out,
+                "\",\"wifiProbeEnabled\":{},\"wifiProbeInterval\":{},\"wifiScanCount\":{},\"wifiScanning\":{}}}",
                 if st.probe.periodic_enabled { "true" } else { "false" },
                 st.probe.interval_sec(),
                 st.probe.last_ap_count,
@@ -434,6 +439,75 @@ pub(super) fn handle_http_request_with_proof(
             json_ok_into(body_out)
         }
 
+        (HttpMethod::Post, "/api/ota") => {
+            if !st.has_valid_session(req.cookie, now_ms) {
+                return json_err_into(body_out, 401, "请先登录");
+            }
+            if st.config.password_changed == 0 {
+                return json_err_into(body_out, 403, "请先修改默认密码");
+            }
+            if !st.has_valid_csrf(req.cookie, req.csrf_token, now_ms) {
+                return json_err_into(body_out, 403, "安全校验失败，请刷新页面");
+            }
+            #[cfg(not(feature = "ota"))]
+            {
+                json_err_into(body_out, 409, "当前固件未启用 OTA")
+            }
+            #[cfg(feature = "ota")]
+            {
+                if !station.connected {
+                    return json_err_into(body_out, 409, "设备尚未连接上游 Wi-Fi，请改用本地文件直传");
+                }
+                if st.changing_network() || st.ota_busy() {
+                    return json_err_into(body_out, 409, "正在切换网络或执行升级，请稍后再试");
+                }
+                let mut url_buf = [0u8; 220];
+                let mut ver_buf = [0u8; 24];
+                let mut sz_buf = [0u8; 16];
+                let url = extract_form_field(req.body, "url", &mut url_buf)
+                    .unwrap_or("")
+                    .trim();
+                let ver = extract_form_field(req.body, "version", &mut ver_buf)
+                    .unwrap_or("")
+                    .trim();
+                let size_s = extract_form_field(req.body, "size", &mut sz_buf)
+                    .unwrap_or("")
+                    .trim();
+                let size = if size_s.is_empty() {
+                    0u32
+                } else {
+                    let Ok(parsed) = size_s.parse::<u32>() else {
+                        return json_err_into(body_out, 400, "固件字节大小无效");
+                    };
+                    parsed
+                };
+                let Some((host, _port, _path)) = gienah_service::ota::parse_http_url(url) else {
+                    return json_err_into(
+                        body_out,
+                        400,
+                        "请输入有效的 HTTP 地址（例如 http://192.168.9.32:8080/ota/update.bin）",
+                    );
+                };
+                let Some(ip) = parse_ipv4(host) else {
+                    return json_err_into(
+                        body_out,
+                        400,
+                        "固件 URL 主机必须是 IPv4 地址（暂不支持域名或 HTTPS）",
+                    );
+                };
+                if ip[0] == 0 || ip[0] == 127 || ip[0] >= 224 {
+                    return json_err_into(body_out, 400, "固件服务器 IPv4 地址无效");
+                }
+                if !st.ota.schedule("web-url", ver, url, size) {
+                    return json_err_into(body_out, 409, "升级任务创建失败或正在执行");
+                }
+                st.probe.pause_for_ota();
+                wake_network_requested = true;
+                kinfo!("[OTA] Scheduled HTTP pull from Web Console: {}", url);
+                json_ok_into(body_out)
+            }
+        }
+
         (HttpMethod::Post, "/api/logout") => {
             if !st.has_valid_session(req.cookie, now_ms) {
                 return json_err_into(body_out, 401, "请先登录");
@@ -564,11 +638,198 @@ fn json_ok_into(body_out: &mut BodyBuffer) -> HttpAction {
 
 fn json_err_into(body_out: &mut BodyBuffer, status: u16, msg: &str) -> HttpAction {
     body_out.clear();
-    let _ = write!(body_out, "{{\"error\":\"{}\"}}", msg);
+    let _ = write!(body_out, "{{\"error\":\"");
+    write_json_escaped(body_out, msg);
+    let _ = write!(body_out, "\"}}");
     HttpAction::Json {
         status,
         set_session_cookies: None,
         clear_cookies: false,
+    }
+}
+
+/// Inspect headers for `POST /api/ota/upload`. Returns `None` for all other routes.
+#[inline(never)]
+pub(super) fn handle_ota_upload_begin(
+    headers: &ParsedHttpHeaders<'_>,
+    initial_body: &[u8],
+    now_ms: u32,
+    body_out: &mut BodyBuffer,
+) -> Option<Result<(), HttpAction>> {
+    if !matches!(
+        (headers.method, headers.path),
+        (HttpMethod::Post, "/api/ota/upload")
+    ) {
+        return None;
+    }
+    body_out.clear();
+    let res = with_iot_state(|st| {
+        if !st.has_valid_session(headers.cookie, now_ms) {
+            return Err(json_err_into(body_out, 401, "请先登录"));
+        }
+        if st.config.password_changed == 0 {
+            return Err(json_err_into(body_out, 403, "请先修改默认密码"));
+        }
+        if !st.has_valid_csrf(headers.cookie, headers.csrf_token, now_ms) {
+            return Err(json_err_into(body_out, 403, "安全校验失败，请刷新页面"));
+        }
+        #[cfg(not(feature = "ota"))]
+        {
+            let _ = initial_body;
+            Err(json_err_into(body_out, 409, "当前固件未启用 OTA"))
+        }
+        #[cfg(feature = "ota")]
+        {
+            if st.changing_network() || st.ota_busy() {
+                return Err(json_err_into(
+                    body_out,
+                    409,
+                    "正在切换网络或执行升级，请稍后再试",
+                ));
+            }
+            let Ok(total_size) = u32::try_from(headers.content_length) else {
+                return Err(json_err_into(body_out, 400, "固件文件大小超出限制"));
+            };
+            if total_size == 0 {
+                return Err(json_err_into(body_out, 400, "请选择非空的 .bin 固件文件"));
+            }
+            match st.ota.begin_upload(
+                "web-upload",
+                "web-upload",
+                total_size,
+                headers.md5_hex,
+                now_ms,
+            ) {
+                Ok(ev) => {
+                    st.probe.pause_for_ota();
+                    #[cfg(feature = "mqtt")]
+                    {
+                        st.pending_ota_event = Some(ev);
+                    }
+                    #[cfg(not(feature = "mqtt"))]
+                    let _ = ev;
+                }
+                Err(msg) => return Err(json_err_into(body_out, 400, msg)),
+            }
+            if !initial_body.is_empty() {
+                match st.ota.write_upload_chunk(initial_body, now_ms) {
+                    Ok(ev) => {
+                        #[cfg(feature = "mqtt")]
+                        if !matches!(ev, gienah_service::ota::OtaStepEvent::None) {
+                            st.pending_ota_event = Some(ev);
+                        }
+                        #[cfg(not(feature = "mqtt"))]
+                        let _ = ev;
+                    }
+                    Err(msg) => {
+                        st.probe.resume_after_ota(now_ms);
+                        return Err(json_err_into(body_out, 400, msg));
+                    }
+                }
+            }
+            kinfo!(
+                "[OTA] Receiving direct Web upload ({} bytes)",
+                headers.content_length
+            );
+            Ok(())
+        }
+    });
+    if res.is_ok() {
+        wake_network();
+    }
+    Some(res)
+}
+
+#[inline(never)]
+pub(super) fn handle_ota_upload_chunk(
+    chunk: &[u8],
+    now_ms: u32,
+    body_out: &mut BodyBuffer,
+) -> Option<HttpAction> {
+    #[cfg(not(feature = "ota"))]
+    {
+        let _ = (chunk, now_ms);
+        Some(json_err_into(body_out, 409, "当前固件未启用 OTA"))
+    }
+    #[cfg(feature = "ota")]
+    {
+        let mut wake = false;
+        let out = with_iot_state(|st| match st.ota.write_upload_chunk(chunk, now_ms) {
+            Ok(ev) => {
+                #[cfg(feature = "mqtt")]
+                if !matches!(ev, gienah_service::ota::OtaStepEvent::None) {
+                    st.pending_ota_event = Some(ev);
+                    wake = true;
+                }
+                #[cfg(not(feature = "mqtt"))]
+                let _ = ev;
+                None
+            }
+            Err(msg) => {
+                st.probe.resume_after_ota(now_ms);
+                Some(json_err_into(body_out, 400, msg))
+            }
+        });
+        if wake {
+            wake_network();
+        }
+        out
+    }
+}
+
+#[inline(never)]
+pub(super) fn handle_ota_upload_finish(now_ms: u32, body_out: &mut BodyBuffer) -> HttpAction {
+    body_out.clear();
+    #[cfg(not(feature = "ota"))]
+    {
+        let _ = now_ms;
+        json_err_into(body_out, 409, "当前固件未启用 OTA")
+    }
+    #[cfg(feature = "ota")]
+    {
+        let action = with_iot_state(|st| match st.ota.finish_upload(now_ms) {
+            Ok(ev) => {
+                #[cfg(feature = "mqtt")]
+                {
+                    st.pending_ota_event = Some(ev);
+                }
+                #[cfg(not(feature = "mqtt"))]
+                let _ = ev;
+                kinfo!("[OTA] Direct Web upload verified; scheduling reboot handoff");
+                body_out.set_str("{\"ok\":true,\"rebooting\":true}");
+                HttpAction::Json {
+                    status: 200,
+                    set_session_cookies: None,
+                    clear_cookies: false,
+                }
+            }
+            Err(msg) => {
+                st.probe.resume_after_ota(now_ms);
+                json_err_into(body_out, 400, msg)
+            }
+        });
+        wake_network();
+        action
+    }
+}
+
+pub(super) fn handle_ota_upload_abort() {
+    #[cfg(feature = "ota")]
+    {
+        let now = gienah_kernel::tick_count();
+        with_iot_state(|st| {
+            let ev = st.ota.cancel_upload("Upload connection closed prematurely");
+            if !st.ota.is_busy() && st.probe.paused_for_ota {
+                st.probe.resume_after_ota(now);
+            }
+            #[cfg(feature = "mqtt")]
+            if !matches!(ev, gienah_service::ota::OtaStepEvent::None) {
+                st.pending_ota_event = Some(ev);
+            }
+            #[cfg(not(feature = "mqtt"))]
+            let _ = ev;
+        });
+        wake_network();
     }
 }
 
@@ -826,6 +1087,45 @@ mod tests {
         } else {
             "\"otaEnabled\":false,\"otaStatus\":\"DISABLED\""
         }));
+
+        let ota_unauth = request(
+            HttpMethod::Post,
+            "/api/ota",
+            "",
+            "",
+            "url=http%3A%2F%2F192.168.1.9%2Ffw.bin",
+        );
+        assert!(matches!(
+            handle_http_request(&ota_unauth, 11, &mut body),
+            HttpAction::Json { status: 401, .. }
+        ));
+        let upload_hdr = ParsedHttpHeaders {
+            method: HttpMethod::Post,
+            path: "/api/ota/upload",
+            cookie: SESSION,
+            csrf_token: "wrong",
+            accepts_gzip: false,
+            content_length: 4096,
+            md5_hex: None,
+        };
+        assert!(matches!(
+            handle_ota_upload_begin(&upload_hdr, &[], 11, &mut body),
+            Some(Err(HttpAction::Json { status: 403, .. }))
+        ));
+        let valid_upload_hdr = ParsedHttpHeaders {
+            csrf_token: CSRF,
+            ..upload_hdr
+        };
+        #[cfg(not(feature = "ota"))]
+        assert!(matches!(
+            handle_ota_upload_begin(&valid_upload_hdr, &[], 11, &mut body),
+            Some(Err(HttpAction::Json { status: 409, .. }))
+        ));
+        #[cfg(feature = "ota")]
+        assert!(matches!(
+            handle_ota_upload_begin(&valid_upload_hdr, &[], 11, &mut body),
+            Some(Err(HttpAction::Json { status: 400, .. })) // No registered OTA Flash in unit mock.
+        ));
 
         let dashboard = request(HttpMethod::Get, "/", SESSION, "", "");
         assert!(matches!(

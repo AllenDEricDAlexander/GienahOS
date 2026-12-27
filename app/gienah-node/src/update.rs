@@ -5,6 +5,10 @@ use gienah_service::ota::OtaStepEvent;
 
 /// Return true when a reboot was requested. Report outside the state lock.
 pub fn poll_ota(now: u32, mut report: impl FnMut(&OtaStepEvent)) -> bool {
+    #[cfg(feature = "mqtt")]
+    if let Some(pushed) = with_iot_state(|st| st.pending_ota_event.take()) {
+        report(&pushed);
+    }
     let event = with_iot_state(|st| {
         let ev = st.ota.step(now);
         if !st.ota.is_busy() && st.probe.paused_for_ota {

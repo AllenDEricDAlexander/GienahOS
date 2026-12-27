@@ -3,15 +3,15 @@
 use core::fmt::Write;
 use gienah_hal::{HalError, WifiStationStatus};
 use gienah_os_core::cell::SyncCell;
-use gienah_service::http::{write_security_headers, ParsedHttpRequest};
+use gienah_service::http::{write_security_headers, ParsedHttpHeaders, ParsedHttpRequest};
 use gienah_service::http_server::{
     http_reason, BodyBuffer, HeaderBuffer, HttpBuffers, HttpServer, RequestHandler,
-    RequestProgress, ResponseBody,
+    RequestProgress, ResponseBody, UploadDecision,
 };
 
 #[cfg(feature = "sdk-hosted")]
-use super::routes::{self, PendingAuth};
-use super::routes::{handle_http_request, HttpAction};
+use super::routes::PendingAuth;
+use super::routes::{self, handle_http_request, HttpAction};
 use super::ui_assets::UI_HEAD_GZ;
 use crate::with_iot_state;
 
@@ -98,6 +98,54 @@ impl RequestHandler for WebHandler {
 
         let response = prepare_http_action(&action, body, req.accepts_gzip, header)?;
         Ok(RequestProgress::Ready(response))
+    }
+
+    fn begin_upload(
+        &mut self,
+        headers: &ParsedHttpHeaders<'_>,
+        initial_body: &[u8],
+        now: u32,
+        header: &mut HeaderBuffer,
+        body: &mut BodyBuffer,
+    ) -> Result<UploadDecision, HalError> {
+        match routes::handle_ota_upload_begin(headers, initial_body, now, body) {
+            None => Ok(UploadDecision::NotStreaming),
+            Some(Ok(())) => Ok(UploadDecision::AcceptStream),
+            Some(Err(action)) => {
+                let resp = prepare_http_action(&action, body, headers.accepts_gzip, header)?;
+                Ok(UploadDecision::Respond(resp))
+            }
+        }
+    }
+
+    fn write_upload(
+        &mut self,
+        chunk: &[u8],
+        now: u32,
+        header: &mut HeaderBuffer,
+        body: &mut BodyBuffer,
+    ) -> Result<Option<ResponseBody>, HalError> {
+        match routes::handle_ota_upload_chunk(chunk, now, body) {
+            None => Ok(None),
+            Some(action) => {
+                let resp = prepare_http_action(&action, body, false, header)?;
+                Ok(Some(resp))
+            }
+        }
+    }
+
+    fn finish_upload(
+        &mut self,
+        now: u32,
+        header: &mut HeaderBuffer,
+        body: &mut BodyBuffer,
+    ) -> Result<ResponseBody, HalError> {
+        let action = routes::handle_ota_upload_finish(now, body);
+        prepare_http_action(&action, body, false, header)
+    }
+
+    fn abort_upload(&mut self) {
+        routes::handle_ota_upload_abort();
     }
 
     fn reset(&mut self) {

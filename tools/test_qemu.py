@@ -627,7 +627,9 @@ def test_plan(plan, image):
             check("BOOT CONFIRMED A" in banner, banner)
             s.cmd("boot", "active=A", "trial=false")
         identity = f"web={str(web).lower()} mqtt={str(mqtt).lower()} ota={str(ota).lower()}"
-        s.cmd("help", "Show available commands", "sys", "parts")
+        menu = s.cmd("help", "Show available commands", "sys", "parts")
+        if plan.panel:
+            check("rt-test" not in menu, "panel has no spare capacity for RTOS stress workers")
         s.cmd("sys", "Runtime=rtos", identity, f"fs={str(plan.filesystem != 'off').lower()}")
         s.cmd(
             "sys",

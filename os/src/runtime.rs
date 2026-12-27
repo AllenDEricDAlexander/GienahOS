@@ -17,17 +17,6 @@ pub fn probe() {
 pub fn diagnostics() -> Result<(), KernelError> {
     shell::register_command("sys", "RTOS status | timers | periodic | watchdog", system)?;
     shell::register_command("parts", "Validated NOR partition map", partitions)?;
-    #[cfg(all(
-        feature = "qemu",
-        feature = "alloc",
-        not(feature = "demo"),
-        not(feature = "iot-base")
-    ))]
-    shell::register_command(
-        "rt-test",
-        "QEMU IRQ, mutex, event and task reclamation checks",
-        crate::qemu_sim::rtos::command,
-    )?;
     #[cfg(feature = "fs")]
     shell::files::register_shell()?;
     Ok(())
@@ -36,6 +25,14 @@ pub fn diagnostics() -> Result<(), KernelError> {
 #[cfg(all(feature = "alloc", feature = "shell"))]
 pub fn start_shell() -> Result<(), KernelError> {
     diagnostics()?;
+    // Only the generic QEMU shell can reserve two additional task slots
+    // for the preemption test. Product shells register diagnostics alone.
+    #[cfg(all(feature = "qemu", not(feature = "demo"), not(feature = "iot-base")))]
+    shell::register_command(
+        "rt-test",
+        "QEMU IRQ, mutex, event and task reclamation checks",
+        crate::qemu_sim::rtos::command,
+    )?;
     // Includes the maximum command stack including formatting and device locking.
     let bytes = if cfg!(target_arch = "xtensa") {
         3328

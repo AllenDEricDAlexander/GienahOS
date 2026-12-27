@@ -51,6 +51,32 @@ impl DateTime {
     }
 }
 
+/// Local brightness preference state, independent of its active output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrightnessStore {
+    Default,
+    Pending,
+    Saving,
+    Saved,
+    Error,
+    RamOnly,
+    KnobLive,
+}
+
+impl BrightnessStore {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Pending => "pending",
+            Self::Saving => "saving",
+            Self::Saved => "saved",
+            Self::Error => "error",
+            Self::RamOnly => "ram-only",
+            Self::KnobLive => "knob-live",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Controls {
     pub page: Page,
@@ -64,6 +90,7 @@ pub struct Controls {
     /// Off, on, chase, breathe, pattern (0–4).
     pub mode: u8,
     pub brightness: u8,
+    pub brightness_store: BrightnessStore,
     pub running: bool,
     pub potentiometer: Option<u8>,
     pub input_mode: InputMode,
@@ -89,6 +116,7 @@ impl Controls {
         lights: 0,
         mode: 0,
         brightness: 0,
+        brightness_store: BrightnessStore::Default,
         running: false,
         potentiometer: None,
         input_mode: InputMode::Off,

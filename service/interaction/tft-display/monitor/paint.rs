@@ -9,7 +9,8 @@ use super::{
         BRIGHT_MINUS, BRIGHT_PLUS, CALIBRATE, CLOCK_CANCEL, CLOCK_CARD, CLOCK_SAVE, CLOCK_SET,
         EDIT_FIELDS, KNOB, MODES, RUN, THEMES,
     },
-    BoardInfo, Config, Controls, InputMode, LinkView, Page, Snapshot, Theme, LINES,
+    BoardInfo, BrightnessStore, Config, Controls, InputMode, LinkView, Page, Snapshot, Theme,
+    LINES,
 };
 use crate::tft::banner::effects;
 
@@ -832,7 +833,17 @@ fn lights(c: &mut Canvas, p: Palette, s: &Snapshot) {
     button(c, p, BRIGHT_PLUS, "+", false);
     if c.overlaps(rect(238, 141, 180, 34)) {
         let level = panel.brightness.min(100);
-        c.center(328, 158, Label, p.text, line!("亮度 {level}%").text());
+        c.text(240, 158, Label, p.text, line!("亮度 {level}%").text());
+        let (store, ink) = match panel.brightness_store {
+            BrightnessStore::Pending => ("待保存", p.secondary),
+            BrightnessStore::Saving => ("保存中", p.secondary),
+            BrightnessStore::Saved => ("已保存", p.accent),
+            BrightnessStore::Error => ("存储异常", p.warn),
+            BrightnessStore::RamOnly => ("RAM", p.warn),
+            BrightnessStore::KnobLive => ("旋钮联动", p.secondary),
+            BrightnessStore::Default => ("未保存", p.secondary),
+        };
+        c.right(417, 158, Label, ink, store);
         c.round(rect(240, 166, 177, 6), 3, p.muted);
         if level > 0 {
             c.round(rect(240, 166, i16::from(level) * 177 / 100, 6), 3, p.accent);

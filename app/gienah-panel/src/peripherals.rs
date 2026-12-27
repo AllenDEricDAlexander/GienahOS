@@ -18,7 +18,7 @@ use gienah_os_core::{
     cell::SyncCell, device::DeviceHandle, hal::HalError, periodic::PeriodicTask, watchdog,
 };
 use gienah_service::tft::monitor::{
-    hit_test_with_link, Action, Controls, DateTime, InputMode, Page, Theme,
+    hit_test_with_link, Action, BrightnessStore, Controls, DateTime, InputMode, Page, Theme,
 };
 use lights::Lights;
 use preferences::{BrightnessStorage, Preferences};
@@ -546,6 +546,10 @@ impl<B: ClockBackend + 'static, I: ExtraInputs, T: TouchScreen, L: LightOutputs>
             {
                 rt.brightness_storage.poll(rt.bus, now);
             }
+            rt.view.brightness_store = rt
+                .brightness_storage
+                .status(rt.view.brightness, rt.view.knob_linked)
+                .0;
             let signals = self.panel.signals();
             rt.view.pending_alarm = signals.1;
             rt.view.calibration = rt.calibration.map(|c| c.index);

@@ -466,6 +466,22 @@ fn control_pages_repaint_consistently() {
     lcd.draw(&mut m, &mut anim, 1160);
     lcd.check_live(&m);
     lcd.save("lights-night.raw");
+    for (i, store) in [
+        BrightnessStore::Pending,
+        BrightnessStore::Saving,
+        BrightnessStore::Saved,
+        BrightnessStore::Error,
+        BrightnessStore::RamOnly,
+        BrightnessStore::KnobLive,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        INTERACTIVE_SOURCE.lock().unwrap().panel.brightness_store = store;
+        lcd.draw(&mut m, &mut anim, 1161 + i as u32);
+        lcd.check_live(&m);
+        assert!(lcd.writes <= 180 * 34);
+    }
     {
         let mut s = INTERACTIVE_SOURCE.lock().unwrap();
         s.panel.touch_pressed = false;

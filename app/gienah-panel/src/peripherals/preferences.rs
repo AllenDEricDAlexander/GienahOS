@@ -165,21 +165,21 @@ impl BrightnessStorage {
         &self,
         current: u8,
         knob_linked: bool,
-    ) -> (&'static str, Option<HalError>) {
+    ) -> (BrightnessStore, Option<HalError>) {
         let state = if knob_linked {
-            "knob-live"
+            BrightnessStore::KnobLive
         } else if self.writing.is_some() {
-            "saving"
+            BrightnessStore::Saving
         } else if self.pending.is_some() && self.error.is_some() {
-            "error"
+            BrightnessStore::Error
         } else if self.pending.is_some() {
-            "pending"
+            BrightnessStore::Pending
         } else if self.saved == Some(current) {
-            "saved"
+            BrightnessStore::Saved
         } else if self.saved.is_none() && current == Preferences::DEFAULT.brightness {
-            "default"
+            BrightnessStore::Default
         } else {
-            "ram-only"
+            BrightnessStore::RamOnly
         };
         (state, self.error)
     }
@@ -310,13 +310,16 @@ mod tests {
         persistence.failed(HalError::ProtocolError, 70);
         assert_eq!(
             persistence.status(70, false),
-            ("error", Some(HalError::ProtocolError))
+            (BrightnessStore::Error, Some(HalError::ProtocolError))
         );
         assert!(!persistence.due(100_000));
         persistence.changed(72, 100_000);
         assert!(persistence.due(101_000));
         persistence.mark_saved(72);
-        assert_eq!(persistence.status(72, false), ("saved", None));
+        assert_eq!(
+            persistence.status(72, false),
+            (BrightnessStore::Saved, None)
+        );
         persistence.changed(65, 102_000);
         persistence.changed(72, 102_100);
         assert!(persistence.due(110_000));

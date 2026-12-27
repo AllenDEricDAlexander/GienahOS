@@ -7,7 +7,8 @@ use super::{effects, Config, Panel};
 use canvas::{rect, Canvas, Rect, FULL};
 pub use controls::{
     calibration_target, hit_test, hit_test_with_link, navigation_column,
-    navigation_column_with_link, Action, Controls, DateTime, InputMode, Page, Theme,
+    navigation_column_with_link, Action, BrightnessStore, Controls, DateTime, InputMode, Page,
+    Theme,
 };
 use gienah_hal::HalError;
 use gienah_os_core::memory::external::{Buffer, Pool};
@@ -538,7 +539,9 @@ impl Monitor {
                             if a0.running != a1.running {
                                 a.add(controls::RUN);
                             }
-                            if a0.brightness != a1.brightness {
+                            if (a0.brightness, a0.brightness_store)
+                                != (a1.brightness, a1.brightness_store)
+                            {
                                 a.add(rect(238, 141, 180, 34));
                             }
                             if old.automatic != next.automatic {

@@ -25,7 +25,7 @@ struct Report {
     taps: u32,
     diagnostics: TouchDiagnostics,
     source: &'static str,
-    brightness_store: (&'static str, Option<HalError>),
+    brightness_store: (BrightnessStore, Option<HalError>),
 }
 
 impl Report {
@@ -53,7 +53,8 @@ impl Report {
         writeln!(
             out,
             "brightness_store={} error={:?}",
-            self.brightness_store.0, self.brightness_store.1
+            self.brightness_store.0.name(),
+            self.brightness_store.1
         )?;
         writeln!(
             out,
@@ -240,8 +241,10 @@ impl<B: ClockBackend, I: ExtraInputs, T: TouchScreen, L: LightOutputs> Periphera
             .try_with(|slot| {
                 let rt = slot.as_mut().ok_or(HalError::NotAttached)?;
                 let actual = rt.manual_brightness(value, tick_count())?;
+                rt.view.brightness_store = rt.brightness_storage.status(actual, false).0;
                 self.panel.with_state(|s| {
                     s.controls.brightness = actual;
+                    s.controls.brightness_store = rt.view.brightness_store;
                     s.controls.knob_linked = false;
                 });
                 Ok(actual)

@@ -21,8 +21,6 @@ use gienah_os::resource::{self, Owner, Resource};
 use gienah_os::{cell::SyncCell, device};
 #[cfg(feature = "tft-display")]
 use gienah_service::tft;
-#[cfg(feature = "panel-link")]
-use gienah_stm32f1_hal::GpioPort;
 use gienah_stm32f1_hal::{GpioPort::*, Stm32Clock};
 use platform::Pin;
 #[cfg(feature = "tft-display")]
@@ -81,31 +79,17 @@ fn with_controls<T>(f: impl FnOnce(&mut Controls) -> Result<T, HalError>) -> Res
         .unwrap_or(Err(HalError::Busy))
 }
 
-// Only one physical route per image. Order is port, TX then RX.
-#[cfg(feature = "panel-link")]
-const LINK_PINS: (GpioPort, u8, u8) = if cfg!(feature = "panel-gpio-pg") {
-    (G, 14, 15)
-} else if cfg!(feature = "panel-gpio") {
-    (F, 6, 7)
-} else {
-    (B, 10, 11)
-};
-
 // Exclude USB, SWJ, BOOT1, SDIO, LSE, LCD/touch and the shared FSMC bus.
 // Dedicated controllers below use OS leases, including the ADC/PWM aliases.
 fn header_pin(pin: u8) -> bool {
-    #[cfg(feature = "panel-link")]
-    if pin == LINK_PINS.0.pin(LINK_PINS.1) || pin == LINK_PINS.0.pin(LINK_PINS.2) {
-        return false;
-    }
     let n = pin % 16;
     match pin / 16 {
         0 => n <= 10, // PA11..15 USB, SWD, JTAG
-        1 => n >= 5,
-        2 => n < 8 || n == 13,                  // PC8..12 SDIO, PC14/15 LSE
-        3 => matches!(n, 3 | 6 | 7),            // PD2 SDIO CMD
-        4 => (2..=6).contains(&n),              // PE0/1 byte enables, PE7..15 data
-        5 => (6..=8).contains(&n),              // PF9..11 touch
+        1 => n >= 5 && !(cfg!(feature = "panel-link") && matches!(n, 10 | 11)), // USART3 link pins
+        2 => n < 8 || n == 13, // PC8..12 SDIO, PC14/15 LSE
+        3 => matches!(n, 3 | 6 | 7), // PD2 SDIO CMD
+        4 => (2..=6).contains(&n), // PE0/1 byte enables, PE7..15 data
+        5 => (6..=8).contains(&n), // PF9..11 touch
         6 => matches!(n, 6..=9 | 11 | 13..=15), // PG10 SRAM NE3, PG12 LCD NE4
         _ => false,
     }
@@ -146,9 +130,9 @@ pub fn init() -> Board {
         #[cfg(feature = "panel")]
         (B.pin(8), Owner::BOARD),
         #[cfg(feature = "panel-link")]
-        (LINK_PINS.0.pin(LINK_PINS.1), Owner::BOARD),
+        (B.pin(10), Owner::BOARD),
         #[cfg(feature = "panel-link")]
-        (LINK_PINS.0.pin(LINK_PINS.2), Owner::BOARD),
+        (B.pin(11), Owner::BOARD),
         #[cfg(feature = "panel")]
         (F.pin(8), Owner::ADC),
         (B.pin(6), Owner::I2C),
@@ -174,11 +158,7 @@ pub fn init() -> Board {
         resource::reserve(Resource::Timer(1), Owner::LED).expect("TIM1");
     }
     resource::reserve(Resource::Irq(37), Owner::CONSOLE).expect("USART1 IRQ");
-    #[cfg(feature = "panel-gpio")]
-    for timer in [6, 8] {
-        resource::reserve(Resource::Timer(timer), Owner::BOARD).expect("panel serial timer");
-    }
-    #[cfg(all(feature = "panel-link", not(feature = "panel-gpio")))]
+    #[cfg(feature = "panel-link")]
     resource::reserve(Resource::Irq(39), Owner::BOARD).expect("USART3 IRQ");
     resource::reserve(Resource::Timer(2), Owner::PWM).expect("TIM2");
     let (board, controls) = platform::init();

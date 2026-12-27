@@ -81,12 +81,6 @@ fn main() -> ! {
         kinfo!("Gienah Panel | KEY0 next, KEY1 prev, KEY2 SOS, KEY_UP off/resume");
         #[cfg(feature = "panel-link")]
         kinfo!("Panel link | separate data UART | 115200 8N1 | link status/events");
-        #[cfg(all(feature = "panel-gpio", not(feature = "qemu")))]
-        if cfg!(feature = "panel-gpio-pg") {
-            kinfo!("Timer UART | PG14 TX / PG15 RX | TIM8 + TIM6");
-        } else {
-            kinfo!("Timer UART | PF6 TX / PF7 RX | TIM8 + TIM6");
-        }
     }
     #[cfg(all(feature = "demo", not(feature = "panel")))]
     gienah_os::demo::spawn_portable_suite(board.led0).expect("start demo");

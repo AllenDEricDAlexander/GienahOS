@@ -21,7 +21,6 @@ PANEL_SERVICES = {"shell", "led-effect", "tft-display"}
 IOT_BASE_SERVICES = {"led-effect", "wifi-scan"}
 IOT_SERVICES = IOT_BASE_SERVICES | {"http-server", "mqtt-client", "ota"}
 SERVICES = IOT_SERVICES | {"shell", "tft-display", "panel-link"}
-PANEL_GPIO_UARTS = {"gpio-uart-pf", "gpio-uart-pg"}
 LEGACY_SERVICES = {"web": "http-server", "mqtt": "mqtt-client"}
 SCHEMA = {
     "board": {"name"},
@@ -168,10 +167,7 @@ def resolve(data, board, name, qemu=False):
             raise ValueError(f"kernel.{key} must be an integer in {low}..{high}")
         return value
 
-    drivers = named_set(data.get("drivers", {}), {"ssd1306", "esp-at", "hspi"} | PANEL_GPIO_UARTS)
-    gpio_link = drivers & PANEL_GPIO_UARTS
-    if gpio_link and (app != GIENAH_PANEL or not paired or len(gpio_link) != 1):
-        raise ValueError("Select one GPIO UART only on a panel-link STM32 panel")
+    drivers = named_set(data.get("drivers", {}), {"ssd1306", "esp-at", "hspi"})
     net = app == GIENAH_NODE
     panel = app == GIENAH_PANEL
     if panel and board != STM32_CORE:
@@ -218,13 +214,7 @@ def resolve(data, board, name, qemu=False):
         drivers.update(("24c02", "w25q128", "gd25q128"))
         if panel:
             if paired:
-                if qemu:
-                    drivers.difference_update(gpio_link)
-                    drivers.add("pl011-uart1")
-                elif gpio_link:
-                    drivers.update(("tim6", "tim8", "dma2-ch1", "dma2-ch3"))
-                else:
-                    drivers.add("usart3")
+                drivers.add("pl011-uart1" if qemu else "usart3")
             drivers.update((
                 "z400-keys", "active-buzzer", "mpu6050", "adc3-light", "xpt2046",
                 "ws2812", "z400-led-bar", "rtc", "adc1-pot", "adc1-temperature",
@@ -258,8 +248,6 @@ def resolve(data, board, name, qemu=False):
             ("shell", shell),
             ("panel", panel),
             ("panel-link", paired),
-            ("panel-gpio", bool(gpio_link)),
-            ("panel-gpio-pg", "gpio-uart-pg" in gpio_link),
             ("tft-display", "tft-display" in services),
             ("web", web),
             ("mqtt", mqtt),

@@ -1,5 +1,5 @@
 //! Opt-in diagnostics and file access on the Z400's removable TF card.
-//! Generic GPIO excludes PC8..PC12 and PD2, DMA2 channel 4 belongs to SDIO.
+//! Generic GPIO excludes PC8..PC12 and PD2, DMA2 is dedicated to this driver.
 //! Reinitialize the medium on each command to avoid stale state after removal.
 
 use core::{cell::RefCell, fmt::Write};
@@ -13,7 +13,6 @@ use gienah_os::{
     shell,
 };
 use gienah_stm32f1_hal::{
-    dma2::SdioChannel,
     sdio::{CardInfo, Stm32Sdio},
     stm32f1xx_hal::pac,
     Stm32Clock,
@@ -27,7 +26,7 @@ const LIST_PAGE: u32 = 16;
 
 pub(super) fn attach(
     sdio: pac::SDIO,
-    dma: SdioChannel,
+    dma: pac::DMA2,
     clock: Stm32Clock,
 ) -> Result<(), KernelError> {
     let buffer = cortex_m::singleton!(: [u32; 128] = [0; 128]).ok_or(KernelError::NoFreeSlots)?;

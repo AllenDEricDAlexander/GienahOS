@@ -164,6 +164,15 @@ class Cable:
         self.corrupt_set = False
         self.records = previous.records if previous else []
         self.mode = "a" if previous else "w"
+        # The previous worker is joined before switching guests. A live
+        # UART can still be halfway through a COBS frame. Its suffix will
+        # arrive on the same socket. A newly booted UART starts empty.
+        self.partial = {
+            side: previous.partial[side]
+            if previous is not None and previous.streams[side] is stream
+            else bytearray()
+            for side, stream in streams.items()
+        }
         self.failure = None
         self.worker = threading.Thread(target=self._run, name="uart-relay", daemon=True)
         self.worker.start()
@@ -182,7 +191,6 @@ class Cable:
 
     def _run(self):
         try:
-            partial = {side: bytearray() for side in PEER}
             with (
                 (self.directory / "wire.jsonl").open(
                     self.mode, encoding="utf-8"
@@ -199,7 +207,7 @@ class Cable:
                         data = stream.recv(4096)
                         if not data:
                             raise EOFError(f"{side} closed its UART")
-                        buf = partial[side]
+                        buf = self.partial[side]
                         buf.extend(data)
                         if b"PANIC" in buf or b"FAULT" in buf:
                             log.write(buf)

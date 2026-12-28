@@ -326,7 +326,9 @@ impl<const N: usize> GienahHeap<N> {
             // stack. AlignedArena is repr(C) with the byte array at offset zero.
             let buf = self.arena.get().cast::<u8>();
             if !core.is_initialized() {
+                let failed = core.failed_allocations;
                 core.init(buf, N);
+                core.failed_allocations = failed;
             } else if core.arena_start != buf as usize {
                 // A local GienahHeap is movable before the first
                 // allocation or after returning every allocation. Never
@@ -363,7 +365,15 @@ impl<const N: usize> GienahHeap<N> {
     }
 
     /// Allocate memory directly from this heap instance.
+    /// Rejects ISR callers immediately in O(1) without touching the free list.
     pub fn allocate(&self, layout: Layout) -> Option<NonNull<u8>> {
+        if port::in_interrupt() {
+            port::with_critical_section(|| unsafe {
+                let core = &mut *self.core.get();
+                core.failed_allocations = core.failed_allocations.saturating_add(1);
+            });
+            return None;
+        }
         self.with_core(|core| unsafe { core.alloc(layout) })
     }
 

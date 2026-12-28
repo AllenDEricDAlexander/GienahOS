@@ -204,3 +204,42 @@ fn watermark_scan_is_bounded_and_rejects_retired_slots() {
     assert_eq!(task_info(id), Err(KernelError::InvalidHandle));
     assert!(task_info(new).unwrap().stack_high_water_mark_bytes > 143);
 }
+
+#[test]
+fn returning_stack_overflow_hook_quarantines_corrupted_tasks_and_never_resumes_sp() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    let _g = setup_kernel();
+
+    static HITS: AtomicUsize = AtomicUsize::new(0);
+    HITS.store(0, Ordering::SeqCst);
+    fn returning_hook(_id: TaskId, _name: &'static str) {
+        HITS.fetch_add(1, Ordering::SeqCst);
+    }
+    set_stack_overflow_hook(Some(returning_hook));
+
+    let healthy = worker(3);
+    let corrupt_ready = worker(7);
+    let corrupt_running = worker(10);
+    assert_eq!(test_start_simulated(), corrupt_running);
+
+    // Also corrupt the next highest-priority Ready candidate's stack canary before switching.
+    port::with_critical_section(|| unsafe {
+        let s = state_mut();
+        let ready_bottom = s.tcbs[corrupt_ready.slot_index()].stack_bottom as *mut u32;
+        ptr::write_volatile(ready_bottom, 0xBAD0_C0DE);
+    });
+
+    // Simulate outgoing task overflowing its SP even while holding suspend_scheduler().
+    suspend_scheduler();
+    let bogus_sp = core::ptr::NonNull::<u8>::dangling().as_ptr();
+    let next_sp = unsafe { switch_context(bogus_sp) };
+
+    assert_ne!(next_sp, bogus_sp);
+    assert_eq!(HITS.load(Ordering::SeqCst), 2);
+    assert_eq!(current_task_id(), Some(healthy));
+    assert!(!task_is_alive(corrupt_running));
+    assert!(!task_is_alive(corrupt_ready));
+    // Quarantined dynamic stacks must NOT be freed back into SYSTEM_HEAP because
+    // a downward stack overflow may have corrupted the adjacent heap BlockHeader.
+    assert_eq!(reap_terminated_tasks(), 0);
+}

@@ -16,7 +16,16 @@ const SCB_ICSR: *mut u32 = 0xE000_ED04 as *mut u32;
 const SCB_VTOR: *const u32 = 0xE000_ED08 as *const u32;
 const SCB_SHPR2: *mut u32 = 0xE000_ED1C as *mut u32;
 const SCB_SHPR3: *mut u32 = 0xE000_ED20 as *mut u32;
+const NVIC_IPR: *mut u8 = 0xE000_E400 as *mut u8;
 const ICSR_PENDSVSET: u32 = 1 << 28;
+
+/// Highest (numerically lowest) NVIC priority allowed to invoke kernel `*_from_isr` APIs.
+/// Kernel critical sections raise `BASEPRI` to `0x40`, masking priorities `0x40..=0xFF`
+/// while leaving zero-latency non-kernel ISRs (`0x00..=0x30`) unmasked.
+pub const MAX_SYSCALL_PRIORITY: u8 = 0x40;
+
+/// Default NVIC priority assigned to external IRQs left at hardware reset default `0x00`.
+pub const DEFAULT_IRQ_PRIORITY: u8 = 0x80;
 
 const SYST_CSR: *mut u32 = 0xE000_E010 as *mut u32;
 const SYST_RVR: *mut u32 = 0xE000_E014 as *mut u32;
@@ -49,7 +58,7 @@ pub struct CortexMContextFrame {
     pub xpsr: u32,
 }
 
-/// Nestable interrupt-mask token holding the caller's previous `PRIMASK` value.
+/// Nestable interrupt-mask token holding the caller's previous `BASEPRI` value.
 #[derive(Clone, Copy)]
 pub struct CriticalToken(#[allow(dead_code)] u32);
 
@@ -93,16 +102,20 @@ pub unsafe fn init_task_stack(
 #[cfg(target_arch = "arm")]
 #[inline]
 pub fn enter_critical() -> CriticalToken {
-    let primask: u32;
+    let prev: u32;
+    let mask = u32::from(MAX_SYSCALL_PRIORITY);
     unsafe {
         core::arch::asm!(
-            "mrs {0}, PRIMASK",
-            "cpsid i",
-            out(reg) primask,
-            options(nomem, nostack, preserves_flags),
+            "mrs {prev}, BASEPRI",
+            "msr BASEPRI_MAX, {mask}",
+            "dsb",
+            "isb",
+            prev = out(reg) prev,
+            mask = in(reg) mask,
+            options(nostack, preserves_flags),
         );
     }
-    CriticalToken(primask)
+    CriticalToken(prev)
 }
 
 #[cfg(not(target_arch = "arm"))]
@@ -114,10 +127,12 @@ pub fn enter_critical() -> CriticalToken {
 #[cfg(target_arch = "arm")]
 #[inline]
 pub fn exit_critical(token: CriticalToken) {
-    if (token.0 & 1) == 0 {
-        unsafe {
-            core::arch::asm!("cpsie i", options(nomem, nostack, preserves_flags));
-        }
+    unsafe {
+        core::arch::asm!(
+            "msr BASEPRI, {prev}",
+            prev = in(reg) token.0,
+            options(nostack, preserves_flags),
+        );
     }
 }
 
@@ -144,12 +159,49 @@ pub fn interrupts_enabled() -> bool {
     #[cfg(target_arch = "arm")]
     unsafe {
         let primask: u32;
-        core::arch::asm!("mrs {}, PRIMASK", out(reg) primask, options(nomem, nostack, preserves_flags));
-        primask & 1 == 0
+        let basepri: u32;
+        core::arch::asm!(
+            "mrs {primask}, PRIMASK",
+            "mrs {basepri}, BASEPRI",
+            primask = out(reg) primask,
+            basepri = out(reg) basepri,
+            options(nostack, preserves_flags),
+        );
+        (primask & 1 == 0) && (basepri == 0)
     }
     #[cfg(not(target_arch = "arm"))]
     {
         true
+    }
+}
+
+#[cfg(target_arch = "arm")]
+#[cold]
+#[inline(never)]
+fn invalid_isr_priority() -> ! {
+    panic!("ISR prio");
+}
+
+/// Assert that an external Cortex-M ISR invoking a kernel `*_from_isr` API runs at
+/// NVIC priority numerically `>= MAX_SYSCALL_PRIORITY` (`0x40`).
+#[inline]
+pub fn assert_valid_isr_priority() {
+    #[cfg(target_arch = "arm")]
+    unsafe {
+        let ipsr: usize;
+        core::arch::asm!(
+            "mrs {}, IPSR",
+            out(reg) ipsr,
+            options(nomem, nostack, preserves_flags),
+        );
+        if ipsr >= 16 {
+            let irq = ipsr - 16;
+            if irq < 240
+                && ptr::read_volatile((NVIC_IPR as *const u8).add(irq)) < MAX_SYSCALL_PRIORITY
+            {
+                invalid_isr_priority();
+            }
+        }
     }
 }
 
@@ -186,10 +238,7 @@ pub unsafe extern "C" fn SysTick() {
         out(reg) psp,
         options(nomem, nostack, preserves_flags),
     );
-    crate::scheduler::verify_current_stack_sp(psp as *const u8);
-    if crate::scheduler::on_tick_isr() {
-        request_yield();
-    }
+    let _ = crate::scheduler::on_tick_isr_with_sp(psp as *const u8);
 }
 
 /// Configure `PendSV`/`SysTick` priorities, arm `SysTick`, load `first_sp` into `PSP`,
@@ -208,6 +257,14 @@ pub unsafe fn start_first_task(first_sp: *mut u8, cpu_hz: u32, tick_hz: u32) -> 
         ptr::write_volatile(SCB_SHPR3, shpr3 | 0xFFFF_0000);
         let shpr2 = ptr::read_volatile(SCB_SHPR2);
         ptr::write_volatile(SCB_SHPR2, shpr2 & 0x00FF_FFFF);
+
+        // Sanitize external NVIC IRQ priorities left at reset default 0x00 to DEFAULT_IRQ_PRIORITY
+        // (0x80 >= MAX_SYSCALL_PRIORITY), preserving explicitly configured priorities (e.g. 0x10).
+        for i in 0..68 {
+            if ptr::read_volatile(NVIC_IPR.add(i)) == 0 {
+                ptr::write_volatile(NVIC_IPR.add(i), DEFAULT_IRQ_PRIORITY);
+            }
+        }
 
         // Configure SysTick timer
         let reload = (cpu_hz / tick_hz.max(1)).saturating_sub(1).min(0x00FF_FFFF);
@@ -248,6 +305,8 @@ pub unsafe fn start_first_task(first_sp: *mut u8, cpu_hz: u32, tick_hz: u32) -> 
     }
 }
 
+const _: () = assert!(MAX_SYSCALL_PRIORITY == 0x40);
+
 #[cfg(target_arch = "arm")]
 core::arch::global_asm!(
     r#"
@@ -273,9 +332,13 @@ PendSV:
     mrs   r0, psp
     isb
     stmdb r0!, {{r4-r11}}
-    cpsid i
+    movs  r1, #0x40
+    msr   basepri, r1
+    dsb
+    isb
     bl    switch_context
-    cpsie i
+    movs  r1, #0
+    msr   basepri, r1
     ldmia r0!, {{r4-r11}}
     msr   psp, r0
     isb

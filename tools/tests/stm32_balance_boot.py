@@ -46,6 +46,7 @@ from stm32_balance_pins import (
 )
 from unicorn import UC_ERR_EXCEPTION, UC_HOOK_MEM_WRITE, UcError
 from unicorn.arm_const import (
+    UC_ARM_REG_BASEPRI,
     UC_ARM_REG_CONTROL,
     UC_ARM_REG_IPSR,
     UC_ARM_REG_LR,
@@ -408,30 +409,35 @@ class BootBoard(VirtualBoard):
             self.drop_occurred = True
         if uc.reg_read(UC_ARM_REG_PRIMASK) & 1:
             return
+        basepri = uc.reg_read(UC_ARM_REG_BASEPRI) & 0xFF
         # The independent deadline is evaluated before low-priority RTOS
         # events. Timer expiration is supported even if the task never
-        # touches TIM1 again.
+        # touches TIM1 again. TIM1_UP runs at priority 0x10 and is never
+        # masked by kernel BASEPRI (0x40) critical sections.
         if self.cutoff_due is not None and self.cycles >= self.cutoff_due:
             self._refresh_deadline()
             self.cutoff_due = None
-        if self.get(NVIC_ISPR) & MOTOR_IRQ and self.get(NVIC_ISER) & MOTOR_IRQ:
+        if not (0 < basepri <= 0x10) and (
+            self.get(NVIC_ISPR) & MOTOR_IRQ and self.get(NVIC_ISER) & MOTOR_IRQ
+        ):
             self._stop("cutoff")
             return
-        if self.next_tick is not None and self.cycles >= self.next_tick:
-            self._stop("tick")
-            return
-        if self.pend_sv:
-            self._stop("pendsv")
-            return
-        # TXE-driven Bluetooth output. It is empty once TXEIE is disabled.
+        if not (0 < basepri <= 0xFF):
+            if self.next_tick is not None and self.cycles >= self.next_tick:
+                self._stop("tick")
+                return
+            if self.pend_sv:
+                self._stop("pendsv")
+                return
+        # TXE-driven Bluetooth output (priority 0x80). It is empty once TXEIE is disabled.
         tx_enabled = (
             self.get(UART3 + 0x0C) & 0x80 != 0
             and self.get(NVIC_ISER + 4) & (1 << 7) != 0
         )
-        if tx_enabled and self.cycles >= self.uart3_ready:
+        if not (0 < basepri <= 0x80) and tx_enabled and self.cycles >= self.uart3_ready:
             self._stop("uart3")
             return
-        if address in self.wfi and self.next_tick is not None:
+        if basepri == 0 and address in self.wfi and self.next_tick is not None:
             event_time = self.next_tick
             if tx_enabled:
                 event_time = min(event_time, self.uart3_ready)

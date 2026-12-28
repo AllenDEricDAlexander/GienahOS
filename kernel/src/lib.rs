@@ -117,6 +117,41 @@ mod tests {
     }
 
     #[test]
+    fn isr_heap_allocation_is_rejected_without_traversing_free_list() {
+        use core::alloc::GlobalAlloc;
+        let _g = setup_kernel();
+        let heap: GienahHeap<1024> = GienahHeap::new();
+        let layout = Layout::from_size_align(64, 16).unwrap();
+        let sys_before = SYSTEM_HEAP.diagnostics();
+
+        port::host_mock::with_interrupt(|| {
+            assert!(heap.allocate(layout).is_none());
+            assert!(unsafe { GlobalAlloc::alloc(&heap, layout) }.is_null());
+            assert!(unsafe { GlobalAlloc::alloc(&SystemHeapProxy, layout) }.is_null());
+        });
+
+        let local_diag = heap.diagnostics();
+        assert_eq!(local_diag.failed_allocations, 2);
+        assert_eq!(local_diag.stats.active_allocations, 0);
+        assert_eq!(local_diag.stats.free_bytes, local_diag.stats.total_bytes);
+
+        let sys_after = SYSTEM_HEAP.diagnostics();
+        assert_eq!(
+            sys_after.failed_allocations,
+            sys_before.failed_allocations + 1
+        );
+        assert_eq!(
+            sys_after.stats.active_allocations,
+            sys_before.stats.active_allocations
+        );
+
+        let p = heap
+            .allocate(layout)
+            .expect("task context allocation succeeds");
+        unsafe { heap.deallocate(p) };
+    }
+
+    #[test]
     fn host_critical_sections_serialize_concurrent_heap_requests() {
         let heap: GienahHeap<8192> = GienahHeap::new();
         let initial = heap.stats();

@@ -63,6 +63,14 @@ pub fn interrupts_enabled() -> bool {
     active::interrupts_enabled()
 }
 
+/// Verify that an active hardware interrupt is permitted to invoke kernel `*_from_isr` APIs.
+/// On Cortex-M3, external IRQs must have NVIC priority `>= MAX_SYSCALL_PRIORITY` (`0x40`).
+#[inline]
+pub fn assert_valid_isr_priority() {
+    #[cfg(all(not(test), not(feature = "std-mock"), target_arch = "arm"))]
+    cortex_m3::assert_valid_isr_priority();
+}
+
 /// Prepare a newly created task stack so that restoring its context begins execution
 /// at `entry(arg)` with interrupts enabled.
 ///

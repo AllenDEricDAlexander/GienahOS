@@ -146,11 +146,26 @@ impl WaitQueue {
         preempt
     }
 
-    // Queue space, data and semaphore tokens are not reserved for a woken
-    // task. If it is suspended before consuming, another waiter must still
-    // be able to proceed. Losers retry with their original time budget.
+    /// Wake only the single highest-effective-priority live blocked waiter
+    /// (preserving FIFO arrival order among equal-priority tasks).
+    ///
+    /// # Safety
+    /// The caller must hold the interrupt-masked critical section protecting
+    /// both this queue and the condition being signalled.
+    pub unsafe fn wake_highest_priority_locked(&mut self) -> bool {
+        let key = self.key();
+        if let Some(id) = self.pop_highest_priority_locked() {
+            scheduler::unblock_signaled_locked(id, key)
+        } else {
+            false
+        }
+    }
+
+    // Wake only the single highest-priority live waiter. If that waiter is
+    // suspended before resuming to consume the item/token, the scheduler
+    // forwards the unconsumed wakeup to the next eligible waiter.
     unsafe fn signal_available_locked(&mut self) -> bool {
-        self.wake_matching_locked(|_| true)
+        self.wake_highest_priority_locked()
     }
 
     /// Select the highest-priority live blocked waiter satisfying a

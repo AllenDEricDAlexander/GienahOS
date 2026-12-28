@@ -82,6 +82,11 @@ struct SchedulerState {
     // waits actually expired, even if a producer runs before redispatch.
     timed: u32,
     expired: u32,
+    // Tasks woken by a single-waiter WaitQueue signal that have not yet
+    // resumed to consume the item/token; suspending one forwards the wakeup.
+    signaled: u32,
+    wait_seq: u32,
+    wait_order: [u32; MAX_TASKS],
 }
 
 impl SchedulerState {
@@ -110,6 +115,9 @@ impl SchedulerState {
             terminated: 0,
             timed: 0,
             expired: 0,
+            signaled: 0,
+            wait_seq: 0,
+            wait_order: [0; MAX_TASKS],
         }
     }
 
@@ -202,6 +210,7 @@ impl SchedulerState {
     /// the priority-inheritance graph changed.
     fn clear_wait(&mut self, slot: usize) -> bool {
         self.timed &= !(1 << slot);
+        self.signaled &= !(1 << slot);
         self.tcbs[slot].notify_mask = 0;
         self.tcbs[slot].wait_queue = 0;
         if self.tcbs[slot].wait_owner.take().is_some() {
@@ -210,6 +219,78 @@ impl SchedulerState {
         } else {
             false
         }
+    }
+
+    /// If a task woken by a single-waiter `WaitQueue` signal is suspended
+    /// before resuming to consume the item/token, hand the wakeup to the
+    /// next highest-priority (FIFO on ties) blocked waiter on that queue.
+    fn forward_signaled_wakeup(&mut self, slot: usize) {
+        if self.signaled & (1 << slot) == 0 {
+            return;
+        }
+        self.signaled &= !(1 << slot);
+        let key = core::mem::replace(&mut self.tcbs[slot].wait_queue, 0);
+        if key == 0 {
+            return;
+        }
+        let mut best: Option<(usize, Priority, u32)> = None;
+        for idx in 1..MAX_TASKS {
+            let tcb = &self.tcbs[idx];
+            if matches!(tcb.state, TaskState::Blocked { .. })
+                && tcb.wait_owner.is_none()
+                && tcb.wait_queue == key
+            {
+                let order = self.wait_order[idx];
+                let take = match best {
+                    None => true,
+                    Some((_, bp, bo)) => {
+                        tcb.effective_priority > bp
+                            || (tcb.effective_priority == bp && (order.wrapping_sub(bo) as i32) < 0)
+                    }
+                };
+                if take {
+                    best = Some((idx, tcb.effective_priority, order));
+                }
+            }
+        }
+        if let Some((next, _, _)) = best {
+            self.clear_wait(next);
+            self.tcbs[next].wait_queue = key;
+            self.signaled |= 1 << next;
+            self.enqueue_ready(next as u8);
+            self.maybe_request_yield();
+        }
+    }
+
+    /// Immediately quarantine an overflowing non-idle task (`Terminated` without
+    /// enqueuing its potentially corrupted stack for heap reclamation) so it can
+    /// never be scheduled again, even if `stack_overflow_hook` is unset or returns.
+    fn report_stack_overflow_locked(
+        &mut self,
+        slot: u8,
+    ) -> Option<(StackOverflowHook, TaskId, &'static str)> {
+        let idx = slot as usize;
+        let id = TaskId::new(slot, self.tcbs[idx].generation);
+        let name = self.tcbs[idx].name;
+        let hook = self.stack_overflow_hook;
+        if slot != 0 && self.tcbs[idx].state != TaskState::Terminated {
+            if self.tcbs[idx].state == TaskState::Ready {
+                self.dequeue_ready(slot);
+            }
+            self.tcbs[idx].state = TaskState::Terminated;
+            self.tcbs[idx].owned_mutexes = 0;
+            self.clear_wait(idx);
+            self.wake_mutex_waiters(id, None);
+            if self.current_slot == Some(slot) {
+                self.scheduler_suspended = 0;
+                self.pending_yield_on_resume = false;
+            }
+            recompute_inherited_priorities(self);
+            if self.running {
+                port::request_yield();
+            }
+        }
+        hook.map(|h| (h, id, name))
     }
 
     /// Wake waiters of the released mutex, or all mutex waiters of an
@@ -657,6 +738,7 @@ pub fn suspend(id: TaskId) -> Result<(), KernelError> {
             TaskState::Ready => {
                 s.dequeue_ready(slot as u8);
                 s.tcbs[slot].state = TaskState::Suspended;
+                s.forward_signaled_wakeup(slot);
             }
             TaskState::Running => {
                 if !can_block {
@@ -1057,6 +1139,9 @@ pub(crate) unsafe fn block_current_on_locked(
     let wake_tick = max_wait_ticks.map(|dt| s.tick_count.wrapping_add(dt));
     let slot = cur.slot_index();
     s.expired &= !(1 << slot);
+    s.signaled &= !(1 << slot);
+    s.wait_seq = s.wait_seq.wrapping_add(1);
+    s.wait_order[slot] = s.wait_seq;
     if wake_tick.is_some() {
         s.timed |= 1 << slot;
     }
@@ -1080,6 +1165,12 @@ pub(crate) unsafe fn block_current_on_locked(
 pub(crate) unsafe fn wait_result_locked(id: TaskId) -> Result<(), KernelError> {
     let s = state_mut();
     let slot = s.resolve_id(id)?;
+    if s.signaled & (1 << slot) != 0 {
+        s.signaled &= !(1 << slot);
+        if s.tcbs[slot].wait_owner.is_none() {
+            s.tcbs[slot].wait_queue = 0;
+        }
+    }
     if s.expired & (1 << slot) != 0 {
         Err(KernelError::Timeout)
     } else {
@@ -1112,6 +1203,26 @@ pub unsafe fn unblock_task_locked(id: TaskId) -> bool {
     } else {
         false
     }
+}
+
+/// Unblock a single waiter woken by a `WaitQueue` signal, recording `queue` so
+/// suspending the woken task before it resumes forwards the wakeup.
+pub(crate) unsafe fn unblock_signaled_locked(id: TaskId, queue: usize) -> bool {
+    let s = state_mut();
+    let Ok(slot) = s.resolve_id(id) else {
+        return false;
+    };
+    let track = matches!(s.tcbs[slot].state, TaskState::Blocked { .. })
+        && queue != 0
+        && s.tcbs[slot].wait_queue == queue
+        && s.tcbs[slot].wait_owner.is_none();
+    let higher = unblock_task_locked(id);
+    if track {
+        let s = state_mut();
+        s.tcbs[slot].wait_queue = queue;
+        s.signaled |= 1 << slot;
+    }
+    higher
 }
 
 /// Only a task currently blocked on this queue may consume its wakeup.
@@ -1213,6 +1324,9 @@ pub(crate) unsafe fn consume_mutex_grant_locked(id: TaskId, queue: usize) -> boo
     let Ok(slot) = s.resolve_id(id) else {
         return false;
     };
+    if s.signaled & (1 << slot) != 0 {
+        return false;
+    }
     let tcb = &mut s.tcbs[slot];
     if tcb.state == TaskState::Running && tcb.wait_owner.is_none() && tcb.wait_queue == queue {
         tcb.wait_queue = 0;
@@ -1252,20 +1366,15 @@ pub(crate) unsafe fn current_task_sp() -> *mut u8 {
 }
 
 /// Verify both Level-1 (`sp` bounds) and Level-2 (16-byte bottom guard band) stack integrity
-/// for the currently running task, invoking `stack_overflow_hook` immediately on violation.
-#[cfg_attr(
-    not(any(target_arch = "xtensa", target_arch = "arm", test)),
-    allow(dead_code)
-)]
+/// for the currently running task, quarantining it and invoking `stack_overflow_hook` on violation.
+#[cfg_attr(not(any(target_arch = "xtensa", test)), allow(dead_code))]
 pub(crate) fn verify_current_stack_sp(current_sp: *const u8) {
     let overflow = port::with_critical_section(|| unsafe {
         let s = state_mut();
         let cur = s.current_slot?;
         let tcb = &s.tcbs[cur as usize];
         if !tcb.is_sp_within_bounds(current_sp) || !tcb.is_canary_intact() {
-            let hook = s.stack_overflow_hook?;
-            let id = TaskId::new(cur, tcb.generation);
-            Some((hook, id, tcb.name))
+            s.report_stack_overflow_locked(cur)
         } else {
             None
         }
@@ -1284,17 +1393,24 @@ pub fn on_tick_isr() -> bool {
     on_elapsed_ticks_isr(1)
 }
 
+/// Cortex-M `SysTick` combined entry checking both `PSP` bounds and the 16-byte
+/// stack guard band in a single critical section without duplicate yield requests.
+#[cfg(target_arch = "arm")]
+pub(crate) fn on_tick_isr_with_sp(current_sp: *const u8) -> bool {
+    on_tick_isr_inner(1, Some(current_sp))
+}
+
 /// Advance the native clock in one bounded pass. A delayed interrupt must
 /// not replay callbacks or context switches for time that already elapsed.
 pub(crate) fn on_elapsed_ticks_isr(elapsed: u32) -> bool {
     debug_assert_ne!(elapsed, 0);
     #[cfg(any(test, feature = "std-mock"))]
-    return port::host_mock::with_interrupt(|| on_tick_isr_inner(elapsed));
+    return port::host_mock::with_interrupt(|| on_tick_isr_inner(elapsed, None));
     #[cfg(not(any(test, feature = "std-mock")))]
-    return on_tick_isr_inner(elapsed);
+    return on_tick_isr_inner(elapsed, None);
 }
 
-fn on_tick_isr_inner(elapsed: u32) -> bool {
+fn on_tick_isr_inner(elapsed: u32, current_sp: Option<*const u8>) -> bool {
     let mut tick_hook_and_now: Option<(TickHook, u32)> = None;
     let mut overflow_alert: Option<(StackOverflowHook, TaskId, &'static str)> = None;
     port::with_critical_section(|| unsafe {
@@ -1314,12 +1430,10 @@ fn on_tick_isr_inner(elapsed: u32) -> bool {
             let task = &mut s.tcbs[cur_idx];
             task.run_ticks = task.run_ticks.wrapping_add(elapsed);
             task.time_slice_remaining = task.time_slice_remaining.saturating_sub(elapsed);
-            // Periodic Level-2 16-byte guard check on every tick (catches overflow even without switching!)
-            if !s.tcbs[cur_idx].is_canary_intact() {
-                if let Some(hook) = s.stack_overflow_hook {
-                    let id = TaskId::new(cur, s.tcbs[cur_idx].generation);
-                    overflow_alert = Some((hook, id, s.tcbs[cur_idx].name));
-                }
+            // Periodic stack guard check on every tick (catches overflow even without switching!)
+            let sp_bad = current_sp.is_some_and(|sp| !s.tcbs[cur_idx].is_sp_within_bounds(sp));
+            if sp_bad || !s.tcbs[cur_idx].is_canary_intact() {
+                overflow_alert = s.report_stack_overflow_locked(cur);
             }
         }
 
@@ -1389,50 +1503,77 @@ fn on_tick_isr_inner(elapsed: u32) -> bool {
 #[no_mangle]
 pub unsafe extern "C" fn switch_context(current_sp: *mut u8) -> *mut u8 {
     port::with_critical_section(|| {
-        let overflow = {
+        let (early_sp, overflow) = {
             let s = state_mut();
             if !s.running {
                 return current_sp;
             }
-            if s.scheduler_suspended > 0 {
-                s.pending_yield_on_resume = true;
-                return current_sp;
-            }
-            s.current_slot.and_then(|cur| {
+            let overflow = s.current_slot.and_then(|cur| {
                 let cur_idx = cur as usize;
+                if s.tcbs[cur_idx].state == TaskState::Terminated {
+                    return None;
+                }
                 s.tcbs[cur_idx].sp = current_sp;
                 if !s.tcbs[cur_idx].is_sp_within_bounds(current_sp)
                     || !s.tcbs[cur_idx].is_canary_intact()
                 {
-                    s.stack_overflow_hook.map(|hook| {
-                        (
-                            hook,
-                            TaskId::new(cur, s.tcbs[cur_idx].generation),
-                            s.tcbs[cur_idx].name,
-                        )
-                    })
+                    s.report_stack_overflow_locked(cur)
                 } else {
                     None
                 }
-            })
+            });
+            if s.scheduler_suspended > 0 {
+                s.pending_yield_on_resume = true;
+                (Some(current_sp), overflow)
+            } else {
+                (None, overflow)
+            }
         };
         // A user hook may query kernel state. Do not hold a mutable
         // SchedulerState reference across that callback.
         if let Some((hook, id, name)) = overflow {
             hook(id, name);
         }
+        if let Some(sp) = early_sp {
+            return sp;
+        }
 
-        let s = state_mut();
-        if let Some(cur) = s.current_slot {
-            let cur_idx = cur as usize;
-            // If still `Running` (i.e. preempted or yielded rather than blocked/suspended/terminated),
-            // put back at the tail of its priority ready ring for round-robin fairness.
-            if s.tcbs[cur_idx].state == TaskState::Running {
-                s.enqueue_ready(cur);
+        {
+            let s = state_mut();
+            if let Some(cur) = s.current_slot {
+                let cur_idx = cur as usize;
+                // If still `Running` (i.e. preempted or yielded rather than blocked/suspended/terminated),
+                // put back at the tail of its priority ready ring for round-robin fairness.
+                if s.tcbs[cur_idx].state == TaskState::Running {
+                    s.enqueue_ready(cur);
+                }
             }
         }
 
-        let next_slot = s.ready.pop().unwrap_or(0);
+        let next_slot = loop {
+            let candidate = state_mut().ready.pop().unwrap_or(0);
+            if candidate == 0 {
+                break 0;
+            }
+            let bad = {
+                let s = state_mut();
+                let idx = candidate as usize;
+                s.tcbs[idx].state = TaskState::Running;
+                let sp = s.tcbs[idx].sp;
+                if !s.tcbs[idx].is_sp_within_bounds(sp) || !s.tcbs[idx].is_canary_intact() {
+                    Some(s.report_stack_overflow_locked(candidate))
+                } else {
+                    None
+                }
+            };
+            match bad {
+                Some(Some((hook, id, name))) => hook(id, name),
+                Some(None) => {}
+                None => break candidate,
+            }
+        };
+
+        let s = state_mut();
         let prev_slot = s.current_slot;
         s.current_slot = Some(next_slot);
         s.tcbs[next_slot as usize].state = TaskState::Running;

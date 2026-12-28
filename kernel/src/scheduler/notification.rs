@@ -9,6 +9,7 @@ use crate::{port, sync::remaining_wait_ticks, KernelError, TaskId, Timeout};
 /// preempt the interrupted task. The kernel also pends the required switch.
 /// Signals to a suspended task are retained but do not resume it.
 pub fn notify_from_isr(id: TaskId, bits: u32) -> Result<bool, KernelError> {
+    port::assert_valid_isr_priority();
     port::with_critical_section(|| unsafe {
         let s = state_mut();
         let slot = s.resolve_id(id)?;

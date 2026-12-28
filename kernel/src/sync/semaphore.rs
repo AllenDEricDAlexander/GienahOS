@@ -110,6 +110,7 @@ impl CountingSemaphore {
     /// Release a token from an ISR (`xSemaphoreGiveFromISR`).
     /// Returns `(Ok(()), higher_priority_task_woken)` or `(Err(WouldBlock), false)` if full.
     pub fn give_from_isr(&self) -> (Result<(), KernelError>, bool) {
+        port::assert_valid_isr_priority();
         port::with_critical_section(|| unsafe {
             let s = &mut *self.inner.get();
             if s.count >= s.max_count {
@@ -203,5 +204,35 @@ mod tests {
         assert_eq!(task_info(low).unwrap().state, TaskState::Running);
         assert!(sem.try_take());
         assert!(!sem.try_take());
+    }
+
+    #[test]
+    fn give_wakes_only_one_highest_priority_waiter() {
+        let _guard = setup_kernel();
+        let sem = CountingSemaphore::new(0, 3);
+        let low = spawn("low", 4, 512, dummy_task, ptr::null_mut()).unwrap();
+        let high1 = spawn("high1", 8, 512, dummy_task, ptr::null_mut()).unwrap();
+        let high2 = spawn("high2", 8, 512, dummy_task, ptr::null_mut()).unwrap();
+        scheduler::test_start_simulated();
+        for id in [high1, high2, low] {
+            port::with_critical_section(|| unsafe {
+                assert_eq!(
+                    (*sem.inner.get()).waiters.block_current_locked(None),
+                    Ok(id)
+                );
+            });
+            scheduler::test_step_switch();
+        }
+
+        assert_eq!(sem.give_from_isr(), (Ok(()), true));
+        assert_eq!(task_info(high1).unwrap().state, TaskState::Ready);
+        assert!(matches!(
+            task_info(high2).unwrap().state,
+            TaskState::Blocked { .. }
+        ));
+        assert!(matches!(
+            task_info(low).unwrap().state,
+            TaskState::Blocked { .. }
+        ));
     }
 }

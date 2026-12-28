@@ -128,6 +128,7 @@ impl<T, const N: usize> Queue<T, N> {
     /// ISR-safe non-blocking enqueue (`xQueueSendFromISR`).
     /// Returns `Ok(higher_priority_task_woken)` on success or `Err(item)` if full.
     pub fn send_from_isr(&self, item: T) -> Result<bool, T> {
+        port::assert_valid_isr_priority();
         port::with_critical_section(|| unsafe {
             let q = &mut *self.inner.get();
             q.push(item)?;
@@ -202,6 +203,7 @@ impl<T, const N: usize> Queue<T, N> {
     /// ISR-safe non-blocking dequeue (`xQueueReceiveFromISR`).
     /// Returns `Some((item, higher_priority_task_woken))` if an item was available.
     pub fn receive_from_isr(&self) -> Option<(T, bool)> {
+        port::assert_valid_isr_priority();
         port::with_critical_section(|| unsafe {
             let q = &mut *self.inner.get();
             let item = q.pop()?;
@@ -424,5 +426,45 @@ mod tests {
             Queue::<u8, 0>::new().receive(Timeout::Never),
             Err(KernelError::WouldBlock)
         );
+    }
+
+    #[test]
+    fn single_send_wakes_only_highest_priority_waiter_in_fifo_order() {
+        let _guard = setup_kernel();
+        let queue: Queue<u8, 4> = Queue::new();
+        let low = spawn("low", 4, 512, dummy_task, ptr::null_mut()).unwrap();
+        let high1 = spawn("high1", 9, 512, dummy_task, ptr::null_mut()).unwrap();
+        let high2 = spawn("high2", 9, 512, dummy_task, ptr::null_mut()).unwrap();
+        scheduler::test_start_simulated();
+        for id in [high1, high2, low] {
+            port::with_critical_section(|| unsafe {
+                assert_eq!(
+                    (*queue.inner.get()).rx_waiters.block_current_locked(None),
+                    Ok(id)
+                );
+            });
+            scheduler::test_step_switch();
+        }
+
+        assert_eq!(queue.send_from_isr(10), Ok(true));
+        assert_eq!(task_info(high1).unwrap().state, TaskState::Ready);
+        assert!(matches!(
+            task_info(high2).unwrap().state,
+            TaskState::Blocked { .. }
+        ));
+        assert!(matches!(
+            task_info(low).unwrap().state,
+            TaskState::Blocked { .. }
+        ));
+
+        assert_eq!(queue.send_from_isr(20), Ok(true));
+        assert_eq!(task_info(high2).unwrap().state, TaskState::Ready);
+        assert!(matches!(
+            task_info(low).unwrap().state,
+            TaskState::Blocked { .. }
+        ));
+
+        assert_eq!(queue.send_from_isr(30), Ok(true));
+        assert_eq!(task_info(low).unwrap().state, TaskState::Ready);
     }
 }

@@ -248,6 +248,147 @@ class I2c:
         return value
 
 
+class BitBangI2c:
+    """Wire-level open-drain I2C slave on PB8 (SCL) / PB9 (SDA)."""
+
+    SCL = 1 << 8
+    SDA = 1 << 9
+
+    def __init__(self, mpu: Mpu) -> None:
+        self.mpu = mpu
+        self.host_scl = True
+        self.host_sda = True
+        self.slave_sda = True
+        self.state = "idle"
+        self.bit_idx = 0
+        self.shift = 0
+        self.is_read = False
+        self.pointer: int | None = None
+        self.tx = bytearray()
+        self.cur_rx = 0xFF
+        self.read_count = 0
+        self.count_snapshot = 0
+
+    def _flush(self) -> None:
+        if self.tx:
+            self.pointer = self.tx[0]
+            if len(self.tx) > 1:
+                self.mpu.write(self.pointer, bytes(self.tx[1:]))
+            self.tx.clear()
+
+    def _next_rx_byte(self) -> int:
+        require(self.pointer is not None, "Bit-bang I2C RX without register pointer")
+        pointer = self.pointer
+        if pointer == 0x72:
+            self.count_snapshot = len(self.mpu.fifo)
+            value = self.count_snapshot >> 8
+        elif pointer == 0x73:
+            value = self.count_snapshot & 0xFF
+        else:
+            value = self.mpu.read(pointer, 1)[0]
+        if pointer not in (0x6F, 0x74):
+            self.pointer += 1
+        self.read_count += 1
+        if (
+            pointer == 0x74
+            and self.mpu.next_packet is not None
+            and self.read_count == 32
+        ):
+            self.mpu.read_packets += 1
+        return value
+
+    def idr_bits(self, odr: int) -> int:
+        wire_scl = (odr & self.SCL) != 0
+        wire_sda = ((odr & self.SDA) != 0) and self.slave_sda
+        out = odr & ~(self.SCL | self.SDA)
+        if wire_scl:
+            out |= self.SCL
+        if wire_sda:
+            out |= self.SDA
+        return out
+
+    def on_odr_change(self, new_odr: int, cycles: int) -> None:
+        prev_scl = self.host_scl
+        prev_sda = self.host_sda and self.slave_sda
+        new_scl = (new_odr & self.SCL) != 0
+        new_host_sda = (new_odr & self.SDA) != 0
+        self.host_scl = new_scl
+        self.host_sda = new_host_sda
+        new_sda = new_host_sda and self.slave_sda
+
+        # START / STOP occur while SCL remains high.
+        if prev_scl and new_scl and prev_sda != new_sda:
+            self.mpu.advance(cycles)
+            self._flush()
+            self.slave_sda = True
+            if not new_sda:
+                self.state = "addr"
+                self.bit_idx = 0
+                self.shift = 0
+                self.read_count = 0
+            else:
+                self.state = "idle"
+            return
+
+        # Rising SCL edge: sample master-driven SDA.
+        if not prev_scl and new_scl:
+            if self.state in ("addr", "write"):
+                self.shift = ((self.shift << 1) | int(new_sda)) & 0xFF
+                self.bit_idx += 1
+            elif self.state == "read_ack":
+                if not new_sda:
+                    self.mpu.advance(cycles)
+                    self.cur_rx = self._next_rx_byte()
+                    self.state = "read_prep"
+                else:
+                    self.state = "wait_stop"
+            return
+
+        # Falling SCL edge: update slave open-drain SDA for next bit or ACK.
+        if prev_scl and not new_scl:
+            if self.state == "addr" and self.bit_idx == 8:
+                addr = self.shift >> 1
+                self.is_read = bool(self.shift & 1)
+                if addr == 0x68:
+                    self.slave_sda = False
+                    self.state = "addr_ack"
+                else:
+                    self.slave_sda = True
+                    self.state = "wait_stop"
+            elif self.state == "addr_ack":
+                if self.is_read:
+                    self.mpu.advance(cycles)
+                    self.cur_rx = self._next_rx_byte()
+                    self.slave_sda = bool(self.cur_rx & 0x80)
+                    self.bit_idx = 1
+                    self.state = "read"
+                else:
+                    self.slave_sda = True
+                    self.bit_idx = 0
+                    self.shift = 0
+                    self.state = "write"
+            elif self.state == "write" and self.bit_idx == 8:
+                self.tx.append(self.shift)
+                self.slave_sda = False
+                self.state = "write_ack"
+            elif self.state == "write_ack":
+                self.slave_sda = True
+                self.bit_idx = 0
+                self.shift = 0
+                self.state = "write"
+            elif self.state == "read_prep":
+                self.slave_sda = bool(self.cur_rx & 0x80)
+                self.bit_idx = 1
+                self.state = "read"
+            elif self.state == "read":
+                if self.bit_idx < 8:
+                    self.slave_sda = bool((self.cur_rx >> (7 - self.bit_idx)) & 1)
+                    self.bit_idx += 1
+                else:
+                    self.slave_sda = True
+                    self.state = "read_ack"
+
+
 class BootBoard(VirtualBoard):
     def __init__(
         self,
@@ -268,6 +409,7 @@ class BootBoard(VirtualBoard):
         self.drop_occurred = False
         self.mpu = Mpu(roll)
         self.i2c = I2c(self.mpu)
+        self.bitbang_i2c = BitBangI2c(self.mpu)
         self.console = bytearray()
         self.bluetooth = bytearray()
         self.uart3_ready = 0
@@ -457,7 +599,7 @@ class BootBoard(VirtualBoard):
                 self.put(address, self.i2c.receive())
                 self.cycles += CPU_HZ * 9 // 400_000
         elif address == GPIOB + 8:
-            self.put(address, self.get(GPIOB + 0xC))
+            self.put(address, self.bitbang_i2c.idr_bits(self.get(GPIOB + 0xC)))
         elif address == ADC + 8:
             self.put(address, self.get(address) & ~0xC)
         elif address == ADC + 0x4C:
@@ -501,6 +643,12 @@ class BootBoard(VirtualBoard):
                 self.watchdog_feeds.append(self.cycles)
         else:
             super()._write(uc, access, address, size, value, data)
+            if address in (GPIOB + 0x0C, GPIOB + 0x10, GPIOB + 0x14):
+                if address == GPIOB + 0x14:
+                    self.put(GPIOB + 0x0C, self.get(GPIOB + 0x0C) & ~(value & 0xFFFF))
+                # Only engage open-drain PB8/PB9 I2C slave when PB8/PB9 are open-drain outputs.
+                if (self.get(GPIOB + 4) & 0xFF) == 0x66:
+                    self.bitbang_i2c.on_odr_change(self.get(GPIOB + 0x0C), self.cycles)
             if address == TIM1 + CR1:
                 self.cutoff_due = (
                     self.timer_started

@@ -35,10 +35,14 @@ mod adc3_light;
 mod clock;
 #[cfg(all(target_arch = "arm", not(feature = "qemu")))]
 mod i2c1_remap;
+#[cfg(all(target_arch = "arm", not(feature = "qemu")))]
+mod soft_i2c;
 #[cfg(all(feature = "high", target_arch = "arm", not(feature = "qemu")))]
 pub use adc3_light::Stm32Adc3Light;
 #[cfg(all(target_arch = "arm", not(feature = "qemu")))]
 pub use i2c1_remap::RemappedI2c1;
+#[cfg(all(target_arch = "arm", not(feature = "qemu")))]
+pub use soft_i2c::SoftI2cPb8Pb9;
 #[cfg(any(test, all(target_arch = "arm", not(feature = "qemu"))))]
 mod iwdg;
 #[cfg(any(test, all(feature = "panel-uart", target_arch = "arm")))]

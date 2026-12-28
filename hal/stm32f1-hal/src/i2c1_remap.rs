@@ -124,8 +124,9 @@ impl RemappedI2c1 {
             reg_write(RCC_APB2ENR, reg_read(RCC_APB2ENR) | 1 | (1 << 3));
             let _ = reg_read(RCC_APB2ENR);
             reg_write(MAPR, (reg_read(MAPR) & !(7 << 24)) | (1 << 1));
-            config_crl_crh(GpioPort::B, 8, 0b1111);
-            config_crl_crh(GpioPort::B, 9, 0b1111);
+            // 2 MHz AF open-drain limits high-frequency inductive coupling on GPIOB.
+            config_crl_crh(GpioPort::B, 8, 0b1110);
+            config_crl_crh(GpioPort::B, 9, 0b1110);
             reg_write(RCC_APB1ENR, reg_read(RCC_APB1ENR) | (1 << 21));
             let _ = reg_read(RCC_APB1ENR);
         }
@@ -165,8 +166,8 @@ impl RemappedI2c1 {
         unsafe {
             reg_write(CR1, 0);
             reg_write(GPIOB + 0x10, SCL | SDA);
-            config_crl_crh(GpioPort::B, 8, 0b0111);
-            config_crl_crh(GpioPort::B, 9, 0b0111);
+            config_crl_crh(GpioPort::B, 8, 0b0110);
+            config_crl_crh(GpioPort::B, 9, 0b0110);
         }
         let result = (|| {
             Self::wait_lines(&mut d, SCL, true)?;
@@ -198,8 +199,8 @@ impl RemappedI2c1 {
         // No failure path strands a low GPIO output.
         unsafe {
             reg_write(GPIOB + 0x10, SCL | SDA);
-            config_crl_crh(GpioPort::B, 8, 0b1111);
-            config_crl_crh(GpioPort::B, 9, 0b1111);
+            config_crl_crh(GpioPort::B, 8, 0b1110);
+            config_crl_crh(GpioPort::B, 9, 0b1110);
         }
         self.reset();
         result

@@ -13,8 +13,8 @@ use gienah_os::{
     resource::{self, Owner, Resource},
 };
 use gienah_stm32f1_hal::{
-    stm32f1xx_hal::pac, BufferedUart3, GpioPort, RemappedI2c1, Stm32Adc1, Stm32Clock, Stm32GpioPin,
-    Stm32Uart1,
+    stm32f1xx_hal::pac, BufferedUart3, GpioPort, SoftI2cPb8Pb9, Stm32Adc1, Stm32Clock,
+    Stm32GpioPin, Stm32Uart1,
 };
 
 const CONTROL_PERIOD_MS: u32 = 5;
@@ -35,7 +35,7 @@ enum SamplePoll {
 }
 
 struct Sensor {
-    bus: Option<RemappedI2c1>,
+    bus: Option<SoftI2cPb8Pb9>,
     bias: dmp::BiasCalibration,
     errors: u8,
     recovery_epochs: u8,
@@ -46,7 +46,7 @@ impl Sensor {
     // once with PWM disabled before subscribing the watchdog. The FIFO is
     // empty at enable, so hand off a verified first frame, not a fake level
     // sample or a long post-enable delay that could fill the FIFO.
-    fn start(mut bus: Option<RemappedI2c1>, hz: u32) -> Self {
+    fn start(mut bus: Option<SoftI2cPb8Pb9>, hz: u32) -> Self {
         // The 1 kHz bias test fills a finite FIFO for 50 ms. Measure wall
         // cycles instead of estimating a software loop's branch penalties.
         let delay = |ms| {
@@ -103,6 +103,11 @@ impl Sensor {
                 bias != dmp::BiasCalibration::None
             );
             let (stamp, first) = read()?;
+            // Align the RTOS tick epoch ~1.8 ms after the 100 Hz DMP packet
+            // boundary so future packets arrive at ~8.2 ms, 18.2 ms, ... and
+            // finish their ~0.75 ms software I2C read well before each 10 ms
+            // control_task release.
+            delay(1);
             interrupt::free(|cs| FEED.borrow(cs).borrow_mut().publish(0, stamp, first));
             bus.set_preemption_budget_us(CONTROL_BUDGET_MS * 1000);
             Some(())
@@ -351,9 +356,10 @@ fn imu_task(arg: *mut ()) {
     // statically allocated I2C master and DMP stream after scheduler start.
     let sensor = unsafe { &mut *arg.cast::<Sensor>() };
     // Sensor::start published a fresh 100 Hz packet right before scheduler
-    // startup. Rest the I2C bus for 8 ms after each 10 ms packet (letting
-    // Idle service IWDG and cutting motor-EMI bus traffic), then poll across
-    // the arrival window with ~15 µs spacing before falling back to 1 ms ticks.
+    // startup. Reading a 32-byte FIFO packet over 400 kHz software I2C takes
+    // ~0.72 ms, so rest the bus for 8 ms (waking ~1.2 ms before the next
+    // 10 ms packet) and poll across the arrival window with ~100 µs spacing
+    // so every packet is published before the next 5 ms control_task release.
     let mut window_polls: u8 = 0;
     delay_ticks(8);
     loop {
@@ -367,7 +373,7 @@ fn imu_task(arg: *mut ()) {
                 continue;
             }
             SamplePoll::Recovered => {
-                window_polls = 16;
+                window_polls = 20;
                 delay_ticks(2);
                 continue;
             }
@@ -380,8 +386,9 @@ fn imu_task(arg: *mut ()) {
             }
         }
         window_polls = window_polls.saturating_add(1);
-        if window_polls <= 16 {
-            cortex_m::asm::delay(1080);
+        if window_polls <= 40 {
+            let wait_start = DWT::cycle_count();
+            while DWT::cycle_count().wrapping_sub(wait_start) < 3_600 {}
         } else {
             delay_ticks(1);
         }
@@ -452,7 +459,8 @@ pub fn run() -> ! {
     let encoders = Encoders::init(dp.TIM3, dp.TIM4);
     let bluetooth = BufferedUart3::init(dp.USART3, clock.pclk1_hz, 9600).expect("Bluetooth UART");
     let bus = if clock_ok {
-        RemappedI2c1::init(dp.I2C1, clock).ok()
+        let _ = dp.I2C1;
+        SoftI2cPb8Pb9::init(clock).ok()
     } else {
         None
     };

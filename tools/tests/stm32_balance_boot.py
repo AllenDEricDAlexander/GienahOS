@@ -929,7 +929,7 @@ def main() -> None:
         )
     elif args.drop_after_ms is None and args.roll in (0, 1, -1, 2, -2):
         angle = abs(args.roll)
-        kp_eff = 191.3
+        kp_eff = 176.0
         v_scale = max(0.90, min(1.10, 11350.0 / vm_mv))
         expected = int(angle * kp_eff * v_scale)
         direction = 0x9000 if args.roll >= 0 else 0x6000

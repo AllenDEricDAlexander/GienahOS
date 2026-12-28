@@ -4,17 +4,18 @@
 //! phase alignment (no raw chip-frame register mixing, no extra software gyro
 //! filter phase lag, and no zero-crossing deadzone gain spike) while fixing
 //! the physical limit-cycle vibration sources on YB-BST01:
-//! 1. Official 0327 upright PD stiffness (`Kp=191.3`, `Kd=0.210`) without
-//!    extra nonlinear large-angle gain inflation.
-//! 2. Zero-lag 200 Hz 8-tick sliding-window velocity/position PI (`Vp=7.00`,
-//!    `Vi=0.100`) with bumpless exponential decay on stop/release and slew limiting.
+//! 1. Phase-margin-matched upright PD (`Kp=176.0`, `Kd=0.180`) with zero
+//!    nonlinear large-angle gain inflation, preventing 10 Hz D-term delay
+//!    limit-cycle shaking across asynchronous 100 Hz DMP packet phases.
+//! 2. Zero-lag 200 Hz 8-tick sliding-window velocity/position PI (`Vp=6.20`,
+//!    `Vi=0.085`) with bumpless exponential decay on stop/release and slew limiting.
 //! 3. Per-wheel quadrature health tracking for asymmetric Hall-B dropout + 3S
 //!    battery voltage gain normalization (`11.35 V / V_bat`, clamped `±10%`).
 
 use crate::stock::{Command, Gains, Pose};
 
-/// Official 0327 baseline stiffness for SmoothLoop (`Kp=191.3`, `Kd=0.210`, `Vp=7.00`, `Vi=0.100`, `zero=0.00°`).
-pub const SMOOTH_GAINS: [i16; 5] = [1913, 210, 700, 100, 0];
+/// Phase-margin-matched 200 Hz default gains for SmoothLoop (`Kp=176.0`, `Kd=0.180`, `Vp=6.20`, `Vi=0.085`, `zero=0.00°`).
+pub const SMOOTH_GAINS: [i16; 5] = [1760, 180, 620, 85, 0];
 
 const NOMINAL_BATTERY_MV: f32 = 11_350.0;
 const NONLINEAR_KP_PER_DEG: f32 = 0.0;

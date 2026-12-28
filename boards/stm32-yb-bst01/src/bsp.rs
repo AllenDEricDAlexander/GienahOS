@@ -103,11 +103,11 @@ impl Sensor {
                 bias != dmp::BiasCalibration::None
             );
             let (stamp, first) = read()?;
-            // Align the RTOS tick epoch ~1.8 ms after the 100 Hz DMP packet
-            // boundary so future packets arrive at ~8.2 ms, 18.2 ms, ... and
-            // finish their ~0.75 ms software I2C read well before each 10 ms
-            // control_task release.
-            delay(1);
+            // Account for ~1.5 ms software I2C read + quaternion decode and
+            // ~2.7 ms IWDG startup before SVC so 100 Hz DMP packets arrive at
+            // ~2.4 ms, 12.4 ms, ... and publish at ~4.1 ms (~0.9 ms before each
+            // 5 ms control_task release) with ~2.6 ms sample freshness.
+            delay(4);
             interrupt::free(|cs| FEED.borrow(cs).borrow_mut().publish(0, stamp, first));
             bus.set_preemption_budget_us(CONTROL_BUDGET_MS * 1000);
             Some(())
@@ -361,7 +361,7 @@ fn imu_task(arg: *mut ()) {
     // 10 ms packet) and poll across the arrival window with ~100 µs spacing
     // so every packet is published before the next 5 ms control_task release.
     let mut window_polls: u8 = 0;
-    delay_ticks(8);
+    delay_ticks(2);
     loop {
         let tick = tick_count();
         let began = DWT::cycle_count();

@@ -4,10 +4,14 @@ use gienah_kernel::{
     self as kernel, port, port::host_mock, scheduler, KernelError, TaskId, TaskState,
 };
 use gienah_os_core::periodic::{
-    run_periodic, stats, PeriodicSchedule, PeriodicStats, PeriodicTask,
+    run_periodic, stats, IrqPeriodicSchedule, IrqPeriodicStats, IrqPeriodicTrigger, IrqStepOutcome,
+    PeriodicSchedule, PeriodicStats, PeriodicTask,
 };
 use std::panic::{catch_unwind, panic_any};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+
+static KERNEL_LOCK: Mutex<()> = Mutex::new(());
 
 struct TestService<const PERIOD: u32, const PRIORITY: u8>;
 
@@ -80,6 +84,9 @@ fn stack() -> &'static mut [u8] {
 
 #[test]
 fn static_start_and_periodic_loop_use_the_normal_scheduler() {
+    let _guard = KERNEL_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     static ZERO: TestService<0, 2> = TestService;
     static TOO_LONG: TestService<{ i32::MAX as u32 + 1 }, 2> = TestService;
     static BAD_PRIORITY: TestService<10, 0> = TestService;
@@ -280,5 +287,288 @@ fn static_start_and_periodic_loop_use_the_normal_scheduler() {
             max_elapsed_ticks: 5,
         })
     );
+    scheduler::test_reset_kernel();
+}
+
+#[test]
+fn irq_periodic_trigger_wake_coalescing_jitter_watermark_timeout_and_guards() {
+    let _guard = KERNEL_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    static TRIGGER: IrqPeriodicTrigger =
+        IrqPeriodicTrigger::new(IrqPeriodicTrigger::DEFAULT_NOTIFY_BITS);
+    static ZERO_MASK: IrqPeriodicTrigger = IrqPeriodicTrigger::new(0);
+    static LOW: TestService<100, 2> = TestService;
+    static CONTROL: TestService<5, 12> = TestService;
+    static PEER: TestService<10, 6> = TestService;
+
+    scheduler::test_reset_kernel();
+    TRIGGER.unbind();
+
+    // Pre-scheduler / unbound / zero-mask rejections.
+    assert_eq!(TRIGGER.bound_task(), None);
+    assert_eq!(
+        TRIGGER.trigger_from_isr(100),
+        Err(KernelError::InvalidHandle)
+    );
+    assert_eq!(
+        TRIGGER.bind_current_task(),
+        Err(KernelError::NotInTaskContext)
+    );
+    assert_eq!(
+        TRIGGER.wait_step(5, || 0, |_| panic!("pre-scheduler step must not run")),
+        Err(KernelError::NotInTaskContext)
+    );
+
+    kernel::set_external_tick_count(40);
+    let low = LOW.start(stack()).unwrap();
+    let control = CONTROL.start(stack()).unwrap();
+    let peer = PEER.start(stack()).unwrap();
+    assert_eq!(scheduler::test_start_simulated(), control);
+
+    // Reject zero notification mask, zero schedule timeout, ISR context,
+    // scheduler-suspended context, and unbound wait/trigger.
+    assert_eq!(
+        ZERO_MASK.bind_current_task(),
+        Err(KernelError::InvalidHandle)
+    );
+    assert_eq!(
+        ZERO_MASK.trigger_from_isr(1),
+        Err(KernelError::InvalidHandle)
+    );
+    assert_eq!(
+        ZERO_MASK.wait_step(5, || 0, |_| {}),
+        Err(KernelError::InvalidHandle)
+    );
+    assert!(matches!(
+        IrqPeriodicSchedule::new(&TRIGGER, 0),
+        Err(KernelError::Timeout)
+    ));
+    assert_eq!(
+        host_mock::with_interrupt(|| TRIGGER.bind_current_task()),
+        Err(KernelError::NotInTaskContext)
+    );
+    assert_eq!(
+        host_mock::with_interrupt(|| TRIGGER.wait_step(5, || 0, |_| {})),
+        Err(KernelError::NotInTaskContext)
+    );
+    kernel::suspend_scheduler();
+    assert_eq!(
+        TRIGGER.bind_current_task(),
+        Err(KernelError::NotInTaskContext)
+    );
+    kernel::resume_scheduler();
+    assert_eq!(
+        TRIGGER.wait_step(5, || 0, |_| panic!("unbound step must not run")),
+        Err(KernelError::InvalidHandle)
+    );
+    assert_eq!(
+        host_mock::with_interrupt(|| TRIGGER.trigger_from_isr(999)),
+        Err(KernelError::InvalidHandle)
+    );
+
+    // Pre-existing notification bit on `control` must be cleared by bind_current_task
+    // so the first wait_step blocks until a genuine hardware timer ISR arrives.
+    kernel::notification::notify(control, IrqPeriodicTrigger::DEFAULT_NOTIFY_BITS).unwrap();
+    let mut schedule = IrqPeriodicSchedule::new(&TRIGGER, 6).unwrap();
+    assert_eq!(schedule.owner(), control);
+    assert_eq!(TRIGGER.bound_task(), Some(control));
+    assert_eq!(stats(control), Some(PeriodicStats::default()));
+    assert_eq!(TRIGGER.stats(), IrqPeriodicStats::default());
+    assert_eq!(
+        TRIGGER.wait_step(0, || 0, |_| panic!("stale notify bit was not cleared")),
+        Err(KernelError::Timeout)
+    );
+
+    // 1. Sub-tick hardware timer ISR wakes the blocked control task directly
+    //    without advancing the 1 kHz SysTick, and wrap-safe cycle latency is recorded.
+    let cycles = Arc::new(AtomicU32::new(u32::MAX - 199));
+    let cycles_isr = cycles.clone();
+    host_mock::set_yield_hook(Some(Box::new(move || {
+        assert_eq!(
+            kernel::task_info(control).unwrap().state,
+            TaskState::Blocked {
+                wake_tick: Some(46)
+            }
+        );
+        scheduler::test_step_switch();
+        assert_eq!(kernel::current_task_id(), Some(peer));
+        // Unrelated raw task notification must not spoof a timer ISR release;
+        // peer also cannot hijack `TRIGGER.wait_step` or `schedule.run_step`.
+        assert_eq!(
+            TRIGGER.wait_step(1, || 0, |_| panic!("non-owner must be rejected")),
+            Err(KernelError::NotOwner)
+        );
+        host_mock::with_interrupt(|| {
+            assert!(TRIGGER.trigger_from_isr(u32::MAX - 199).unwrap());
+        });
+        // Sub-tick latency: 250 cycles elapsed across u32 wrap before task entry.
+        cycles_isr.store(50, Ordering::Relaxed);
+        scheduler::test_step_switch();
+        assert_eq!(kernel::current_task_id(), Some(control));
+    })));
+
+    let outcome1 = schedule
+        .run_step(
+            || cycles.load(Ordering::Relaxed),
+            |now| {
+                assert_eq!(now, 40); // Woken immediately with 0 SysTick ticks elapsed!
+                cycles.store(1_250, Ordering::Relaxed);
+            },
+        )
+        .unwrap();
+    host_mock::set_yield_hook(None);
+    assert_eq!(
+        outcome1,
+        IrqStepOutcome {
+            release_sequence: 1,
+            skipped_releases: 0,
+            isr_cycles: u32::MAX - 199,
+            release_latency_cycles: 250,
+            step_elapsed_cycles: 1_200,
+        }
+    );
+    assert_eq!(TRIGGER.max_release_latency_cycles(), 250);
+    assert_eq!(
+        stats(control),
+        Some(PeriodicStats {
+            completed_runs: 1,
+            skipped_releases: 0,
+            max_start_delay_ticks: 0,
+            max_elapsed_ticks: 0,
+        })
+    );
+
+    // 2. Multi-trigger overrun coalescing: 4 timer ISRs arrive before the next
+    //    step runs (with 2 ticks of dispatch delay). Exactly ONE step runs with
+    //    `skipped_releases == 3`, earliest ISR cycle timestamp preserved,
+    //    higher latency watermark (640 cycles) latched, and NO catch-up burst.
+    host_mock::with_interrupt(|| {
+        // Already running `control`, so notify_from_isr sets pending without preempting.
+        assert!(!TRIGGER.trigger_from_isr(10_000).unwrap());
+    });
+    advance(1);
+    host_mock::with_interrupt(|| {
+        assert!(!TRIGGER.trigger_from_isr(20_000).unwrap());
+        assert!(!TRIGGER.trigger_from_isr(30_000).unwrap());
+    });
+    advance(1);
+    host_mock::with_interrupt(|| {
+        assert!(!TRIGGER.trigger_from_isr(40_000).unwrap());
+    });
+    cycles.store(10_640, Ordering::Relaxed);
+
+    let outcome2 = schedule
+        .run_step(
+            || cycles.load(Ordering::Relaxed),
+            |now| {
+                assert_eq!(now, 42);
+                advance(3);
+                cycles.store(14_640, Ordering::Relaxed);
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        outcome2,
+        IrqStepOutcome {
+            release_sequence: 5,
+            skipped_releases: 3,
+            isr_cycles: 10_000,
+            release_latency_cycles: 640,
+            step_elapsed_cycles: 4_000,
+        }
+    );
+    // All 4 pending releases were coalesced; polling immediately must NOT run a catch-up step!
+    assert_eq!(
+        TRIGGER.wait_step(
+            0,
+            || cycles.load(Ordering::Relaxed),
+            |_| {
+                panic!("coalesced overrun must not trigger catch-up burst");
+            }
+        ),
+        Err(KernelError::Timeout)
+    );
+
+    // 3. Lower latency step (90 cycles) keeps the 640-cycle high-water mark intact.
+    host_mock::with_interrupt(|| {
+        assert!(!TRIGGER.trigger_from_isr(50_000).unwrap());
+    });
+    cycles.store(50_090, Ordering::Relaxed);
+    let outcome3 = schedule
+        .run_step(
+            || cycles.load(Ordering::Relaxed),
+            |now| {
+                assert_eq!(now, 45);
+                cycles.store(50_590, Ordering::Relaxed);
+            },
+        )
+        .unwrap();
+    assert_eq!(outcome3.release_latency_cycles, 90);
+    assert_eq!(outcome3.skipped_releases, 0);
+    assert_eq!(
+        schedule.stats(),
+        IrqPeriodicStats {
+            release_sequence: 6,
+            pending_releases: 0,
+            completed_runs: 3,
+            skipped_releases: 3,
+            max_release_latency_cycles: 640,
+        }
+    );
+    assert_eq!(
+        stats(control),
+        Some(PeriodicStats {
+            completed_runs: 3,
+            skipped_releases: 3,
+            max_start_delay_ticks: 2,
+            max_elapsed_ticks: 3,
+        })
+    );
+
+    // 4. Timeout detection when the hardware timer stops firing (even if a
+    //    spurious direct notification arrives without `trigger_from_isr`).
+    host_mock::set_yield_hook(Some(Box::new(move || {
+        scheduler::test_step_switch();
+        advance(2);
+        // Spurious raw notification without `trigger_from_isr` must not satisfy `wait_step`.
+        host_mock::with_interrupt(|| {
+            let _ = kernel::notification::notify_from_isr(
+                control,
+                IrqPeriodicTrigger::DEFAULT_NOTIFY_BITS,
+            );
+        });
+        scheduler::test_step_switch();
+        if kernel::current_task_id() != Some(control) {
+            advance(4);
+            scheduler::test_step_switch();
+        }
+    })));
+    let timed_out = schedule.run_step(
+        || cycles.load(Ordering::Relaxed),
+        |_| panic!("stopped hardware timer must time out without running step"),
+    );
+    host_mock::set_yield_hook(None);
+    assert_eq!(timed_out, Err(KernelError::Timeout));
+    assert_eq!(schedule.stats().completed_runs, 3);
+    assert_eq!(stats(control).unwrap().completed_runs, 3);
+
+    // 5. Retiring the bound task invalidates ISR triggers and prevents another
+    //    task from driving the retired task's IrqPeriodicSchedule.
+    kernel::suspend(peer).unwrap();
+    kernel::try_exit_current_task().unwrap();
+    assert_eq!(kernel::current_task_id(), Some(low));
+    assert_eq!(TRIGGER.bound_task(), None);
+    assert_eq!(stats(control), None);
+    assert_eq!(
+        host_mock::with_interrupt(|| TRIGGER.trigger_from_isr(70_000)),
+        Err(KernelError::InvalidHandle)
+    );
+    assert_eq!(
+        schedule.run_step(|| 0, |_| panic!("foreign task must not run schedule")),
+        Err(KernelError::NotInTaskContext)
+    );
+
+    TRIGGER.unbind();
     scheduler::test_reset_kernel();
 }

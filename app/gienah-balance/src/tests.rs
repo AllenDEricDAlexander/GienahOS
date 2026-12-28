@@ -2293,4 +2293,91 @@ mod direct_0327 {
         }
         assert_eq!(ov.ctrl.fault, Fault::Power);
     }
+
+    #[test]
+    fn smooth_pickup_freespin_standby_and_reengagement_torque_ramp() {
+        // (a) Unloaded high-speed wheel free-spin in the air triggers mode-5
+        // standby ([0, 0]), sets waiting_for_pickup(), and clears integrators.
+        let mut r = Rig::new();
+        r.ctrl = Controller::smooth_boot(true, true);
+        r.sample.battery_mv = 11_350;
+
+        // Cold boot has full proportional torque immediately (no startup attenuation).
+        let cold = step(&mut r, Some(packet(2.0, 0)), &[]);
+        let full_2deg = cold[0];
+        assert!(full_2deg >= 345);
+
+        // Simulate lifting the car at 4° with unloaded wheels spinning at 25 counts/5ms
+        // (200 counts per 40 ms window >= 160) while body fails to pitch back.
+        let mut entered_standby = false;
+        for i in 0..36 {
+            r.sample.encoders[0] = r.sample.encoders[0].wrapping_add(25);
+            r.sample.encoders[1] = r.sample.encoders[1].wrapping_sub(25);
+            let p = (i % 2 == 0).then(|| packet(4.0, 20));
+            let out = step(&mut r, p, &[]);
+            if r.ctrl.waiting_for_pickup() {
+                assert_eq!(out, [0, 0]);
+                entered_standby = true;
+                break;
+            }
+        }
+        assert!(entered_standby, "expected unloaded free-spin to enter pickup standby");
+        assert_eq!(r.ctrl.state, State::Fault);
+        assert_eq!(r.ctrl.fault, Fault::Fallen);
+        assert_eq!(r.ctrl.recovery_report().unwrap()[11], 5);
+
+        // While wheels are still coasting (> 2 counts/tick) or tilted > 8°, stay in standby.
+        for i in 0..10 {
+            r.sample.encoders[0] = r.sample.encoders[0].wrapping_add(5);
+            let p = (i % 2 == 0).then(|| packet(2.0, 0));
+            assert_eq!(step(&mut r, p, &[]), [0, 0]);
+            assert!(r.ctrl.waiting_for_pickup());
+        }
+
+        // (b) Put the car down quietly (|wheel| <= 2, |angle| <= 8°, |gyro_x| <= 500)
+        // for 30 consecutive ticks (150 ms) -> resumes with 20-tick 25%..100% torque ramp
+        // and cleared velocity/position integrators (no windup slam!).
+        for i in 0..29 {
+            let p = (i % 2 == 0).then(|| packet(2.0, 0));
+            assert_eq!(step(&mut r, p, &[]), [0, 0]);
+            assert!(r.ctrl.waiting_for_pickup());
+        }
+        let mut prev_duty = 0;
+        for tick in 0..20 {
+            let p = (tick % 2 == 0).then(|| packet(2.0, 0));
+            let out = step(&mut r, p, &[]);
+            assert!(r.ctrl.balancing());
+            assert_eq!(r.ctrl.fault, Fault::None);
+            assert_eq!(out[0], out[1]);
+            if tick == 0 {
+                // ~25% of full_2deg (cleared integrators, no instant 100% slam)
+                assert!(
+                    (out[0] - full_2deg / 4).abs() <= 3,
+                    "expected ~25% initial ramp duty, got {} vs full {}",
+                    out[0],
+                    full_2deg
+                );
+            } else if tick == 19 {
+                assert!((out[0] - full_2deg).abs() <= 2);
+            }
+            assert!(out[0] > prev_duty, "expected monotonic 20-tick ramp at tick {tick}");
+            prev_duty = out[0];
+        }
+        assert_eq!(r.ctrl.recovery_report().unwrap()[11], 4);
+
+        // (c) Stationary held tilts (4.5°, 7.0°, 31.46° with 0 wheel counts)
+        // must continue driving indefinitely without false-triggering pickup standby.
+        for (tilt, ticks) in [(4.5f32, 85usize), (7.0, 85), (31.46, 205)] {
+            let mut held = Rig::new();
+            held.ctrl = Controller::smooth_boot(true, true);
+            held.sample.battery_mv = 11_350;
+            for i in 0..ticks {
+                let p = (i % 2 == 0).then(|| packet(tilt, 0));
+                let out = step(&mut held, p, &[]);
+                assert!(out[0] > 700 && out[0] == out[1], "tilt {tilt} stopped at tick {i}");
+                assert!(held.ctrl.balancing());
+                assert!(!held.ctrl.waiting_for_pickup());
+            }
+        }
+    }
 }

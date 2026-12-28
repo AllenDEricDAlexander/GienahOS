@@ -1,5 +1,4 @@
-#[path = "../../boards/stm32-yb-bst01/src/dmp.rs"]
-mod dmp;
+use gienah_drivers::mpu6050_dmp as dmp;
 
 use gienah_hal::{HalError, I2cBus};
 use std::cell::RefCell;

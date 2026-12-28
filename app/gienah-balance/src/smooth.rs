@@ -75,6 +75,7 @@ pub struct SmoothLoop {
     pickup_standby: bool,
     was_inhibited: bool,
     ramp_ticks: u8,
+    prev_duties: [i16; 2],
 }
 
 impl SmoothLoop {
@@ -90,6 +91,7 @@ impl SmoothLoop {
     pub(crate) fn on_transient_pause(&mut self) {
         self.was_inhibited = true;
         self.ramp_ticks = 0;
+        self.prev_duties = [0; 2];
     }
 
     fn enter_inhibited(&mut self) -> SmoothOutput {
@@ -116,6 +118,7 @@ impl SmoothLoop {
         self.dir_ramped = 0.0;
         self.releasing_position = false;
         self.pickup_spin = 0;
+        self.prev_duties = [0; 2];
     }
 
     /// Execute one 5 ms (200 Hz) control step using pure DMP body-frame pose.
@@ -257,9 +260,20 @@ impl SmoothLoop {
             self.ramp_ticks -= 1;
         }
 
+        let mut duties = [right as i16, left as i16];
+        for i in 0..2 {
+            let mut duty = duties[i];
+            let prev = self.prev_duties[i];
+            if duty.abs() <= 1 || (duty.abs() <= 2 && prev != 0 && duty.signum() != prev.signum()) {
+                duty = 0;
+            }
+            self.prev_duties[i] = duty;
+            duties[i] = duty;
+        }
+
         SmoothOutput {
             // Connector order: M1 (right wheel), M2 (left wheel).
-            duties: [right as i16, left as i16],
+            duties,
             inhibited: false,
         }
     }

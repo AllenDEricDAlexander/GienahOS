@@ -2497,4 +2497,49 @@ mod direct_0327 {
             }
         }
     }
+
+    #[test]
+    fn smooth_zero_crossing_hysteresis_blocks_chatter_and_passes_real_leans() {
+        let mut r = Rig::new();
+        r.ctrl = Controller::smooth_boot(true, true);
+        r.sample.battery_mv = 11_350;
+
+        // ±1 permille alternating noise around 0° (0.008° * 165 = ±1.32 -> ±1)
+        // produces [0, 0] on every 200 Hz tick.
+        for k in 0..80 {
+            let angle = if k % 2 == 0 { 0.008 } else { -0.008 };
+            let out = step(&mut r, Some(packet(angle, 0)), &[]);
+            assert_eq!(out, [0, 0], "±1 permille chatter leaked at tick {k}");
+        }
+
+        // ±2 permille opposite-sign noise after nonzero drive clamps to [0, 0]
+        // instead of flipping H-bridge direction pins back-and-forth at 200 Hz.
+        let pos_two = step(&mut r, Some(packet(0.015, 0)), &[]); // ~+2.47 -> +2
+        assert_eq!(pos_two, [2, 2]);
+        let neg_two = step(&mut r, Some(packet(-0.015, 0)), &[]); // ~-2.47 -> clamped to 0!
+        assert_eq!(neg_two, [0, 0]);
+        let mut last_nonzero_sign = 0i16;
+        let mut sign_flips = 0usize;
+        for k in 0..100 {
+            let angle = if k % 2 == 0 { 0.015 } else { -0.015 };
+            let out = step(&mut r, Some(packet(angle, 0)), &[]);
+            assert_eq!(out[0], out[1]);
+            if out[0] != 0 {
+                let s = out[0].signum();
+                if last_nonzero_sign != 0 && s != last_nonzero_sign {
+                    sign_flips += 1;
+                }
+                last_nonzero_sign = s;
+            }
+        }
+        assert_eq!(sign_flips, 0, "±2 permille noise must never flip wheel sign at 200 Hz");
+
+        // Genuine leans (>= 0.05° -> >= 8 permille) pass cleanly in both directions,
+        // and returning to 0° / 0 gyro reaches exact [0, 0].
+        let fwd = step(&mut r, Some(packet(0.05, 0)), &[]);
+        assert!(fwd[0] >= 8 && fwd[0] == fwd[1]);
+        let rev = step(&mut r, Some(packet(-0.05, 0)), &[]);
+        assert!(rev[0] <= -8 && rev[0] == rev[1]);
+        assert_eq!(step(&mut r, Some(packet(0.0, 0)), &[]), [0, 0]);
+    }
 }

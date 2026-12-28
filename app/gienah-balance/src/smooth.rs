@@ -66,11 +66,18 @@ pub struct SmoothLoop {
     win_buf: [[i16; 2]; 8],
     win_r: i32,
     win_l: i32,
-    act_r: f32,
-    act_l: f32,
+    fwd_r: f32,
+    fwd_l: f32,
+    rev_r: f32,
+    rev_l: f32,
     degraded_wheel: Option<u8>,
     filtered: f32,
     position: f32,
+    cg_trim: f32,
+    avg_common: f32,
+    avg_speed: f32,
+    quiet_ticks: u8,
+    sprint_cooldown: u16,
     speed_ramped: f32,
     dir_ramped: f32,
     releasing_position: bool,
@@ -83,6 +90,16 @@ pub struct SmoothLoop {
 }
 
 impl SmoothLoop {
+    #[cfg(test)]
+    pub(crate) fn degraded_wheel(&self) -> Option<u8> {
+        self.degraded_wheel
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cg_trim(&self) -> f32 {
+        self.cg_trim
+    }
+
     pub fn hold_here(&mut self, _vp: f32) {
         self.releasing_position = true;
         self.speed_ramped = 0.0;
@@ -111,10 +128,16 @@ impl SmoothLoop {
         self.win_buf = [[0; 2]; 8];
         self.win_r = 0;
         self.win_l = 0;
-        self.act_r = 0.0;
-        self.act_l = 0.0;
+        self.fwd_r = 0.0;
+        self.fwd_l = 0.0;
+        self.rev_r = 0.0;
+        self.rev_l = 0.0;
         self.filtered = 0.0;
         self.position = 0.0;
+        self.avg_common = 0.0;
+        self.avg_speed = 0.0;
+        self.quiet_ticks = 0;
+        self.sprint_cooldown = 0;
         self.speed_ramped = 0.0;
         self.dir_ramped = 0.0;
         self.releasing_position = false;
@@ -133,11 +156,12 @@ impl SmoothLoop {
         gains: Gains,
         battery_mv: u16,
     ) -> SmoothOutput {
-        let angle = pose.roll - gains.zero;
-        if !pose.valid() || pose.pitch.abs() > 10.0 || angle.abs() > 50.0 {
+        let raw_angle = pose.roll - gains.zero;
+        if !pose.valid() || pose.pitch.abs() > 10.0 || raw_angle.abs() > 50.0 {
             self.pickup_settle = 0;
             return self.enter_inhibited();
         }
+        let mut angle = raw_angle - self.cg_trim;
 
         if self.pickup_standby {
             let quiet_wheels = wheel_forward[0].abs() <= 2 && wheel_forward[1].abs() <= 2;
@@ -197,16 +221,35 @@ impl SmoothLoop {
         self.speed_ramped = slew(self.speed_ramped, cmd.speed, MAX_SPEED_STEP);
         self.dir_ramped = slew(self.dir_ramped, cmd.direction, MAX_DIR_STEP);
 
-        self.act_r = self.act_r * 0.96 + f32::from(wheel_forward[0].abs());
-        self.act_l = self.act_l * 0.96 + f32::from(wheel_forward[1].abs());
+        // Track forward and reverse Hall pulse envelopes separately so a wheel
+        // that drops forward edges (+5/+84) while retaining reverse edges
+        // (-72/-88) stays latched across reverse swings instead of rectifying
+        // back-and-forth balance micro-oscillations into continuous one-way drift.
+        if wheel_forward[0] > 0 || wheel_forward[1] > 0 {
+            self.fwd_r = self.fwd_r * 0.96 + f32::from(wheel_forward[0].max(0));
+            self.fwd_l = self.fwd_l * 0.96 + f32::from(wheel_forward[1].max(0));
+        }
+        if wheel_forward[0] < 0 || wheel_forward[1] < 0 {
+            let neg_r = (-i32::from(wheel_forward[0])).max(0) as u16;
+            let neg_l = (-i32::from(wheel_forward[1])).max(0) as u16;
+            self.rev_r = self.rev_r * 0.96 + f32::from(neg_r);
+            self.rev_l = self.rev_l * 0.96 + f32::from(neg_l);
+        }
         if self.dir_ramped.abs() < 1.0 {
-            if self.act_l >= 18.0 && self.act_r < self.act_l * 0.78 {
+            let r_drop = (self.fwd_l >= 18.0 && self.fwd_r < self.fwd_l * 0.72)
+                || (self.rev_l >= 18.0 && self.rev_r < self.rev_l * 0.72);
+            let l_drop = (self.fwd_r >= 18.0 && self.fwd_l < self.fwd_r * 0.72)
+                || (self.rev_r >= 18.0 && self.rev_l < self.rev_r * 0.72);
+            if r_drop && !l_drop {
                 self.degraded_wheel = Some(0);
-            } else if self.act_r >= 18.0 && self.act_l < self.act_r * 0.78 {
+            } else if l_drop && !r_drop {
                 self.degraded_wheel = Some(1);
-            } else if self.act_l >= 25.0
-                && self.act_r >= 25.0
-                && self.act_r.min(self.act_l) >= self.act_r.max(self.act_l) * 0.88
+            } else if self.fwd_l >= 25.0
+                && self.fwd_r >= 25.0
+                && self.rev_l >= 25.0
+                && self.rev_r >= 25.0
+                && self.fwd_r.min(self.fwd_l) >= self.fwd_r.max(self.fwd_l) * 0.88
+                && self.rev_r.min(self.rev_l) >= self.rev_r.max(self.rev_l) * 0.88
             {
                 self.degraded_wheel = None;
             }
@@ -235,9 +278,48 @@ impl SmoothLoop {
             POSITION_LIMIT,
         );
 
-        let angle_out = angle * gains.kp + f32::from(pose.gyro_x) * gains.kd;
+        if angle.abs() > 9.0 || self.filtered.abs() > 160.0 {
+            self.sprint_cooldown = 600;
+        } else if self.sprint_cooldown > 0 {
+            self.sprint_cooldown -= 1;
+        }
+
+        let mut angle_out = angle * gains.kp + f32::from(pose.gyro_x) * gains.kd;
         let speed_used = self.filtered * gains.vp + self.position * gains.vi;
         let mut common = angle_out + speed_used;
+        self.avg_common = self.avg_common * 0.90 + common * 0.10;
+        self.avg_speed = self.avg_speed * 0.90 + self.filtered * 0.10;
+
+        // Learn static chassis/battery center-of-gravity lean only during free
+        // uncommanded hover (low net motor torque => no external hand hold,
+        // displaced from origin with opposite-sign angle vs position), allowing
+        // position*Vi to bring the vehicle back to its starting spot without
+        // winding position into POSITION_LIMIT saturation.
+        let free_hover = self.sprint_cooldown == 0
+            && cmd.speed == 0.0
+            && cmd.sonar == 0.0
+            && self.speed_ramped.abs() < 0.5
+            && self.dir_ramped.abs() < 1.0
+            && !self.releasing_position
+            && raw_angle.abs() <= 8.0
+            && self.avg_speed.abs() <= 32.0
+            && self.avg_common.abs() <= 130.0
+            && self.position.abs() >= 240.0
+            && angle * self.position < 0.0;
+        if free_hover {
+            if self.quiet_ticks < 40 {
+                self.quiet_ticks += 1;
+            }
+            if self.quiet_ticks >= 10 {
+                let step_deg = clamp_sym(angle * 0.006, 0.006);
+                self.cg_trim = clamp_sym(self.cg_trim + step_deg, 6.5);
+                angle = raw_angle - self.cg_trim;
+                angle_out = angle * gains.kp + f32::from(pose.gyro_x) * gains.kd;
+                common = angle_out + speed_used;
+            }
+        } else if self.quiet_ticks > 0 {
+            self.quiet_ticks -= 1;
+        }
         if battery_mv >= 6500 {
             let raw_scale = NOMINAL_BATTERY_MV / f32::from(battery_mv);
             let v_scale = if raw_scale < 0.90 {

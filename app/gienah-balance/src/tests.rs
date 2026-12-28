@@ -2602,4 +2602,152 @@ mod direct_0327 {
         assert!(rev[0] <= -8 && rev[0] == rev[1]);
         assert_eq!(step(&mut r, Some(packet(0.0, 0)), &[]), [0, 0]);
     }
+
+    #[test]
+    fn smooth_directional_encoder_latch_survives_healthy_reverse_swings_and_learns_cg_trim() {
+        use crate::smooth::SmoothLoop;
+
+        let gains = Gains {
+            kp: 191.3,
+            kd: 0.185,
+            vp: 5.80,
+            vi: 0.095,
+            zero: 0.0,
+        };
+        let mut loop_state = SmoothLoop::default();
+
+        // Reproduce real YB-BST01 Flight black-box asymmetry:
+        // M1 (right) drops ~85% of forward pulses (+1 vs +10 per 5 ms),
+        // but retains ~90% of reverse pulses (-9 vs -10 per 5 ms).
+        for cycle in 0..12 {
+            for _ in 0..10 {
+                let out = loop_state.step(
+                    Pose {
+                        roll: 0.0,
+                        pitch: 0.0,
+                        gyro_x: 0,
+                    },
+                    [1, 10],
+                    Motion::default(),
+                    gains,
+                    11_350,
+                );
+                assert!(!out.inhibited);
+            }
+            assert_eq!(
+                loop_state.degraded_wheel(),
+                Some(0),
+                "forward M1 dropout must latch wheel 0 on cycle {cycle}"
+            );
+            // Reverse half-cycle with healthy M1 (-9 vs -10) MUST NOT unlatch wheel 0!
+            for _ in 0..10 {
+                let out = loop_state.step(
+                    Pose {
+                        roll: 0.0,
+                        pitch: 0.0,
+                        gyro_x: 0,
+                    },
+                    [-9, -10],
+                    Motion::default(),
+                    gains,
+                    11_350,
+                );
+                assert!(!out.inhibited);
+                assert_eq!(
+                    loop_state.degraded_wheel(),
+                    Some(0),
+                    "reverse swing unlatched degraded_wheel on cycle {cycle}"
+                );
+            }
+        }
+        // Only when BOTH forward and reverse pulses are symmetric (>= 88%) does it clear.
+        for _ in 0..64 {
+            loop_state.step(
+                Pose {
+                    roll: 0.0,
+                    pitch: 0.0,
+                    gyro_x: 0,
+                },
+                [10, 10],
+                Motion::default(),
+                gains,
+                11_350,
+            );
+            loop_state.step(
+                Pose {
+                    roll: 0.0,
+                    pitch: 0.0,
+                    gyro_x: 0,
+                },
+                [-10, -10],
+                Motion::default(),
+                gains,
+                11_350,
+            );
+        }
+        assert_eq!(loop_state.degraded_wheel(), None);
+
+        // Free-hover CG auto-trim: when the vehicle steps backward (position < 0)
+        // to balance a +2.5° center-of-gravity offset at near-zero motor torque,
+        // cg_trim converges toward +2.5° while hand-held tilt (position == 0) stays 0.0°.
+        let mut held = SmoothLoop::default();
+        for _ in 0..200 {
+            held.step(
+                Pose {
+                    roll: 2.5,
+                    pitch: 0.0,
+                    gyro_x: 0,
+                },
+                [0, 0],
+                Motion::default(),
+                gains,
+                11_350,
+            );
+        }
+        assert_eq!(held.cg_trim(), 0.0, "hand-held stationary tilt must not trim");
+
+        let mut hover = SmoothLoop::default();
+        // True planar inverted pendulum with CG equilibrium at +2.5°:
+        //   x'' = u,  theta'' = (g / L) * (theta - 2.5°) - (x'' / L),  dt = 0.005 s.
+        let mut x_m: f32 = 0.0;
+        let mut v_mps: f32 = 0.0;
+        let mut theta_deg: f32 = 2.0;
+        let mut omega_dps: f32 = 0.0;
+        let mut prev_counts: i32 = 0;
+        let mut max_excursion_m: f32 = 0.0;
+        for _ in 0..3000 {
+            let counts = (x_m * 6180.0) as i32;
+            let delta = (counts - prev_counts).clamp(-80, 80) as i16;
+            prev_counts = counts;
+            let out = hover.step(
+                Pose {
+                    roll: theta_deg,
+                    pitch: 0.0,
+                    gyro_x: (omega_dps * 16.4) as i16,
+                },
+                [delta, delta],
+                Motion::default(),
+                gains,
+                11_350,
+            );
+            let u = f32::from(out.duties[0]) / 1000.0;
+            let acc_mps2 = (u * 1.15 - v_mps) * 8.0;
+            let alpha_dps2 = (theta_deg - 2.5) * (9.81 / 0.08) - acc_mps2 * (57.2958 / 0.08);
+            let dt = 0.005;
+            v_mps += acc_mps2 * dt;
+            x_m += v_mps * dt;
+            omega_dps += alpha_dps2 * dt;
+            theta_deg += omega_dps * dt;
+            max_excursion_m = max_excursion_m.max(x_m.abs());
+        }
+        assert!(
+            hover.cg_trim() > 2.1 && hover.cg_trim() <= 2.9,
+            "expected free-hover cg_trim to converge toward +2.5°, got {}",
+            hover.cg_trim()
+        );
+        assert!(
+            max_excursion_m > 0.10 && x_m.abs() < 0.05,
+            "expected car to step out ({max_excursion_m:.3} m) and return to origin ({x_m:.3} m)"
+        );
+    }
 }

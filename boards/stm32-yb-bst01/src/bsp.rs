@@ -384,10 +384,10 @@ fn imu_task(arg: *mut ()) {
     // statically allocated I2C master and DMP stream after scheduler start.
     let sensor = unsafe { &mut *arg.cast::<Sensor>() };
     // Sensor::start published a fresh 100 Hz packet right before scheduler
-    // startup. Reading a 32-byte FIFO packet over 400 kHz software I2C takes
-    // ~0.72 ms, so rest the bus for 8 ms (waking ~1.2 ms before the next
-    // 10 ms packet) and poll across the arrival window with ~100 µs spacing
-    // so every packet is published before the next 5 ms control_task release.
+    // startup. Sleep 8 ms between 10 ms packets, allow at most 4 short
+    // sub-tick polls (~0.65 ms) across the nominal arrival edge, and yield
+    // via delay_ticks(1) whenever MPU6050 clock drift shifts the FIFO phase
+    // so Priority-0 Idle always runs every millisecond to feed the IWDG.
     let mut window_polls: u8 = 0;
     delay_ticks(2);
     loop {
@@ -401,7 +401,7 @@ fn imu_task(arg: *mut ()) {
                 continue;
             }
             SamplePoll::Recovered => {
-                window_polls = 20;
+                window_polls = 4;
                 delay_ticks(2);
                 continue;
             }
@@ -414,7 +414,7 @@ fn imu_task(arg: *mut ()) {
             }
         }
         window_polls = window_polls.saturating_add(1);
-        if window_polls <= 40 {
+        if window_polls <= 4 {
             let wait_start = DWT::cycle_count();
             while DWT::cycle_count().wrapping_sub(wait_start) < 3_600 {}
         } else {

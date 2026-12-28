@@ -6,7 +6,7 @@ use gienah_balance::stock::DmpPacket;
 #[allow(dead_code)]
 pub const TIMEOUT_MS: u32 = 40;
 #[allow(dead_code)]
-pub const HARDWARE_TIMEOUT_MS: u32 = 25;
+pub const HARDWARE_TIMEOUT_MS: u32 = 35;
 
 pub(crate) struct ImuFeed {
     pending: Option<DmpPacket>,

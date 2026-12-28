@@ -23,7 +23,6 @@ const PICKUP_SPIN_COUNTS: i32 = 160;
 const PICKUP_CONFIRM_TICKS: u8 = 24;
 const PICKUP_SETTLE_TICKS: u8 = 30;
 const REENGAGE_RAMP_TICKS: u8 = 20;
-const DROPOUT_CONFIRM_TICKS: u8 = 16;
 const MAX_DIR_STEP: f32 = 25.0;
 const MAX_SPEED_STEP: f32 = 60.0;
 
@@ -64,7 +63,9 @@ pub struct SmoothLoop {
     win_r: i32,
     win_l: i32,
     ticks_seen: u8,
-    dropout_confirm: u8,
+    prev_wheel: [i16; 2],
+    act_r: f32,
+    act_l: f32,
     filtered: f32,
     position: f32,
     speed_ramped: f32,
@@ -85,12 +86,10 @@ impl SmoothLoop {
     }
 
     pub(crate) fn on_imu_dropout(&mut self) {
-        let _ = self.enter_inhibited();
+        self.prev_duties = [0; 2];
     }
 
     pub(crate) fn on_transient_pause(&mut self) {
-        self.was_inhibited = true;
-        self.ramp_ticks = 0;
         self.prev_duties = [0; 2];
     }
 
@@ -111,7 +110,9 @@ impl SmoothLoop {
         self.win_r = 0;
         self.win_l = 0;
         self.ticks_seen = 0;
-        self.dropout_confirm = 0;
+        self.prev_wheel = [0; 2];
+        self.act_r = 0.0;
+        self.act_l = 0.0;
         self.filtered = 0.0;
         self.position = 0.0;
         self.speed_ramped = 0.0;
@@ -197,16 +198,26 @@ impl SmoothLoop {
         self.speed_ramped = slew(self.speed_ramped, cmd.speed, MAX_SPEED_STEP);
         self.dir_ramped = slew(self.dir_ramped, cmd.direction, MAX_DIR_STEP);
 
-        let min_abs = self.win_r.abs().min(self.win_l.abs());
-        let same_sign =
-            (self.win_r >= 0 && self.win_l >= 0) || (self.win_r <= 0 && self.win_l <= 0);
-        if self.dir_ramped.abs() < 1.0 && same_sign && max_abs >= 8 && min_abs * 3 < max_abs {
-            self.dropout_confirm = self.dropout_confirm.saturating_add(1);
-        } else {
-            self.dropout_confirm = 0;
+        let pair_r = (i32::from(wheel_forward[0]) + i32::from(self.prev_wheel[0])).abs() as f32;
+        let pair_l = (i32::from(wheel_forward[1]) + i32::from(self.prev_wheel[1])).abs() as f32;
+        self.prev_wheel = wheel_forward;
+        if self.dir_ramped.abs() < 1.0 {
+            self.act_r = self.act_r * 0.96 + pair_r;
+            self.act_l = self.act_l * 0.96 + pair_l;
         }
-        let sum = if self.dropout_confirm >= DROPOUT_CONFIRM_TICKS {
-            2 * dominant_win
+        // Track per-wheel quadrature health via leaky 2-tick pair activity so a
+        // degraded Hall channel (e.g. -1..0 chatter forward, 75% counts reverse)
+        // stays locked to 2 * healthy_wheel across full oscillation cycles
+        // (including zero-crossings), eliminating rectified position drift while
+        // preserving <=2-count gear backlash and healthy dual-wheel twists.
+        let sum = if self.dir_ramped.abs() < 1.0 {
+            if self.act_l >= 18.0 && self.act_r < self.act_l * 0.82 {
+                2 * self.win_l
+            } else if self.act_r >= 18.0 && self.act_l < self.act_r * 0.82 {
+                2 * self.win_r
+            } else {
+                self.win_r + self.win_l
+            }
         } else {
             self.win_r + self.win_l
         };

@@ -2144,8 +2144,9 @@ mod direct_0327 {
             );
         }
 
-        // Sustained >= 8 count single-encoder forward dropout achieves 1:1 symmetry
-        // with dual-encoder reverse motion once confirmed across 16 ticks.
+        // Sustained single-encoder forward dropout AND real-car defective Hall B
+        // (negative -1 chatter forward, 75% efficiency reverse) achieve 1:1 symmetry
+        // immediately without rectifying zero-mean balance oscillations into forward run-away.
         let mut fwd_dropout = SmoothLoop::default();
         let mut rev_both = SmoothLoop::default();
         for _ in 0..120 {
@@ -2155,10 +2156,31 @@ mod direct_0327 {
         let f = fwd_dropout.step(Pose::default(), [0, 4], Motion::default(), gains, 11_350);
         let b = rev_both.step(Pose::default(), [-4, -4], Motion::default(), gains, 11_350);
         assert!(
-            (f.duties[0] + b.duties[0]).abs() <= 6,
+            (f.duties[0] + b.duties[0]).abs() <= 2,
             "expected 1:1 forward/reverse symmetry, got {} vs {}",
             f.duties[0],
             b.duties[0]
+        );
+
+        let mut asym_osc = SmoothLoop::default();
+        let mut sym_osc = SmoothLoop::default();
+        for cycle in 0..40 {
+            // Forward half-cycle (8 ticks): right encoder chatters -1..0, left reads +4.
+            // Reverse half-cycle (8 ticks): right encoder reads -3 (75%), left reads -4.
+            let asym_counts = if cycle % 2 == 0 { [-1, 4] } else { [-3, -4] };
+            let sym_counts = if cycle % 2 == 0 { [4, 4] } else { [-4, -4] };
+            for _ in 0..8 {
+                asym_osc.step(Pose::default(), asym_counts, Motion::default(), gains, 11_350);
+                sym_osc.step(Pose::default(), sym_counts, Motion::default(), gains, 11_350);
+            }
+        }
+        let asym_now = asym_osc.step(Pose::default(), [0, 0], Motion::default(), gains, 11_350);
+        let sym_now = sym_osc.step(Pose::default(), [0, 0], Motion::default(), gains, 11_350);
+        assert!(
+            (asym_now.duties[0] - sym_now.duties[0]).abs() <= 3,
+            "asymmetric Hall-B oscillation must track ideal symmetric encoders without rectified windup, got {:?} vs {:?}",
+            asym_now.duties,
+            sym_now.duties
         );
     }
 
@@ -2272,7 +2294,8 @@ mod direct_0327 {
         let mut r = Rig::new();
         r.ctrl = Controller::smooth_boot(true, true);
         r.sample.battery_mv = 11_350;
-        assert!(step(&mut r, Some(packet(1.0, 0)), &[])[0] > 0);
+        let full_1deg = step(&mut r, Some(packet(1.0, 0)), &[])[0];
+        assert!(full_1deg > 0);
         r.sample.timing_ok = false;
         assert_eq!(step(&mut r, None, &[]), [0, 0]);
         assert!(!r.ctrl.balancing());
@@ -2281,7 +2304,8 @@ mod direct_0327 {
         assert_eq!(r.ctrl.fault, Fault::None);
         r.sample.timing_ok = true;
         let resumed = step(&mut r, None, &[]);
-        assert!(resumed[0] > 0 && resumed[0] == resumed[1]);
+        // Transient pause must resume at 100% upright authority (not 25% re-engage throttle!).
+        assert_eq!(resumed, [full_1deg, full_1deg]);
         assert!(r.ctrl.balancing());
 
         // Now 3 consecutive timing faults must latch Fault::Timing.
@@ -2317,14 +2341,15 @@ mod direct_0327 {
         assert!(recovered[0] > 0 && recovered[0] == recovered[1]);
         assert!(r.ctrl.balancing());
 
-        // Stale DMP stream beyond SMOOTH_DMP_TIMEOUT_MS (20 ms) pauses at 20 ms
-        // and permanently latches Fault::Imu after 8 consecutive invalid ticks (40 ms).
+        // Stale DMP stream rides through 1–2 delayed packets up to SMOOTH_DMP_TIMEOUT_MS
+        // (35 ms = 7 ticks: ages 0..=30 ms), pauses at 35 ms, and permanently latches
+        // Fault::Imu after 8 consecutive invalid ticks (40 ms).
         let mut stale = Rig::new();
         stale.ctrl = Controller::smooth_boot(true, true);
         stale.sample.battery_mv = 11_350;
         assert!(step(&mut stale, Some(packet(1.0, 0)), &[])[0] > 0); // age 0
-        for _ in 0..3 {
-            assert!(step(&mut stale, None, &[])[0] > 0); // ages 5, 10, 15 (< 20 ms)
+        for _ in 0..6 {
+            assert!(step(&mut stale, None, &[])[0] > 0); // ages 5, 10, 15, 20, 25, 30 (< 35 ms)
         }
         for i in 0..8 {
             assert_eq!(step(&mut stale, None, &[]), [0, 0]);

@@ -13,10 +13,11 @@ use super::{
 /// recoveries while still cutting motor drive promptly on genuine sensor loss.
 pub const DMP_TIMEOUT_MS: u32 = 40;
 
-/// Tighter DMP packet freshness timeout for 200 Hz `SmoothLoop` control.
-/// Beyond 20 ms without a fresh packet, output drops to `[0, 0]` in transient
-/// IMU hold and latches `Fault::Imu` after 8 consecutive invalid ticks (40 ms).
-pub const SMOOTH_DMP_TIMEOUT_MS: u32 = 20;
+/// DMP packet freshness timeout for 200 Hz `SmoothLoop` control.
+/// Rides through 1–2 delayed or recovered 100 Hz packets (up to 30 ms age)
+/// holding the previous valid pose at full torque, drops output to `[0, 0]`
+/// at 35 ms, and latches `Fault::Imu` after 8 consecutive invalid ticks (40 ms).
+pub const SMOOTH_DMP_TIMEOUT_MS: u32 = 35;
 
 #[derive(Default)]
 pub(super) struct Direct {

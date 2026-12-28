@@ -71,10 +71,10 @@ fn an_unconsumed_stale_or_corrupt_packet_cannot_power_a_boot() {
 }
 
 #[test]
-fn recoverable_stream_expires_at_25ms_and_recovers_on_subsequent_publish() {
+fn recoverable_stream_expires_at_35ms_and_recovers_on_subsequent_publish() {
     const HZ: u32 = 72_000;
     const LIMIT: u32 = imu_feed::HARDWARE_TIMEOUT_MS;
-    assert_eq!(LIMIT, 25);
+    assert_eq!(LIMIT, 35);
 
     for (dt, cycles) in [(LIMIT, 0), (0, LIMIT * HZ), (LIMIT, LIMIT * HZ)] {
         let mut stream = ImuFeed::new_recoverable(LIMIT);
@@ -89,7 +89,7 @@ fn recoverable_stream_expires_at_25ms_and_recovers_on_subsequent_publish() {
         let (p, live) = stream.take(t.wrapping_add(dt / 2), c.wrapping_add(cycles / 2), HZ);
         assert_eq!(p.unwrap().gyro[0], 11);
         assert!(live);
-        assert_eq!(stream.last_age_ms(), 12);
+        assert_eq!(stream.last_age_ms(), 17);
 
         // Healthy refresh before timeout must not count as a recovery.
         let t_mid = t.wrapping_add(10);
@@ -105,15 +105,15 @@ fn recoverable_stream_expires_at_25ms_and_recovers_on_subsequent_publish() {
                 )
                 .1
         );
-        assert_eq!(stream.last_age_ms(), 24);
+        assert_eq!(stream.last_age_ms(), 34);
         assert_eq!(stream.stale_count(), 0);
 
-        // Reaching >= 25 ms marks the stream stale without permanently failing it.
+        // Reaching >= 35 ms marks the stream stale without permanently failing it.
         let (p, live) = stream.take(t_mid.wrapping_add(dt), c_mid.wrapping_add(cycles), HZ);
         assert!(p.is_none() && !live);
         assert_eq!(stream.stale_count(), 1);
         assert_eq!(stream.recoveries(), 0);
-        assert_eq!(stream.last_age_ms(), 25);
+        assert_eq!(stream.last_age_ms(), 35);
 
         // Remains offline across further polls and clock wrap until a fresh publish arrives.
         assert!(!stream.take(t_mid, c_mid, HZ).1);
@@ -157,15 +157,15 @@ fn explicit_fail_permanently_blocks_recovery_in_recoverable_mode() {
         let mut stream = ImuFeed::new_recoverable(imu_feed::HARDWARE_TIMEOUT_MS);
         stream.publish(10, 10, frame(15));
         if stale_first {
-            let (p, live) = stream.take(35, 35, 1);
+            let (p, live) = stream.take(45, 45, 1);
             assert!(p.is_none() && !live);
             assert_eq!(stream.stale_count(), 1);
         }
         stream.fail();
-        assert!(matches!(stream.take(36, 36, 1), (None, false)));
+        assert!(matches!(stream.take(46, 46, 1), (None, false)));
 
-        stream.publish(40, 40, frame(50));
+        stream.publish(50, 50, frame(50));
         assert_eq!(stream.recoveries(), 0);
-        assert!(matches!(stream.take(41, 41, 1), (None, false)));
+        assert!(matches!(stream.take(51, 51, 1), (None, false)));
     }
 }

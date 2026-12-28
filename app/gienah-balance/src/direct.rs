@@ -188,7 +188,7 @@ impl Controller {
     }
 
     /// Upgraded anti-jitter 200 Hz balance controller used on the physical
-    /// YB-BST01 vehicle (`Kp=165.0`, `Kd=0.215`, `Vp=6.20`, `Vi=0.085`).
+    /// YB-BST01 vehicle (`Kp=191.3`, `Kd=0.210`, `Vp=7.00`, `Vi=0.100`).
     pub fn smooth_boot(bias_written: bool, power_on: bool) -> Self {
         Self::boot_with(
             bias_written,

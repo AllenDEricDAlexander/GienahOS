@@ -2086,7 +2086,7 @@ mod direct_0327 {
     fn smooth_loop_dmp_synchronized_stiffness_and_voltage_norm() {
         let mut r = Rig::new();
         r.ctrl = Controller::smooth_boot(true, true);
-        assert_eq!(r.ctrl.effective_gains(), [1650, 215, 620, 85, 0]);
+        assert_eq!(r.ctrl.effective_gains(), [1913, 210, 700, 100, 0]);
 
         // Exact zero and linear near upright rest (no deadzone gain spike).
         r.sample.battery_mv = 11_350;
@@ -2096,7 +2096,7 @@ mod direct_0327 {
         // Pure DMP gyro_x provides immediate negative damping with zero lag.
         r.sample.now_ms += 5;
         let damp = r.ctrl.step_dmp(r.sample, Some(packet(0.0, -656)), &[]);
-        assert_eq!(damp.motors, [-141, -141]);
+        assert_eq!(damp.motors, [-137, -137]);
 
         // Full-charge 12.5 V scales PWM down relative to 10.4 V for consistent torque.
         let mut high_v = Controller::smooth_boot(true, true);
@@ -2114,10 +2114,10 @@ mod direct_0327 {
     fn smooth_loop_interpolates_speed_and_compensates_single_encoder_dropout() {
         use crate::smooth::SmoothLoop;
         let gains = Gains {
-            kp: 165.0,
-            kd: 0.215,
-            vp: 6.2,
-            vi: 0.085,
+            kp: 191.3,
+            kd: 0.210,
+            vp: 7.0,
+            vi: 0.100,
             zero: 0.0,
         };
 
@@ -2188,10 +2188,10 @@ mod direct_0327 {
     fn smooth_bumpless_decay_slew_rate_and_uart_noise_tolerance() {
         use crate::smooth::SmoothLoop;
         let gains = Gains {
-            kp: 165.0,
-            kd: 0.215,
-            vp: 6.2,
-            vi: 0.085,
+            kp: 191.3,
+            kd: 0.210,
+            vp: 7.0,
+            vi: 0.100,
             zero: 0.0,
         };
 

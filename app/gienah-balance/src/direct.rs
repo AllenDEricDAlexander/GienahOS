@@ -34,6 +34,8 @@ pub(super) struct Direct {
     v_init: bool,
     v_fast_mv: u16,
     v_norm_mv: u16,
+    load_sag_mv: u16,
+    last_peak_pwm: u16,
     bad_timing: u8,
     bad_imu: u8,
     bad_vdrop: u8,
@@ -137,6 +139,8 @@ impl Direct {
         self.bad_vdrop = 0;
         self.bad_ov = 0;
         self.vdrop_pause = false;
+        self.load_sag_mv = 0;
+        self.last_peak_pwm = 0;
     }
 }
 
@@ -187,8 +191,8 @@ impl Controller {
         Self::boot_with(bias_written, power_on, None, None)
     }
 
-    /// 200 Hz inner PD + chassis-tilt-decoupled outer PI balance controller
-    /// used on the physical YB-BST01 vehicle (`Kp=191.3`, `Kd=0.185`, `Vp=7.00`, `Vi=0.100`).
+    /// 200 Hz inner PD + anti-drift outer PI balance controller used on the
+    /// physical YB-BST01 vehicle (`Kp=191.3`, `Kd=0.185`, `Vp=5.80`, `Vi=0.095`).
     pub fn smooth_boot(bias_written: bool, power_on: bool) -> Self {
         Self::boot_with(
             bias_written,
@@ -278,16 +282,31 @@ impl Controller {
         let (previous, dt) = self.begin_tick(&sample);
         let valid = self.update_direct(&sample, pose);
 
-        let (v_init, v_fast_mv, v_norm_mv, supply_ready) = if let Some(d) = self.direct.as_mut() {
-            if !valid {
-                d.last = None;
-            }
-            d.update_voltage(sample.battery_mv);
-            let ready = d.v_init && d.v_fast_mv >= 10200 && d.v_fast_mv <= 13350;
-            (d.v_init, d.v_fast_mv, d.v_norm_mv, ready)
-        } else {
-            (false, 0, 0, false)
-        };
+        let (v_init, v_comp_mv, v_norm_mv, high_load, supply_ready) =
+            if let Some(d) = self.direct.as_mut() {
+                if !valid {
+                    d.last = None;
+                }
+                d.update_voltage(sample.battery_mv);
+                // Estimate motor I*R terminal voltage sag across the 3S 18650
+                // holder/BMS/switch during high-duty catches and plug-braking
+                // reversals (±1000‰ draws 3-5 A and sags a 11.1 V pack below
+                // 8.5-9.8 V for 150+ ms, which previously false-tripped
+                // Fault::Power code=3 mid-catch).
+                let base_sag = d.last_peak_pwm.min(220);
+                let high_sag = d.last_peak_pwm.saturating_sub(220).saturating_mul(5);
+                let instant_sag = base_sag.saturating_add(high_sag);
+                d.load_sag_mv = ((u32::from(d.load_sag_mv) * 31 / 32) as u16).max(instant_sag);
+                let comp = if previous.is_none() {
+                    d.v_fast_mv
+                } else {
+                    d.v_fast_mv.saturating_add(d.load_sag_mv)
+                };
+                let ready = d.v_init && comp >= 10200 && d.v_fast_mv <= 13350;
+                (d.v_init, comp, d.v_norm_mv, d.load_sag_mv >= 1500, ready)
+            } else {
+                (false, 0, 0, false, false)
+            };
 
         let on_time = self.mid_tick(
             &sample,
@@ -295,13 +314,15 @@ impl Controller {
             dt,
             valid,
             v_init,
-            v_fast_mv,
+            v_comp_mv,
             supply_ready,
             bytes,
         );
 
         let powered_or_standby = self.state.powered() || self.waiting_for_pickup();
-        let raw_vdrop = sample.battery_mv < 6500;
+        let vdrop_floor_mv: u16 = if high_load { 4800 } else { 6500 };
+        let vdrop_limit: u8 = if high_load { 8 } else { 4 };
+        let raw_vdrop = sample.battery_mv < vdrop_floor_mv;
         let (bad_timing, bad_imu, power_fault, autonomous) = if let Some(d) = self.direct.as_mut() {
             d.bad_timing = if on_time {
                 0
@@ -314,7 +335,7 @@ impl Controller {
                 d.bad_imu.saturating_add(1)
             };
             if powered_or_standby {
-                d.bad_vdrop = if !d.v_init || d.v_fast_mv < 6500 {
+                d.bad_vdrop = if !d.v_init || d.v_fast_mv < vdrop_floor_mv {
                     d.bad_vdrop.saturating_add(1)
                 } else {
                     0
@@ -330,7 +351,7 @@ impl Controller {
                 d.bad_ov = 0;
                 d.vdrop_pause = false;
             }
-            let pf = d.bad_vdrop >= 4 || d.bad_ov >= 6 || self.low_voltage >= 20;
+            let pf = d.bad_vdrop >= vdrop_limit || d.bad_ov >= 6 || self.low_voltage >= 20;
             (d.bad_timing, d.bad_imu, pf, d.autonomous)
         } else {
             (3, 8, true, false)
@@ -369,6 +390,9 @@ impl Controller {
         } else {
             [0; 2]
         };
+        if let Some(d) = self.direct.as_mut() {
+            d.last_peak_pwm = motors[0].unsigned_abs().max(motors[1].unsigned_abs());
+        }
 
         self.finish_tick(&sample, motors)
     }

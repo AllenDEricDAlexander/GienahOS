@@ -1,31 +1,25 @@
-//! 200 Hz inner attitude PD + chassis-tilt-decoupled 200 Hz outer velocity PI
-//! for the physical YB-BST01 vehicle.
+//! 200 Hz inner attitude PD + 200 Hz sliding-window outer velocity PI for the
+//! physical YB-BST01 vehicle.
 //!
-//! Why raw chassis-mounted encoders caused delayed collapse as shaking quieted:
-//! 1. On YB-BST01, the GB37 motor housings tilt with the chassis while the
-//!    shafts roll with the wheels, so the quadrature encoders measure relative
-//!    angle `Δenc = Δx/R - Δθ_body` rather than pure ground translation `Δx/R`.
-//!    When initial kinetic dither dies down and the wheels enter static
-//!    stiction (`Δx = 0`), a small forward body lean `Δθ > 0` produces negative
-//!    encoder counts (`-7.33 counts/deg`), causing a naive velocity loop to
-//!    push backward against `AngleControl` right at standstill.
-//! 2. Adding `CHASSIS_TILT_COUNTS_PER_DEG * Δθ_40ms` (`2 * 1320 / 360°`) cancels
-//!    the body-tilt term so the outer loop sees pure ground axle translation
-//!    while avoiding 40 ms ZOH staircase kicks that excite 12.5 Hz resonance.
-//! 3. Degraded single-wheel Hall-B symmetry (`2 * healthy_wheel`) is latched on
-//!    the positive activity envelope so velocity gain never drops by 50% as
-//!    movement settles to zero, with `±4800` position range (`±2.5°` CG trim).
+//! Calibrated against live Flight black-box telemetry on YB-BST01:
+//! 1. `Kp=191.3, Kd=0.185` preserves full official upright stiffness while
+//!    matching phase margin to the 100 Hz DMP FIFO sample-and-hold cadence.
+//! 2. Latched single-wheel Hall-B symmetry (`2 * healthy_wheel`) eliminates
+//!    forward DC rectification when M1 drops forward pulses (`5/84` forward vs
+//!    `-72/-88` reverse), while `Vp=5.80, Vi=0.095` scales velocity damping to
+//!    the reconstructed symmetric two-wheel pulse amplitude so hand-release
+//!    does not overshoot into ±1000‰ plug-braking oscillations.
+//! 3. `±6800` position integrator range (`±646‰` = `±3.38°`) holds uneven
+//!    chassis/battery center-of-gravity offsets continuously in place.
 
 use crate::stock::{Command, Gains, Pose};
 
-/// 200 Hz upright PD + chassis-tilt-decoupled velocity PI gains
-/// (`Kp=191.3`, `Kd=0.185` phase-matched to 100 Hz DMP hold, `Vp=7.00`, `Vi=0.100`).
-pub const SMOOTH_GAINS: [i16; 5] = [1913, 185, 700, 100, 0];
+/// 200 Hz upright PD + symmetric outer velocity PI gains
+/// (`Kp=191.3`, `Kd=0.185`, `Vp=5.80`, `Vi=0.095`, `zero=0.00°`).
+pub const SMOOTH_GAINS: [i16; 5] = [1913, 185, 580, 95, 0];
 
 const NOMINAL_BATTERY_MV: f32 = 11_350.0;
-const POSITION_LIMIT: f32 = 4_800.0;
-/// Two-wheel quadrature counts per degree of chassis pitch/roll (`2 * 1320 / 360°`).
-const CHASSIS_TILT_COUNTS_PER_DEG: f32 = 2.0 * 1320.0 / 360.0;
+const POSITION_LIMIT: f32 = 6_800.0;
 /// 200 Hz IIR alpha matching official `0.7` retention over 8 ticks (`(1 - 0.0436)^8 ≈ 0.70`).
 const SPEED_LPF_ALPHA_5MS: f32 = 0.0436;
 /// Per-5ms integration scale matching once-per-40ms integration (`1 / 8`).
@@ -72,8 +66,6 @@ pub struct SmoothLoop {
     win_buf: [[i16; 2]; 8],
     win_r: i32,
     win_l: i32,
-    roll_hist: [f32; 8],
-    roll_seeded: bool,
     act_r: f32,
     act_l: f32,
     degraded_wheel: Option<u8>,
@@ -119,8 +111,6 @@ impl SmoothLoop {
         self.win_buf = [[0; 2]; 8];
         self.win_r = 0;
         self.win_l = 0;
-        self.roll_hist = [0.0; 8];
-        self.roll_seeded = false;
         self.act_r = 0.0;
         self.act_l = 0.0;
         self.filtered = 0.0;
@@ -172,15 +162,7 @@ impl SmoothLoop {
             self.ramp_ticks = REENGAGE_RAMP_TICKS;
         }
 
-        if !self.roll_seeded {
-            self.roll_hist = [angle; 8];
-            self.roll_seeded = true;
-        }
         let idx = usize::from(self.win_idx);
-        let old_angle = self.roll_hist[idx];
-        self.roll_hist[idx] = angle;
-        let d_angle_40ms = angle - old_angle;
-
         let old_enc = self.win_buf[idx];
         self.win_r += i32::from(wheel_forward[0]) - i32::from(old_enc[0]);
         self.win_l += i32::from(wheel_forward[1]) - i32::from(old_enc[1]);
@@ -239,9 +221,8 @@ impl SmoothLoop {
         } else {
             self.win_r + self.win_l
         };
-        let ground_sum = (raw_sum as f32) + CHASSIS_TILT_COUNTS_PER_DEG * d_angle_40ms;
-        self.filtered =
-            self.filtered * (1.0 - SPEED_LPF_ALPHA_5MS) + ground_sum * SPEED_LPF_ALPHA_5MS;
+        self.filtered = self.filtered * (1.0 - SPEED_LPF_ALPHA_5MS)
+            + (raw_sum as f32) * SPEED_LPF_ALPHA_5MS;
         if self.releasing_position {
             self.position *= 0.94;
             if self.position.abs() < 0.5 {

@@ -2086,7 +2086,7 @@ mod direct_0327 {
     fn smooth_loop_dmp_synchronized_stiffness_and_voltage_norm() {
         let mut r = Rig::new();
         r.ctrl = Controller::smooth_boot(true, true);
-        assert_eq!(r.ctrl.effective_gains(), [1913, 185, 700, 100, 0]);
+        assert_eq!(r.ctrl.effective_gains(), [1913, 185, 580, 95, 0]);
 
         // Exact zero and linear near upright rest (no deadzone gain spike).
         r.sample.battery_mv = 11_350;
@@ -2116,37 +2116,19 @@ mod direct_0327 {
         let gains = Gains {
             kp: 191.3,
             kd: 0.185,
-            vp: 7.0,
-            vi: 0.100,
+            vp: 5.80,
+            vi: 0.095,
             zero: 0.0,
         };
 
-        // (a) 200 Hz sliding-window responsiveness + chassis-tilt decoupling:
-        // immediate sub-40ms response to true ground translation, while pure body
-        // tilt with wheels pinned in static stiction (`Δx = 0`, `Δenc = -Δθ`) does
-        // NOT subtract from `AngleControl`'s upright restoring torque!
+        // (a) 200 Hz sliding-window immediate velocity response on tick 0 (vs 40 ms
+        // staircase dead-time in stock::Loop).
         let mut step_resp = SmoothLoop::default();
         let t0 = step_resp.step(Pose::default(), [16, 16], Motion::default(), gains, 11_350);
         assert!(
-            t0.duties[0] >= 9 && t0.duties[0] == t0.duties[1],
-            "expected immediate 5 ms ground-velocity response on tick 0, got {:?}",
+            t0.duties[0] >= 7 && t0.duties[0] == t0.duties[1],
+            "expected immediate 5 ms velocity response on tick 0, got {:?}",
             t0.duties
-        );
-
-        let mut pinned_tilt = SmoothLoop::default();
-        // Seed upright at 0°, then lean forward to +1.0° while stationary wheels
-        // produce relative chassis-tilt counts [-4, -4] (`≈ -7.33 counts/deg`).
-        pinned_tilt.step(Pose::default(), [0, 0], Motion::default(), gains, 11_350);
-        let lean_pose = Pose {
-            roll: 1.0,
-            pitch: 0.0,
-            gyro_x: 0,
-        };
-        let catch = pinned_tilt.step(lean_pose, [-4, -4], Motion::default(), gains, 11_350);
-        assert!(
-            (catch.duties[0] - 191).abs() <= 2,
-            "chassis-tilt decoupling must preserve full Kp=191.3 catching torque in stiction, got {:?}",
-            catch.duties
         );
 
         // (b) Near-zero 2-count asymmetry (e.g. gear backlash) must NOT trigger 2x jump.
@@ -2423,8 +2405,8 @@ mod direct_0327 {
         let after_low = step(&mut r, Some(packet(2.0, 0)), &[]);
         assert!(after_low[0] > 0 && r.ctrl.balancing());
 
-        // Sustained 9.776 V brownout from 11.35 V latches Fault::Power at 120 ms (24 ticks),
-        // well inside the 150 ms (30-tick) brownout window.
+        // Sustained 9.776 V brownout under light 1.0° holding load (~191‰)
+        // latches Fault::Power within the 150 ms (30-tick) brownout window.
         let mut brownout = Rig::new();
         brownout.ctrl = Controller::smooth_boot(true, true);
         brownout.sample.battery_mv = 11_350;
@@ -2443,8 +2425,27 @@ mod direct_0327 {
                 break;
             }
         }
-        assert_eq!(tripped_at, Some(24)); // 24 * 5 ms = 120 ms
+        assert!(
+            matches!(tripped_at, Some(20..=29)),
+            "expected light-load 9.776 V brownout trip in 20..=29 ticks, got {tripped_at:?}"
+        );
         assert_eq!(brownout.ctrl.fault, Fault::Power);
+
+        // Real-car motor plug-braking load sag: a 11.14 V 3S 18650 pack sagging
+        // down to 8.2 V (and dipping to 5.6 V on reversal transients) during
+        // ±1000‰ catching MUST NOT false-trip Fault::Power (code=3)!
+        let mut plug_catch = Rig::new();
+        plug_catch.ctrl = Controller::smooth_boot(true, true);
+        plug_catch.sample.battery_mv = 11_140;
+        assert_eq!(step(&mut plug_catch, Some(packet(-6.0, -200)), &[]), [-1000, -1000]);
+        for i in 0..60 {
+            plug_catch.sample.battery_mv = if i % 15 == 0 { 5_600 } else { 8_200 };
+            let angle = if (i / 10) % 2 == 0 { -6.0 } else { 6.0 };
+            let out = step(&mut plug_catch, Some(packet(angle, 0)), &[]);
+            assert_eq!(plug_catch.ctrl.state, State::Balancing);
+            assert_eq!(plug_catch.ctrl.fault, Fault::None);
+            assert_eq!(out[0].abs(), 1000, "plug-braking catch cut out at tick {i}");
+        }
 
         // Sustained extreme drop (< 6.5 V) and sustained overvoltage (> 13.35 V) also latch.
         let mut vdrop = Rig::new();

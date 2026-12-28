@@ -204,11 +204,18 @@ impl Runtime {
             interrupt::free(|cs| FEED.borrow(cs).borrow_mut().take(now, began, self.cycles_per_ms));
         // Schematic R10=10k / R11=3.3k on PA0, ADC12 with Vref=3.3V:
         // 4095 counts corresponds to 13.300 V at the battery terminals.
-        let battery_mv = self
-            .adc
-            .read_raw(0)
-            .map(|raw| ((u32::from(raw) * 13_300 + 2047) / 4095) as u16)
-            .unwrap_or(0);
+        // Take the median of 3 rapid conversions to reject 72 kHz TB6612
+        // H-bridge switching and motor brush commutation spikes on PA0.
+        let raw_adc = match (
+            self.adc.read_raw(0),
+            self.adc.read_raw(0),
+            self.adc.read_raw(0),
+        ) {
+            (Ok(a), Ok(b), Ok(c)) => a.max(b).min(c).max(a.min(b)),
+            (Ok(a), _, _) | (_, Ok(a), _) | (_, _, Ok(a)) => a,
+            _ => 0,
+        };
+        let battery_mv = ((u32::from(raw_adc) * 13_300 + 2047) / 4095) as u16;
         let mut rx = [0; 32];
         let (received, link_error) = self.bluetooth.take_rx(&mut rx);
         let interval_ok = self

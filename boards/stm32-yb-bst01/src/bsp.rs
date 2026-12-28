@@ -22,15 +22,23 @@ const CONTROL_PRIORITY: u8 = 15;
 const CONTROL_STACK: usize = 4096;
 const IMU_STACK: usize = 2048;
 const CONTROL_BUDGET_MS: u32 = 4;
-static FEED: interrupt::Mutex<RefCell<ImuFeed>> =
-    interrupt::Mutex::new(RefCell::new(ImuFeed::new()));
+static FEED: interrupt::Mutex<RefCell<ImuFeed>> = interrupt::Mutex::new(RefCell::new(
+    ImuFeed::new_recoverable(crate::imu_feed::HARDWARE_TIMEOUT_MS),
+));
 const DMP_IMAGE: &[u8; 3062] = include_bytes!(concat!(env!("OUT_DIR"), "/dmp-0327.bin"));
 const WATCHDOG_BUDGET_MS: u32 = 50;
+
+enum SamplePoll {
+    Empty,
+    Packet(DmpPacket),
+    Recovered,
+}
 
 struct Sensor {
     bus: Option<RemappedI2c1>,
     bias: dmp::BiasCalibration,
     errors: u8,
+    recovery_epochs: u8,
 }
 
 impl Sensor {
@@ -108,32 +116,40 @@ impl Sensor {
             bus,
             bias,
             errors: 0,
+            recovery_epochs: 0,
         }
     }
 
-    fn sample(&mut self) -> Option<DmpPacket> {
-        let bus = self.bus.as_mut()?;
+    fn sample(&mut self) -> SamplePoll {
+        let Some(bus) = self.bus.as_mut() else {
+            return SamplePoll::Empty;
+        };
         match dmp::read_latest_packet(bus) {
-            Ok(None) => return None,
+            Ok(None) => return SamplePoll::Empty,
             Ok(Some(bytes)) => {
                 if let Some(packet) = DmpPacket::decode(&bytes) {
                     self.errors = 0;
-                    return Some(packet);
+                    self.recovery_epochs = 0;
+                    return SamplePoll::Packet(packet);
                 }
             }
             Err(_) => {}
         }
         // Recover from transient motor-EMI bus glitches or misaligned FIFO
-        // packets without latching off on a single error. ImuFeed enforces
-        // the freshness deadline independently if no valid packet arrives.
+        // packets across bounded backoff epochs before latching off. ImuFeed
+        // enforces the freshness deadline independently while recovering.
         self.errors = self.errors.saturating_add(1);
         if self.errors >= 16 {
-            self.bus = None;
-            return None;
+            self.errors = 0;
+            self.recovery_epochs = self.recovery_epochs.saturating_add(1);
+            if self.recovery_epochs >= 3 {
+                self.bus = None;
+                return SamplePoll::Empty;
+            }
         }
         let _ = bus.recover_bus();
         let _ = dmp::reset_fifo(bus);
-        None
+        SamplePoll::Recovered
     }
 }
 
@@ -198,7 +214,9 @@ impl Runtime {
         if self.observing {
             self.controller.sample_phase(now, phase::snapshot());
         }
-        let output = self.controller.step_dmp(sample, packet, &rx[..received]);
+        let output = self
+            .controller
+            .step_smooth_dmp(sample, packet, &rx[..received]);
         if !self.observing {
             if let Some(index) = self.controller.phase_target() {
                 phase::start(index);
@@ -333,19 +351,27 @@ fn imu_task(arg: *mut ()) {
     // statically allocated I2C master and DMP stream after scheduler start.
     let sensor = unsafe { &mut *arg.cast::<Sensor>() };
     // Sensor::start published a fresh 100 Hz packet right before scheduler
-    // startup. Rest the I2C bus for 7 ms after each 10 ms packet (letting
+    // startup. Rest the I2C bus for 8 ms after each 10 ms packet (letting
     // Idle service IWDG and cutting motor-EMI bus traffic), then poll across
-    // the arrival window with sub-200 µs capture latency like official main.c.
+    // the arrival window with ~15 µs spacing before falling back to 1 ms ticks.
     let mut window_polls: u8 = 0;
-    delay_ticks(7);
+    delay_ticks(8);
     loop {
         let tick = tick_count();
         let began = DWT::cycle_count();
-        if let Some(frame) = sensor.sample() {
-            interrupt::free(|cs| FEED.borrow(cs).borrow_mut().publish(tick, began, frame));
-            window_polls = 0;
-            delay_ticks(7);
-            continue;
+        match sensor.sample() {
+            SamplePoll::Packet(frame) => {
+                interrupt::free(|cs| FEED.borrow(cs).borrow_mut().publish(tick, began, frame));
+                window_polls = 0;
+                delay_ticks(8);
+                continue;
+            }
+            SamplePoll::Recovered => {
+                window_polls = 16;
+                delay_ticks(2);
+                continue;
+            }
+            SamplePoll::Empty => {}
         }
         if sensor.bus.is_none() {
             interrupt::free(|cs| FEED.borrow(cs).borrow_mut().fail());
@@ -354,8 +380,8 @@ fn imu_task(arg: *mut ()) {
             }
         }
         window_polls = window_polls.saturating_add(1);
-        if window_polls <= 36 {
-            cortex_m::asm::delay(360);
+        if window_polls <= 16 {
+            cortex_m::asm::delay(1080);
         } else {
             delay_ticks(1);
         }

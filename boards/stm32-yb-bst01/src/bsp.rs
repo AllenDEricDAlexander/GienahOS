@@ -61,7 +61,28 @@ impl Sensor {
         let mut bias = dmp::BiasCalibration::None;
         let online = bus.as_mut().and_then(|bus| {
             bus.recover_bus().ok()?;
-            let diag = dmp::initialize_gyro_bias_with_diagnostics(bus, DMP_IMAGE, delay).ok()?;
+            // Flipping the mechanical battery switch often rocks the chassis
+            // for the first ~0.3-0.8 s. Retry only on motion/gyro-range
+            // rejection so we wait until the hand steadies rather than
+            // baking switch-flip angular velocity into D_EXT_GYRO_BIAS.
+            let mut attempt = 0u8;
+            let diag = loop {
+                let d = dmp::initialize_gyro_bias_with_diagnostics(bus, DMP_IMAGE, delay).ok()?;
+                attempt += 1;
+                if attempt >= 4
+                    || d.bias != dmp::BiasCalibration::None
+                    || !matches!(
+                        d.reason,
+                        dmp::BiasReason::Motion
+                            | dmp::BiasReason::GyroRange
+                            | dmp::BiasReason::RestoreMotion
+                            | dmp::BiasReason::RestoreGyroRange
+                    )
+                {
+                    break d;
+                }
+                delay(40);
+            };
             bias = diag.bias;
             kinfo!(
                 "DMP stage={} reason={} FIFO={}/{} failAG={}/{}",

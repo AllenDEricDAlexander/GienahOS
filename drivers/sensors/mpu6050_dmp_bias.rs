@@ -14,7 +14,7 @@ const Q16: i32 = 65_536;
 const GYRO_SF: i64 = 46_850_825; // vendor DMP_SAMPLE_RATE = 200
 const ACCEL_SENS: i64 = 16_384; // normal ±2 g, full sensitivity
 const GYRO_BIAS_MAX_DPS: i32 = 4;
-const HANDHELD_GYRO_BIAS_MAX_DPS: i32 = 8;
+const HANDHELD_GYRO_BIAS_MAX_DPS: i32 = 4;
 const EXTRA_STILL_GYRO_DPS: i32 = 2;
 const REGULAR_SETTLE_MS: u32 = 20;
 
@@ -207,8 +207,11 @@ fn get_st_biases(
     }
     // Even with the internal stimulus enabled, a motionless sensor has a
     // stable output. Bound peak-to-peak motion in both sets, not just the mean.
+    // Handheld mode tolerates gentle upright hand micro-tremor (~0.088 g,
+    // ~2.1 dps p2p) while rejecting power-switch flip jolts so transient
+    // hand rocking is never baked into D_EXT_GYRO_BIAS.
     let (max_accel_span, max_gyro_span, max_gyro_dps) = if handheld_gyro_only {
-        (410, 1048, HANDHELD_GYRO_BIAS_MAX_DPS)
+        (180, 280, HANDHELD_GYRO_BIAS_MAX_DPS)
     } else {
         (82, 196, GYRO_BIAS_MAX_DPS)
     };
@@ -329,7 +332,7 @@ fn still_after_restore(
     let mut gravity_change_squared = 0_i64;
     let mut extra_still = false;
     let (max_gyro_dps, max_accel_delta, max_gyro_delta) = if handheld_gyro_only {
-        (HANDHELD_GYRO_BIAS_MAX_DPS, 13_107, 5 * Q16)
+        (HANDHELD_GYRO_BIAS_MAX_DPS, 5_500, 2 * Q16)
     } else {
         (GYRO_BIAS_MAX_DPS, 2_621, Q16)
     };

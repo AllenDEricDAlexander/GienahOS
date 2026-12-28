@@ -2086,7 +2086,7 @@ mod direct_0327 {
     fn smooth_loop_dmp_synchronized_stiffness_and_voltage_norm() {
         let mut r = Rig::new();
         r.ctrl = Controller::smooth_boot(true, true);
-        assert_eq!(r.ctrl.effective_gains(), [1760, 180, 620, 85, 0]);
+        assert_eq!(r.ctrl.effective_gains(), [1913, 185, 700, 100, 0]);
 
         // Exact zero and linear near upright rest (no deadzone gain spike).
         r.sample.battery_mv = 11_350;
@@ -2096,7 +2096,7 @@ mod direct_0327 {
         // Pure DMP gyro_x provides immediate negative damping with zero lag.
         r.sample.now_ms += 5;
         let damp = r.ctrl.step_dmp(r.sample, Some(packet(0.0, -656)), &[]);
-        assert_eq!(damp.motors, [-118, -118]);
+        assert_eq!(damp.motors, [-121, -121]);
 
         // Full-charge 12.5 V scales PWM down relative to 10.4 V for consistent torque.
         let mut high_v = Controller::smooth_boot(true, true);
@@ -2114,20 +2114,39 @@ mod direct_0327 {
     fn smooth_loop_interpolates_speed_and_compensates_single_encoder_dropout() {
         use crate::smooth::SmoothLoop;
         let gains = Gains {
-            kp: 176.0,
-            kd: 0.180,
-            vp: 6.2,
-            vi: 0.085,
+            kp: 191.3,
+            kd: 0.185,
+            vp: 7.0,
+            vi: 0.100,
             zero: 0.0,
         };
 
-        // (a) 200 Hz sliding-window immediate velocity response on tick 0 (zero 40 ms lag!).
-        let mut fast_resp = SmoothLoop::default();
-        let first = fast_resp.step(Pose::default(), [4, 4], Motion::default(), gains, 11_350);
+        // (a) 200 Hz sliding-window responsiveness + chassis-tilt decoupling:
+        // immediate sub-40ms response to true ground translation, while pure body
+        // tilt with wheels pinned in static stiction (`Δx = 0`, `Δenc = -Δθ`) does
+        // NOT subtract from `AngleControl`'s upright restoring torque!
+        let mut step_resp = SmoothLoop::default();
+        let t0 = step_resp.step(Pose::default(), [16, 16], Motion::default(), gains, 11_350);
         assert!(
-            first.duties[0] >= 2 && first.duties[0] == first.duties[1],
-            "expected immediate 5 ms velocity response, got {:?}",
-            first.duties
+            t0.duties[0] >= 9 && t0.duties[0] == t0.duties[1],
+            "expected immediate 5 ms ground-velocity response on tick 0, got {:?}",
+            t0.duties
+        );
+
+        let mut pinned_tilt = SmoothLoop::default();
+        // Seed upright at 0°, then lean forward to +1.0° while stationary wheels
+        // produce relative chassis-tilt counts [-4, -4] (`≈ -7.33 counts/deg`).
+        pinned_tilt.step(Pose::default(), [0, 0], Motion::default(), gains, 11_350);
+        let lean_pose = Pose {
+            roll: 1.0,
+            pitch: 0.0,
+            gyro_x: 0,
+        };
+        let catch = pinned_tilt.step(lean_pose, [-4, -4], Motion::default(), gains, 11_350);
+        assert!(
+            (catch.duties[0] - 191).abs() <= 2,
+            "chassis-tilt decoupling must preserve full Kp=191.3 catching torque in stiction, got {:?}",
+            catch.duties
         );
 
         // (b) Near-zero 2-count asymmetry (e.g. gear backlash) must NOT trigger 2x jump.
@@ -2182,16 +2201,31 @@ mod direct_0327 {
             asym_now.duties,
             sym_now.duties
         );
+
+        // Once degraded_wheel is latched, slowing down to 1-count micro-motion near
+        // upright hover MUST retain 2 * healthy_wheel without dropping velocity gain!
+        for _ in 0..8 {
+            asym_osc.step(Pose::default(), [-1, 1], Motion::default(), gains, 11_350);
+            sym_osc.step(Pose::default(), [1, 1], Motion::default(), gains, 11_350);
+        }
+        let asym_quiet = asym_osc.step(Pose::default(), [0, 0], Motion::default(), gains, 11_350);
+        let sym_quiet = sym_osc.step(Pose::default(), [0, 0], Motion::default(), gains, 11_350);
+        assert!(
+            (asym_quiet.duties[0] - sym_quiet.duties[0]).abs() <= 2,
+            "latched degraded-encoder compensation must not drop out as movement quiets down: {:?} vs {:?}",
+            asym_quiet.duties,
+            sym_quiet.duties
+        );
     }
 
     #[test]
     fn smooth_bumpless_decay_slew_rate_and_uart_noise_tolerance() {
         use crate::smooth::SmoothLoop;
         let gains = Gains {
-            kp: 176.0,
-            kd: 0.180,
-            vp: 6.2,
-            vi: 0.085,
+            kp: 191.3,
+            kd: 0.210,
+            vp: 7.0,
+            vi: 0.100,
             zero: 0.0,
         };
 

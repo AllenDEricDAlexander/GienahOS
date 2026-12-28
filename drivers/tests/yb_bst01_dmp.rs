@@ -1224,31 +1224,31 @@ fn latest_packet_drains_multi_packet_overlap_and_resets_half_full_fifo() {
 fn handheld_gyro_only_calibrates_under_upright_tremor_without_baking_tilt_into_accel_bias() {
     let image = test_image();
     let mut handheld = MockBus::new();
-    // Simulate physical YB-BST01 held upright by hand: Z ≈ 1859 counts at ±16 g,
+    // Simulate physical YB-BST01 held steady upright by hand: Z ≈ 1859 counts at ±16 g,
     // ~3° hand-held forward tilt (Y ≈ 97 counts), +1.5 dps X gyro zero bias
-    // (~197 counts at ±250 dps), plus ±150 accel / ±400 gyro peak-to-peak hand tremor
-    // that would fail workbench initialize_with_diagnostics (82 / 196 span limit).
+    // (~197 counts at ±250 dps), plus ±80 accel / ±125 gyro micro-tremor
+    // (160 / 250 p2p) that fails workbench initialize_with_diagnostics (82 / 196 limit).
     handheld.set_stationary_accel([15, 97, 1859]);
     for (idx, packet) in handheld.regular_packets.iter_mut().enumerate() {
         let wave = if idx % 2 == 0 { 1 } else { -1 };
-        packet[0] += 140 * wave;
-        packet[1] -= 130 * wave;
-        packet[2] += 150 * wave; // dips to 1709 (< 1815 workbench floor)
-        packet[3] = 197 + 380 * wave; // 760 p2p > 196 workbench limit
-        packet[4] = -85 - 320 * wave;
-        packet[5] = 40 + 260 * wave;
+        packet[0] += 70 * wave;
+        packet[1] -= 65 * wave;
+        packet[2] += 80 * wave; // dips to 1779 (< 1815 workbench floor)
+        packet[3] = 197 + 125 * wave; // 250 p2p > 196 workbench limit, <= 280 handheld limit
+        packet[4] = -85 - 115 * wave;
+        packet[5] = 40 + 105 * wave;
     }
     for (idx, packet) in handheld.stimulated_packets.iter_mut().enumerate() {
         let wave = if idx % 2 == 0 { 1 } else { -1 };
-        packet[0] += 120 * wave;
-        packet[1] -= 110 * wave;
-        packet[2] += 130 * wave;
-        packet[3] = 197 + 3275 + 350 * wave;
-        packet[4] = -85 - 3275 - 300 * wave;
-        packet[5] = 40 + 3275 + 250 * wave;
+        packet[0] += 65 * wave;
+        packet[1] -= 60 * wave;
+        packet[2] += 70 * wave;
+        packet[3] = 197 + 3275 + 120 * wave;
+        packet[4] = -85 - 3275 - 110 * wave;
+        packet[5] = 40 + 3275 + 100 * wave;
     }
-    // Post-restore instantaneous sample with hand-held tilt + +2.8 dps tremor delta.
-    handheld.post_sample = [15 * 8 + 900, 97 * 8 - 800, 1859 * 8 + 1100, 62, -25, 18];
+    // Post-restore instantaneous sample with hand-held tilt + +1.18 dps micro-tremor delta.
+    handheld.post_sample = [15 * 8 + 700, 97 * 8 - 600, 1859 * 8 + 800, 44, -25, 18];
 
     // Strict workbench calibration rejects this tremor with Motion/Gravity,
     // whereas handheld gyro-only mode calibrates GyroOnly and never touches accel bias!
@@ -1269,6 +1269,23 @@ fn handheld_gyro_only_calibrates_under_upright_tremor_without_baking_tilt_into_a
     assert_eq!(&handheld.memory[0x294..0x2a0], &image[0x294..0x2a0]);
     assert_ne!(&handheld.memory[0x3d0..0x3dc], &image[0x3d0..0x3dc]);
 
+    // A power-switch flip jolt (±380 gyro = 760 p2p ≈ 5.8 dps) MUST be rejected
+    // with BiasReason::Motion so switch-flip angular velocity is never written
+    // into D_EXT_GYRO_BIAS (which would later snap Roll when DMP_FEATURE_GYRO_CAL
+    // fires after 8 seconds of quiet balance).
+    let mut switch_flip = MockBus::new();
+    switch_flip.set_stationary_accel([15, 97, 1859]);
+    for (idx, packet) in switch_flip.regular_packets.iter_mut().enumerate() {
+        let wave = if idx % 2 == 0 { 1 } else { -1 };
+        packet[3] = 197 + 380 * wave;
+    }
+    let flip_diag = switch_flip
+        .initialize_gyro_bias_with_diagnostics(&image)
+        .unwrap();
+    assert_eq!(flip_diag.bias, dmp::BiasCalibration::None);
+    assert_eq!(flip_diag.reason, dmp::BiasReason::Motion);
+    assert_eq!(&switch_flip.memory[..IMAGE_BYTES], image);
+
     // Even a dead-flat horizontal workbench car in handheld_gyro_only mode
     // writes GyroOnly (never accel bias).
     let mut flat = MockBus::new();
@@ -1277,7 +1294,7 @@ fn handheld_gyro_only_calibrates_under_upright_tremor_without_baking_tilt_into_a
     assert_eq!(&flat.memory[0x294..0x2a0], &image[0x294..0x2a0]);
     assert_ne!(&flat.memory[0x3d0..0x3dc], &image[0x3d0..0x3dc]);
 
-    // Unsettled ±2 g scale outlier and genuine > 8 dps rotation are still rejected!
+    // Unsettled ±2 g scale outlier and > 4 dps sustained rotation are still rejected!
     let mut outlier = MockBus::new();
     outlier.regular_packets[0] = [0, 8552, 13976, 0, 0, 0];
     let out_diag = outlier
@@ -1290,7 +1307,7 @@ fn handheld_gyro_only_calibrates_under_upright_tremor_without_baking_tilt_into_a
 
     let mut spinning = MockBus::new();
     for p in &mut spinning.regular_packets {
-        p[3] = 1200; // > 8 dps
+        p[3] = 600; // > 4 dps
     }
     let spin_diag = spinning
         .initialize_gyro_bias_with_diagnostics(&image)

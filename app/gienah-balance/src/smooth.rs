@@ -1,27 +1,37 @@
-//! Anti-jitter 200 Hz balance controller synchronized to DMP body-frame pose.
+//! 200 Hz inner attitude PD + chassis-tilt-decoupled 200 Hz outer velocity PI
+//! for the physical YB-BST01 vehicle.
 //!
-//! Preserves the official 0327 body-frame DMP quaternion + calibrated gyro
-//! phase alignment (no raw chip-frame register mixing, no extra software gyro
-//! filter phase lag, and no zero-crossing deadzone gain spike) while fixing
-//! the physical limit-cycle vibration sources on YB-BST01:
-//! 1. Phase-margin-matched upright PD (`Kp=176.0`, `Kd=0.180`) with zero
-//!    nonlinear large-angle gain inflation, preventing 10 Hz D-term delay
-//!    limit-cycle shaking across asynchronous 100 Hz DMP packet phases.
-//! 2. Zero-lag 200 Hz 8-tick sliding-window velocity/position PI (`Vp=6.20`,
-//!    `Vi=0.085`) with bumpless exponential decay on stop/release and slew limiting.
-//! 3. Per-wheel quadrature health tracking for asymmetric Hall-B dropout + 3S
-//!    battery voltage gain normalization (`11.35 V / V_bat`, clamped `±10%`).
+//! Why raw chassis-mounted encoders caused delayed collapse as shaking quieted:
+//! 1. On YB-BST01, the GB37 motor housings tilt with the chassis while the
+//!    shafts roll with the wheels, so the quadrature encoders measure relative
+//!    angle `Δenc = Δx/R - Δθ_body` rather than pure ground translation `Δx/R`.
+//!    When initial kinetic dither dies down and the wheels enter static
+//!    stiction (`Δx = 0`), a small forward body lean `Δθ > 0` produces negative
+//!    encoder counts (`-7.33 counts/deg`), causing a naive velocity loop to
+//!    push backward against `AngleControl` right at standstill.
+//! 2. Adding `CHASSIS_TILT_COUNTS_PER_DEG * Δθ_40ms` (`2 * 1320 / 360°`) cancels
+//!    the body-tilt term so the outer loop sees pure ground axle translation
+//!    while avoiding 40 ms ZOH staircase kicks that excite 12.5 Hz resonance.
+//! 3. Degraded single-wheel Hall-B symmetry (`2 * healthy_wheel`) is latched on
+//!    the positive activity envelope so velocity gain never drops by 50% as
+//!    movement settles to zero, with `±4800` position range (`±2.5°` CG trim).
 
 use crate::stock::{Command, Gains, Pose};
 
-/// Phase-margin-matched 200 Hz default gains for SmoothLoop (`Kp=176.0`, `Kd=0.180`, `Vp=6.20`, `Vi=0.085`, `zero=0.00°`).
-pub const SMOOTH_GAINS: [i16; 5] = [1760, 180, 620, 85, 0];
+/// 200 Hz upright PD + chassis-tilt-decoupled velocity PI gains
+/// (`Kp=191.3`, `Kd=0.185` phase-matched to 100 Hz DMP hold, `Vp=7.00`, `Vi=0.100`).
+pub const SMOOTH_GAINS: [i16; 5] = [1913, 185, 700, 100, 0];
 
 const NOMINAL_BATTERY_MV: f32 = 11_350.0;
-const NONLINEAR_KP_PER_DEG: f32 = 0.0;
-const NONLINEAR_CAP_DEG: f32 = 10.0;
-const PICKUP_SPIN_COUNTS: i32 = 160;
-const PICKUP_CONFIRM_TICKS: u8 = 24;
+const POSITION_LIMIT: f32 = 4_800.0;
+/// Two-wheel quadrature counts per degree of chassis pitch/roll (`2 * 1320 / 360°`).
+const CHASSIS_TILT_COUNTS_PER_DEG: f32 = 2.0 * 1320.0 / 360.0;
+/// 200 Hz IIR alpha matching official `0.7` retention over 8 ticks (`(1 - 0.0436)^8 ≈ 0.70`).
+const SPEED_LPF_ALPHA_5MS: f32 = 0.0436;
+/// Per-5ms integration scale matching once-per-40ms integration (`1 / 8`).
+const INTEGRATOR_SCALE_5MS: f32 = 0.125;
+const PICKUP_SPIN_COUNTS: i32 = 180;
+const PICKUP_CONFIRM_TICKS: u8 = 16;
 const PICKUP_SETTLE_TICKS: u8 = 30;
 const REENGAGE_RAMP_TICKS: u8 = 20;
 const MAX_DIR_STEP: f32 = 25.0;
@@ -58,15 +68,15 @@ pub struct SmoothOutput {
 
 #[derive(Default)]
 pub struct SmoothLoop {
-    ring_r: [i16; 8],
-    ring_l: [i16; 8],
-    ring_idx: u8,
+    win_idx: u8,
+    win_buf: [[i16; 2]; 8],
     win_r: i32,
     win_l: i32,
-    ticks_seen: u8,
-    prev_wheel: [i16; 2],
+    roll_hist: [f32; 8],
+    roll_seeded: bool,
     act_r: f32,
     act_l: f32,
+    degraded_wheel: Option<u8>,
     filtered: f32,
     position: f32,
     speed_ramped: f32,
@@ -105,13 +115,12 @@ impl SmoothLoop {
     }
 
     fn reset_integrators(&mut self) {
-        self.ring_r = [0; 8];
-        self.ring_l = [0; 8];
-        self.ring_idx = 0;
+        self.win_idx = 0;
+        self.win_buf = [[0; 2]; 8];
         self.win_r = 0;
         self.win_l = 0;
-        self.ticks_seen = 0;
-        self.prev_wheel = [0; 2];
+        self.roll_hist = [0.0; 8];
+        self.roll_seeded = false;
         self.act_r = 0.0;
         self.act_l = 0.0;
         self.filtered = 0.0;
@@ -158,13 +167,25 @@ impl SmoothLoop {
             }
         }
 
-        let idx = usize::from(self.ring_idx & 7);
-        self.win_r += i32::from(wheel_forward[0]) - i32::from(self.ring_r[idx]);
-        self.win_l += i32::from(wheel_forward[1]) - i32::from(self.ring_l[idx]);
-        self.ring_r[idx] = wheel_forward[0];
-        self.ring_l[idx] = wheel_forward[1];
-        self.ring_idx = (self.ring_idx + 1) & 7;
-        self.ticks_seen = self.ticks_seen.saturating_add(1).min(8);
+        if self.was_inhibited {
+            self.was_inhibited = false;
+            self.ramp_ticks = REENGAGE_RAMP_TICKS;
+        }
+
+        if !self.roll_seeded {
+            self.roll_hist = [angle; 8];
+            self.roll_seeded = true;
+        }
+        let idx = usize::from(self.win_idx);
+        let old_angle = self.roll_hist[idx];
+        self.roll_hist[idx] = angle;
+        let d_angle_40ms = angle - old_angle;
+
+        let old_enc = self.win_buf[idx];
+        self.win_r += i32::from(wheel_forward[0]) - i32::from(old_enc[0]);
+        self.win_l += i32::from(wheel_forward[1]) - i32::from(old_enc[1]);
+        self.win_buf[idx] = wheel_forward;
+        self.win_idx = (self.win_idx + 1) & 7;
 
         let dominant_win = if self.win_r.abs() >= self.win_l.abs() {
             self.win_r
@@ -175,8 +196,8 @@ impl SmoothLoop {
         let same_side_or_zero = angle.abs() < 0.25
             || (angle >= 1.5 && dominant_win > 0)
             || (angle <= -1.5 && dominant_win < 0);
-        let not_pitching_back = dominant_win.signum() * i32::from(pose.gyro_x) > -150
-            && pose.gyro_x.unsigned_abs() < 650;
+        let not_pitching_back = dominant_win.signum() * i32::from(pose.gyro_x) > -100
+            && pose.gyro_x.unsigned_abs() < 250;
         if max_abs >= PICKUP_SPIN_COUNTS && same_side_or_zero && not_pitching_back {
             self.pickup_spin = self.pickup_spin.saturating_add(1);
             if self.pickup_spin >= PICKUP_CONFIRM_TICKS {
@@ -188,48 +209,39 @@ impl SmoothLoop {
             self.pickup_spin = 0;
         }
 
-        if self.was_inhibited {
-            self.was_inhibited = false;
-            self.ramp_ticks = REENGAGE_RAMP_TICKS;
-        }
-
         if cmd.speed != 0.0 {
             self.releasing_position = false;
         }
         self.speed_ramped = slew(self.speed_ramped, cmd.speed, MAX_SPEED_STEP);
         self.dir_ramped = slew(self.dir_ramped, cmd.direction, MAX_DIR_STEP);
 
-        let pair_r = (i32::from(wheel_forward[0]) + i32::from(self.prev_wheel[0])).abs() as f32;
-        let pair_l = (i32::from(wheel_forward[1]) + i32::from(self.prev_wheel[1])).abs() as f32;
-        self.prev_wheel = wheel_forward;
+        self.act_r = self.act_r * 0.96 + f32::from(wheel_forward[0].abs());
+        self.act_l = self.act_l * 0.96 + f32::from(wheel_forward[1].abs());
         if self.dir_ramped.abs() < 1.0 {
-            self.act_r = self.act_r * 0.96 + pair_r;
-            self.act_l = self.act_l * 0.96 + pair_l;
+            if self.act_l >= 18.0 && self.act_r < self.act_l * 0.78 {
+                self.degraded_wheel = Some(0);
+            } else if self.act_r >= 18.0 && self.act_l < self.act_r * 0.78 {
+                self.degraded_wheel = Some(1);
+            } else if self.act_l >= 25.0
+                && self.act_r >= 25.0
+                && self.act_r.min(self.act_l) >= self.act_r.max(self.act_l) * 0.88
+            {
+                self.degraded_wheel = None;
+            }
         }
-        // Track per-wheel quadrature health via leaky 2-tick pair activity so a
-        // degraded Hall channel (e.g. -1..0 chatter forward, 75% counts reverse)
-        // stays locked to 2 * healthy_wheel across full oscillation cycles
-        // (including zero-crossings), eliminating rectified position drift while
-        // preserving <=2-count gear backlash and healthy dual-wheel twists.
-        let sum = if self.dir_ramped.abs() < 1.0 {
-            if self.act_l >= 18.0 && self.act_r < self.act_l * 0.82 {
-                2 * self.win_l
-            } else if self.act_r >= 18.0 && self.act_l < self.act_r * 0.82 {
-                2 * self.win_r
-            } else {
-                self.win_r + self.win_l
+
+        let raw_sum = if self.dir_ramped.abs() < 1.0 {
+            match self.degraded_wheel {
+                Some(0) => 2 * self.win_l,
+                Some(1) => 2 * self.win_r,
+                _ => self.win_r + self.win_l,
             }
         } else {
             self.win_r + self.win_l
         };
-
-        if self.ticks_seen >= 1 {
-            self.filtered = self.filtered * 0.9564 + (sum as f32) * 0.0436;
-            self.position = clamp_sym(
-                self.position + (self.filtered + self.speed_ramped + cmd.sonar) * 0.125,
-                3000.0,
-            );
-        }
+        let ground_sum = (raw_sum as f32) + CHASSIS_TILT_COUNTS_PER_DEG * d_angle_40ms;
+        self.filtered =
+            self.filtered * (1.0 - SPEED_LPF_ALPHA_5MS) + ground_sum * SPEED_LPF_ALPHA_5MS;
         if self.releasing_position {
             self.position *= 0.94;
             if self.position.abs() < 0.5 {
@@ -237,19 +249,13 @@ impl SmoothLoop {
                 self.releasing_position = false;
             }
         }
+        self.position = clamp_sym(
+            self.position + (self.filtered + self.speed_ramped + cmd.sonar) * INTEGRATOR_SCALE_5MS,
+            POSITION_LIMIT,
+        );
+
+        let angle_out = angle * gains.kp + f32::from(pose.gyro_x) * gains.kd;
         let speed_used = self.filtered * gains.vp + self.position * gains.vi;
-
-        // MPU6050 CONFIG=0x02 already applies a hardware 42 Hz DLPF before DMP
-        // decimation; use DMP body-frame gyro_x directly with zero extra phase lag.
-        let abs_angle = angle.abs();
-        let cap_angle = if abs_angle > NONLINEAR_CAP_DEG {
-            NONLINEAR_CAP_DEG
-        } else {
-            abs_angle
-        };
-        let kp_eff = gains.kp * (1.0 + NONLINEAR_KP_PER_DEG * cap_angle);
-        let angle_out = angle * kp_eff + f32::from(pose.gyro_x) * gains.kd;
-
         let mut common = angle_out + speed_used;
         if battery_mv >= 6500 {
             let raw_scale = NOMINAL_BATTERY_MV / f32::from(battery_mv);

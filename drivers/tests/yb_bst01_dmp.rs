@@ -120,6 +120,16 @@ impl MockBus {
         })
     }
 
+    fn initialize_gyro_bias_with_diagnostics(
+        &mut self,
+        image: &[u8],
+    ) -> Result<dmp::BiasDiagnostics, HalError> {
+        let trace = self.trace.clone();
+        dmp::initialize_gyro_bias_with_diagnostics(self, image, |ms| {
+            trace.borrow_mut().push(Operation::Delay(ms));
+        })
+    }
+
     fn set_stationary_accel(&mut self, accel: [i16; 3]) {
         // The same constant 0.34 g factory-trim stimulus, independent of
         // the direction of the static 1 g reference. ±16 g test to ±2 g.
@@ -1208,4 +1218,83 @@ fn latest_packet_drains_multi_packet_overlap_and_resets_half_full_fifo() {
     let diag = physical_offset.initialize_with_diagnostics(&image).unwrap();
     assert_eq!(diag.bias, dmp::BiasCalibration::Both);
     assert_eq!(diag.regular.unwrap().gravity_bad_count, 0);
+}
+
+#[test]
+fn handheld_gyro_only_calibrates_under_upright_tremor_without_baking_tilt_into_accel_bias() {
+    let image = test_image();
+    let mut handheld = MockBus::new();
+    // Simulate physical YB-BST01 held upright by hand: Z ≈ 1859 counts at ±16 g,
+    // ~3° hand-held forward tilt (Y ≈ 97 counts), +1.5 dps X gyro zero bias
+    // (~197 counts at ±250 dps), plus ±150 accel / ±400 gyro peak-to-peak hand tremor
+    // that would fail workbench initialize_with_diagnostics (82 / 196 span limit).
+    handheld.set_stationary_accel([15, 97, 1859]);
+    for (idx, packet) in handheld.regular_packets.iter_mut().enumerate() {
+        let wave = if idx % 2 == 0 { 1 } else { -1 };
+        packet[0] += 140 * wave;
+        packet[1] -= 130 * wave;
+        packet[2] += 150 * wave; // dips to 1709 (< 1815 workbench floor)
+        packet[3] = 197 + 380 * wave; // 760 p2p > 196 workbench limit
+        packet[4] = -85 - 320 * wave;
+        packet[5] = 40 + 260 * wave;
+    }
+    for (idx, packet) in handheld.stimulated_packets.iter_mut().enumerate() {
+        let wave = if idx % 2 == 0 { 1 } else { -1 };
+        packet[0] += 120 * wave;
+        packet[1] -= 110 * wave;
+        packet[2] += 130 * wave;
+        packet[3] = 197 + 3275 + 350 * wave;
+        packet[4] = -85 - 3275 - 300 * wave;
+        packet[5] = 40 + 3275 + 250 * wave;
+    }
+    // Post-restore instantaneous sample with hand-held tilt + +2.8 dps tremor delta.
+    handheld.post_sample = [15 * 8 + 900, 97 * 8 - 800, 1859 * 8 + 1100, 62, -25, 18];
+
+    // Strict workbench calibration rejects this tremor with Motion/Gravity,
+    // whereas handheld gyro-only mode calibrates GyroOnly and never touches accel bias!
+    let mut strict = MockBus::new();
+    strict.regular_packets = handheld.regular_packets.clone();
+    strict.stimulated_packets = handheld.stimulated_packets.clone();
+    strict.post_sample = handheld.post_sample;
+    let strict_diag = strict.initialize_with_diagnostics(&image).unwrap();
+    assert_eq!(strict_diag.bias, dmp::BiasCalibration::None);
+
+    let diag = handheld
+        .initialize_gyro_bias_with_diagnostics(&image)
+        .unwrap();
+    assert_eq!(diag.bias, dmp::BiasCalibration::GyroOnly);
+    assert_eq!(diag.stage, dmp::BiasStage::Applied);
+    assert_eq!(diag.reason, dmp::BiasReason::GyroOnly);
+    // DMP accel bias region (0x294..0x2a0) MUST remain untouched even when level!
+    assert_eq!(&handheld.memory[0x294..0x2a0], &image[0x294..0x2a0]);
+    assert_ne!(&handheld.memory[0x3d0..0x3dc], &image[0x3d0..0x3dc]);
+
+    // Even a dead-flat horizontal workbench car in handheld_gyro_only mode
+    // writes GyroOnly (never accel bias).
+    let mut flat = MockBus::new();
+    let flat_diag = flat.initialize_gyro_bias_with_diagnostics(&image).unwrap();
+    assert_eq!(flat_diag.bias, dmp::BiasCalibration::GyroOnly);
+    assert_eq!(&flat.memory[0x294..0x2a0], &image[0x294..0x2a0]);
+    assert_ne!(&flat.memory[0x3d0..0x3dc], &image[0x3d0..0x3dc]);
+
+    // Unsettled ±2 g scale outlier and genuine > 8 dps rotation are still rejected!
+    let mut outlier = MockBus::new();
+    outlier.regular_packets[0] = [0, 8552, 13976, 0, 0, 0];
+    let out_diag = outlier
+        .initialize_gyro_bias_with_diagnostics(&image)
+        .unwrap();
+    assert_eq!(out_diag.bias, dmp::BiasCalibration::None);
+    assert_eq!(out_diag.stage, dmp::BiasStage::Regular);
+    assert_eq!(out_diag.reason, dmp::BiasReason::Gravity);
+    assert_eq!(out_diag.regular.unwrap().gravity_bad_count, 1);
+
+    let mut spinning = MockBus::new();
+    for p in &mut spinning.regular_packets {
+        p[3] = 1200; // > 8 dps
+    }
+    let spin_diag = spinning
+        .initialize_gyro_bias_with_diagnostics(&image)
+        .unwrap();
+    assert_eq!(spin_diag.bias, dmp::BiasCalibration::None);
+    assert_eq!(spin_diag.reason, dmp::BiasReason::GyroRange);
 }

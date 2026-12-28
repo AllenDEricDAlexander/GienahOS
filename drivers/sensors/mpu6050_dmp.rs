@@ -319,7 +319,25 @@ pub fn initialize_with_diagnostics(
     mut delay_ms: impl FnMut(u32),
 ) -> Result<BiasDiagnostics, HalError> {
     prepare(bus, image, &mut delay_ms)?;
-    let diagnostics = bias::run_self_test(bus, &mut delay_ms)?;
+    let diagnostics = bias::run_self_test(bus, &mut delay_ms, false)?;
+    enable_dmp(bus, &mut delay_ms)?;
+    Ok(diagnostics)
+}
+
+/// Handheld-tolerant gyro-only startup bias calibration for self-balancing
+/// vehicles powered on while held upright by hand.
+///
+/// Relaxes workbench peak-to-peak tremor gates (~0.20 g / ~8 dps) so stationary
+/// gyro zero offset is calibrated reliably under natural hand-held micro-tremor
+/// while never writing accelerometer bias (`BiasCalibration::GyroOnly`),
+/// preventing any initial hand-held tilt from shifting vertical zero.
+pub fn initialize_gyro_bias_with_diagnostics(
+    bus: &mut dyn I2cBus,
+    image: &[u8],
+    mut delay_ms: impl FnMut(u32),
+) -> Result<BiasDiagnostics, HalError> {
+    prepare(bus, image, &mut delay_ms)?;
+    let diagnostics = bias::run_self_test(bus, &mut delay_ms, true)?;
     enable_dmp(bus, &mut delay_ms)?;
     Ok(diagnostics)
 }

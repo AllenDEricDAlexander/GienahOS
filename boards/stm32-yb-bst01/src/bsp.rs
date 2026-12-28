@@ -61,7 +61,7 @@ impl Sensor {
         let mut bias = dmp::BiasCalibration::None;
         let online = bus.as_mut().and_then(|bus| {
             bus.recover_bus().ok()?;
-            let diag = dmp::initialize_with_diagnostics(bus, DMP_IMAGE, delay).ok()?;
+            let diag = dmp::initialize_gyro_bias_with_diagnostics(bus, DMP_IMAGE, delay).ok()?;
             bias = diag.bias;
             kinfo!(
                 "DMP stage={} reason={} FIFO={}/{} failAG={}/{}",

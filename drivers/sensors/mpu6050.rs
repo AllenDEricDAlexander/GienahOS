@@ -1,6 +1,6 @@
 //! MPU6050 six-axis motion sensor, using its 7-bit I²C address (0x68/0x69).
 //!
-//! Fixed configuration for polling: 50 Hz, ~20 Hz low-pass filter, ±2 g,
+//! Default polling configuration: 50 Hz, ~20 Hz low-pass filter, ±2 g,
 //! ±2000 °/s. See the InvenSense register map RM-MPU-6000A-00, rev. 4.0,
 //! sections 4.2–4.5, 4.18–4.20, 4.29–4.31 and 4.34.
 
@@ -15,7 +15,10 @@ const CONFIG: u8 = 0x1a;
 const GYRO_CONFIG: u8 = 0x1b;
 const ACCEL_CONFIG: u8 = 0x1c;
 const FIFO_EN: u8 = 0x23;
+const INT_PIN_CFG: u8 = 0x37;
 const INT_ENABLE: u8 = 0x38;
+const INT_STATUS: u8 = 0x3a;
+const DATA_READY: u8 = 1;
 const USER_CTRL: u8 = 0x6a;
 const ACCEL_XOUT_H: u8 = 0x3b;
 
@@ -71,6 +74,7 @@ fn round_div(value: i32, divisor: i32) -> i32 {
 pub struct Mpu6050 {
     address: u8,
     initialized: bool,
+    high_rate: bool,
 }
 
 impl Mpu6050 {
@@ -82,6 +86,31 @@ impl Mpu6050 {
         Self {
             address,
             initialized: false,
+            high_rate: false,
+        }
+    }
+
+    /// Configure the raw sensor for closed-loop control: 1 kHz output and
+    /// 94 Hz gyro / 98 Hz accel bandwidth. Both full-scale ranges remain
+    /// identical to the default polling configuration.
+    pub const fn new_high_rate(address: u8) -> Self {
+        Self {
+            address,
+            initialized: false,
+            high_rate: true,
+        }
+    }
+
+    fn configured_value(&self, reg: u8, default: u8) -> u8 {
+        if self.high_rate {
+            match reg {
+                SMPLRT_DIV => 0,
+                CONFIG => 0x02,
+                INT_ENABLE => DATA_READY,
+                _ => default,
+            }
+        } else {
+            default
         }
     }
 
@@ -128,11 +157,20 @@ impl Mpu6050 {
         // Select the internal oscillator before enabling the axes. This
         // also works when the previous configuration put X gyro in standby.
         self.write_register(bus, PWR_MGMT_1, 0x00)?;
+        if self.high_rate {
+            // Read INT_STATUS explicitly to clear the DATA_RDY latch.
+            // Disable INT_RD_CLEAR left over from any previous firmware.
+            self.write_register(bus, INT_PIN_CFG, 0)?;
+            if self.read_register(bus, INT_PIN_CFG)? & 0xfe != 0 {
+                return Err(HalError::ProtocolError);
+            }
+        }
         for (reg, value, _) in POLLING_CONFIG {
-            self.write_register(bus, reg, value)?;
+            self.write_register(bus, reg, self.configured_value(reg, value))?;
         }
         for (reg, value, mask) in POLLING_CONFIG {
-            if self.read_register(bus, reg)? & mask != value {
+            let expected = self.configured_value(reg, value);
+            if self.read_register(bus, reg)? & mask != expected {
                 return Err(HalError::ProtocolError);
             }
         }
@@ -155,6 +193,32 @@ impl Mpu6050 {
             return Err(error);
         }
         Ok(MotionSample::from_registers(data))
+    }
+
+    /// Read INT_STATUS and the 14-byte coherent sample in one burst.
+    /// None means the sensor has not produced another sample since its
+    /// previous DATA_RDY status read. A bus failure requires reinitialization.
+    /// This method requires the high-rate configuration, and callers should
+    /// not interleave ordinary sample() reads with fresh-sample reads.
+    pub fn sample_fresh(&mut self, bus: &mut dyn I2cBus) -> Result<Option<MotionSample>, HalError> {
+        self.check_address()?;
+        if !self.initialized {
+            return Err(HalError::NotAttached);
+        }
+        if !self.high_rate {
+            return Err(HalError::Unsupported);
+        }
+        let mut data = [0; 15];
+        if let Err(error) = bus.write_read(self.address, &[INT_STATUS], &mut data) {
+            self.initialized = false;
+            return Err(error);
+        }
+        if data[0] & DATA_READY == 0 {
+            return Ok(None);
+        }
+        let mut registers = [0; 14];
+        registers.copy_from_slice(&data[1..]);
+        Ok(Some(MotionSample::from_registers(registers)))
     }
 }
 
@@ -233,8 +297,50 @@ mod tests {
             self.record(addr7, Operation::Read(wr[0], rd.len()))?;
             let start = usize::from(wr[0]);
             rd.copy_from_slice(&self.registers[start..start + rd.len()]);
+            if wr[0] == INT_STATUS {
+                self.registers[usize::from(INT_STATUS)] = 0;
+            }
             Ok(())
         }
+    }
+
+    #[test]
+    fn high_rate_configuration_and_fresh_sample_preserve_default_polling() {
+        let mut bus = MockBus::new(0x68);
+        let mut sensor = Mpu6050::new_high_rate(0x68);
+        bus.registers[usize::from(INT_PIN_CFG)] = 0x10;
+        sensor.initialize(&mut bus).unwrap();
+        for (reg, expected) in [
+            (SMPLRT_DIV, 0),
+            (CONFIG, 2),
+            (INT_ENABLE, 1),
+            (INT_PIN_CFG, 0),
+        ] {
+            assert_eq!(bus.registers[usize::from(reg)], expected);
+        }
+
+        bus.set_sample([0, 16384, 0, 0, 164, 0, 0]);
+        assert_eq!(sensor.sample_fresh(&mut bus), Ok(None));
+        bus.registers[usize::from(INT_STATUS)] = DATA_READY;
+        let sample = sensor.sample_fresh(&mut bus).unwrap().unwrap();
+        assert_eq!(sample.accel_mg, [0, 1000, 0]);
+        assert_eq!(sample.gyro_mdps, [10_000, 0, 0]);
+        assert_eq!(sensor.sample_fresh(&mut bus), Ok(None));
+        assert_eq!(
+            bus.operations.last(),
+            Some(&Operation::Read(INT_STATUS, 15))
+        );
+        bus.fail_at = Some((bus.operations.len(), HalError::Timeout));
+        assert_eq!(sensor.sample_fresh(&mut bus), Err(HalError::Timeout));
+        assert_eq!(sensor.sample_fresh(&mut bus), Err(HalError::NotAttached));
+
+        let mut polling = Mpu6050::new(0x68);
+        bus.fail_at = None;
+        polling.initialize(&mut bus).unwrap();
+        assert_eq!(bus.registers[usize::from(SMPLRT_DIV)], 19);
+        assert_eq!(bus.registers[usize::from(CONFIG)], 4);
+        assert_eq!(bus.registers[usize::from(INT_ENABLE)], 0);
+        assert_eq!(polling.sample_fresh(&mut bus), Err(HalError::Unsupported));
     }
 
     #[test]

@@ -1,0 +1,9 @@
+[package]
+name = "gienah-balance"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "GienahOS YB-BST01 two-wheel balance controller and serial protocol"
+
+[dependencies]
+libm = { version = "0.2.16", default-features = false }

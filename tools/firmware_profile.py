@@ -12,11 +12,17 @@ ESP = "esp8266-nodemcu"
 SDK = "esp8266-onboard-wifi"
 ARM = "stm32-bluepill"
 STM32_CORE = "stm32f103-core"
-STM32 = {ARM: "stm32f103c8", STM32_CORE: "stm32f103ze"}
-STM32_PACKAGES = {ARM: "gienah-board-stm32f103", STM32_CORE: "gienah-board-stm32f103-core"}
+YB_BST01 = "stm32-yb-bst01"
+STM32 = {ARM: "stm32f103c8", STM32_CORE: "stm32f103ze", YB_BST01: "stm32f103c8"}
+STM32_PACKAGES = {
+    ARM: "gienah-board-stm32f103",
+    STM32_CORE: "gienah-board-stm32f103-core",
+    YB_BST01: "gienah-board-stm32-yb-bst01",
+}
 BOARDS = (ESP, SDK, *STM32)
 GIENAH_NODE = "gienah-node"
 GIENAH_PANEL = "gienah-panel"
+GIENAH_BALANCE = "gienah-balance"
 PANEL_SERVICES = {"shell", "led-effect", "tft-display"}
 IOT_BASE_SERVICES = {"led-effect", "wifi-scan"}
 IOT_SERVICES = IOT_BASE_SERVICES | {"http-server", "mqtt-client", "ota"}
@@ -65,6 +71,10 @@ class Plan:
         return self.app == GIENAH_PANEL
 
     @property
+    def balance(self):
+        return self.app == GIENAH_BALANCE
+
+    @property
     def web(self):
         return "http-server" in self.services
 
@@ -108,7 +118,7 @@ def named_set(section, allowed):
 def resolve_workloads(data):
     if "app" in data:
         app = data["app"].get("name")
-        if app not in (GIENAH_NODE, GIENAH_PANEL):
+        if app not in (GIENAH_NODE, GIENAH_PANEL, GIENAH_BALANCE):
             raise ValueError(f"Unsupported app.name {app!r}")
         services = named_set(data.get("services", {}), SERVICES)
     else:
@@ -170,6 +180,9 @@ def resolve(data, board, name, qemu=False):
     drivers = named_set(data.get("drivers", {}), {"ssd1306", "esp-at", "hspi"})
     net = app == GIENAH_NODE
     panel = app == GIENAH_PANEL
+    balance = app == GIENAH_BALANCE
+    if balance != (board == YB_BST01):
+        raise ValueError("Gienah Balance and the YB-BST01 board must be selected together")
     if panel and board != STM32_CORE:
         raise ValueError("Gienah Panel requires the STM32F103ZET6 four-key board")
     web = "http-server" in services
@@ -184,17 +197,23 @@ def resolve(data, board, name, qemu=False):
         if not (web and mqtt):
             raise ValueError("panel-link gateway requires http-server and mqtt-client")
         drivers.update(("qemu-openeth", "ns16550") if qemu else ("uart0-swap", "onboard-wifi"))
-    secondary = flag("bootloader", "enabled", True)
-    simulated_loader = flag("bootloader", "qemu_enabled", secondary)
-    if qemu:
-        secondary = simulated_loader
+    physical_loader = flag("bootloader", "enabled", True)
+    simulated_loader = flag("bootloader", "qemu_enabled", physical_loader)
+    secondary = simulated_loader if qemu else physical_loader
     rollback = flag("bootloader", "rollback", False)
     demo = flag("os", "demo", False)
     watchdog = flag("os", "watchdog", True)
     files = data.get("os", {}).get("filesystem", "off")
     if files not in ("off", "ram", "flash"):
         raise ValueError("os.filesystem must be off, ram or flash")
-    if not services and not demo:
+    if balance:
+        if services or drivers or physical_loader or simulated_loader or not watchdog or files != "off":
+            raise ValueError("YB-BST01 requires direct boot, watchdog and exclusive peripherals")
+        if qemu:
+            drivers.update(("pl011-uart0", "sim-balance-plant"))
+        else:
+            drivers.update(("mpu6050", "tb6612fng", "tim3-encoder", "tim4-encoder", "usart3", "adc1-vm", "pc13-status"))
+    if not services and not demo and not balance:
         raise ValueError("Select an application, shell or demo workload")
     if demo and app is not None:
         raise ValueError("The RTOS demo cannot be combined with an application")
@@ -281,6 +300,10 @@ def resolve(data, board, name, qemu=False):
     task_stacks = {}
     if not sdk:
         task_stacks["IDLE"] = 1024
+        if balance:
+            task_stacks["balance"] = 4096
+            if not qemu:
+                task_stacks["balance_imu"] = 2048
         if shell:
             task_stacks["os_shell"] = 5120 if panel else 2304 if arm else 3328
         if demo:
@@ -303,14 +326,14 @@ def resolve(data, board, name, qemu=False):
                 4608 if ota else 3072 if mqtt else 2304
             )
     needed = len(task_stacks) + int(rollback)
-    static = {"IDLE", "tft_anim", "panel_keys", "panel_signal", "panel_sense", "panel_io"}
+    static = {"IDLE", "tft_anim", "panel_keys", "panel_signal", "panel_sense", "panel_io", "balance", "balance_imu"}
     dynamic = [size for task, size in task_stacks.items() if task not in static]
     reserved = sum(dynamic) + 64 * len(dynamic)
     max_tasks = limit("max_tasks", 12, 4, 32)
     max_timers = limit("max_timers", 4, 1, 32)
     period = limit("time_slice_ticks", 5, 1, 1000)
     limit("tick_hz", 1000, 1000, 1000)
-    default_heap = {SDK: 1024, ARM: 6144, STM32_CORE: 16384, ESP: 20480}
+    default_heap = {SDK: 1024, ARM: 6144, STM32_CORE: 16384, ESP: 20480, YB_BST01: 2048}
     heap = limit("heap_bytes", default_heap[board], 1024, 65536)
     if qemu:
         heap = limit("qemu_heap_bytes", heap, 1024, 65536)

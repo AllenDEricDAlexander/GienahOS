@@ -15,9 +15,9 @@ import subprocess
 import sys
 import time
 
-from firmware_profile import ARM, ESP, STM32_CORE, load
+from firmware_profile import ARM, ESP, STM32_CORE, YB_BST01, load
 
-from firmware import build, qemu_command, verify
+from firmware import build, qemu_command, run_balance_test, verify
 
 MATRIX = {
     "xtensa": (
@@ -38,6 +38,7 @@ MATRIX = {
     ),
     "arm": (ARM, ("core", "diagnostics", "dual-slot")),
     "stm32-core": (STM32_CORE, ("core", "diagnostics", "files", "panel", "panel-boot")),
+    "balance": (YB_BST01, ("balance",)),
 }
 
 
@@ -606,6 +607,7 @@ def exercise_button(s):
 
 
 def test_plan(plan, image):
+    check(not plan.balance, "Use the dedicated balance UART replay test")
     verify(plan, image)
     esp = plan.board == ESP
     demo = "demo" in plan.features
@@ -734,7 +736,7 @@ def test_plan(plan, image):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "targets", nargs="*", help="xtensa, arm (BluePill), stm32-core or all by default"
+        "targets", nargs="*", help="xtensa, arm (BluePill), stm32-core, balance or all by default"
     )
     parser.add_argument(
         "--reuse", action="store_true", help="Verify and run previous profile builds"
@@ -755,7 +757,10 @@ def main():
                 image = folder / startup_file(plan)
             else:
                 image = build(plan)
-            total += test_plan(plan, image)
+            if plan.balance:
+                run_balance_test(plan, image)
+            else:
+                total += test_plan(plan, image)
             count += 1
     print(f"[QEMU] PASS {count} firmware combinations, {total} shell transactions")
 

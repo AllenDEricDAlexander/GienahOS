@@ -9,7 +9,7 @@ import struct
 import subprocess
 import sys
 
-from firmware_profile import ARM, ESP, SDK, STM32, STM32_CORE, load
+from firmware_profile import ARM, ESP, SDK, STM32, STM32_CORE, YB_BST01, load
 from stm32_boot_image import LAYOUTS, read_serial_update
 
 from firmware import OUTPUT, ROOT, build, environment, verify
@@ -19,6 +19,7 @@ MATRIX = {
     ESP: [*ESP_PROFILES, "files", "diagnostics"],
     SDK: [*ESP_PROFILES, "node-gateway"],
     ARM: ["core", "diagnostics"],
+    YB_BST01: ["balance"],
     STM32_CORE: ["core", "diagnostics", "files", "panel", "panel-boot", "panel-paired"],
 }
 
@@ -50,6 +51,19 @@ def check_stm32(plan, meta, body):
             reset & 1 and offset < (reset & ~1) - layout["base"] < len(body),
             "Incorrect Thumb reset vector",
         )
+    if plan.board == YB_BST01:
+        require(not plan.qemu and meta["image"] == "factory.bin", "Expected physical YB-BST01 factory image")
+        require("qemu" not in plan.features and plan.boot == "direct", "YB-BST01 physical profile changed")
+        default_isr = struct.unpack_from("<I", body, 16 * 4)[0]
+        handlers = {default_isr}
+        for irq, label in [(25, "motor deadline"), (39, "Bluetooth")]:
+            handler = struct.unpack_from("<I", body, (16 + irq) * 4)[0]
+            require(
+                handler not in handlers and handler & 1
+                and 0 < (handler & ~1) - layout["base"] < len(body),
+                f"Missing {label} ISR",
+            )
+            handlers.add(handler)
     if plan.board == STM32_CORE:
         require(b"STM32F103ZET6" in body and b"LM3S" not in body, "Wrong board or simulated BSP")
         logo = (ROOT / "service/interaction/tft-display/assets/gienah.rle").read_bytes()

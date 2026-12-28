@@ -33,8 +33,12 @@ pub mod ws2812;
 ))]
 mod adc3_light;
 mod clock;
+#[cfg(all(target_arch = "arm", not(feature = "qemu")))]
+mod i2c1_remap;
 #[cfg(all(feature = "high", target_arch = "arm", not(feature = "qemu")))]
 pub use adc3_light::Stm32Adc3Light;
+#[cfg(all(target_arch = "arm", not(feature = "qemu")))]
+pub use i2c1_remap::RemappedI2c1;
 #[cfg(any(test, all(target_arch = "arm", not(feature = "qemu"))))]
 mod iwdg;
 #[cfg(any(test, all(feature = "panel-uart", target_arch = "arm")))]
@@ -62,6 +66,10 @@ pub mod sram;
 pub mod tft;
 #[cfg(all(target_arch = "arm", not(feature = "qemu")))]
 pub use rx::BufferedUart1;
+#[cfg(any(test, all(target_arch = "arm", not(feature = "qemu"))))]
+mod uart3;
+#[cfg(all(target_arch = "arm", not(feature = "qemu")))]
+pub use uart3::BufferedUart3;
 #[cfg(all(target_arch = "arm", not(feature = "qemu")))]
 mod spi;
 #[cfg(all(target_arch = "arm", not(feature = "qemu")))]

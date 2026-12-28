@@ -27,6 +27,7 @@ from firmware_profile import (
     STM32,
     STM32_CORE,
     STM32_PACKAGES,
+    YB_BST01,
     Plan,
     load,
 )
@@ -227,7 +228,28 @@ def build_esp(plan, env, cache, out):
     return binary
 
 
+def balance_dmp(env):
+    # The sensor program belongs to the user's vendor bundle. Keep it out of
+    # version control and out of the virtual board. Verify even a cached copy.
+    import prepare_balance_dmp as dmp
+    selected = env.get("GIENAH_YB_DMP")
+    path = Path(selected).expanduser() if selected else dmp.OUTPUT_DIR / "dmp-0327.bin"
+    if not selected and not path.is_file():
+        source = Path(env.get("GIENAH_BALANCE_VENDOR_ROOT", dmp.DEFAULT_SOURCE)).expanduser()
+        if source.name == "User":
+            source = source.parent
+        if not source.is_dir():
+            raise ValueError("Set GIENAH_BALANCE_VENDOR_ROOT to the original 0327 source project "
+                             "or GIENAH_YB_DMP to the verified configured DMP binary")
+        dmp.prepare(source.resolve(), "cc")
+    if not path.is_file() or digest(path) != dmp.PATCHED_HASH:
+        raise ValueError("Invalid 0327 DMP image. Re-run tools/prepare_balance_dmp.py")
+    return path.resolve()
+
+
 def build_arm(plan, env, cache, out):
+    if plan.balance and not plan.qemu:
+        env["GIENAH_YB_DMP"] = str(balance_dmp(env))
     package = STM32_PACKAGES[plan.board]
     platform = (
         "qemu-ze-single" if "qemu-single" in plan.features
@@ -296,8 +318,10 @@ def build_arm(plan, env, cache, out):
         image = stm32_boot_image.build_image(platform, loader, primary, second)
         if platform == "stm32f103ze":
             (out / "update.bin").write_bytes(stm32_boot_image.build_serial_update(primary))
+    if plan.balance and image.count(Path(env["GIENAH_YB_DMP"]).read_bytes()) != 1:
+        raise ValueError("balance image must contain exactly one verified 0327 DMP program")
     binary.write_bytes(image)
-    if plan.board == STM32_CORE and not plan.qemu:
+    if plan.board in (STM32_CORE, YB_BST01) and not plan.qemu:
         base = stm32_boot_image.LAYOUTS[platform]["base"]
         (out / "factory.hex").write_bytes(stm32_boot_image.intel_hex(base, image))
     return binary
@@ -309,7 +333,7 @@ def digest(path):
 
 def expected_artifacts(plan: Plan) -> set[str]:
     files = {"firmware.elf", startup_file(plan)}
-    if plan.board == STM32_CORE and not plan.qemu:
+    if plan.board in (STM32_CORE, YB_BST01) and not plan.qemu:
         files.add("factory.hex")
         if plan.boot == "stm32-loader":
             files.add("update.bin")
@@ -359,6 +383,12 @@ def build(plan: Plan, version: str | None = None):
                 flash_bytes=layout["size"],
                 sram_bytes=layout["ram_end"] - 0x20000000,
             )
+        if plan.balance:
+            extra_meta.update(balance_control="0327-continuous", physical_pickup=True, fault_history_ms=480, motor_order=["right", "left"],
+                              auto_balance="first-dmp-frame-on-battery-power-on",
+                              direction_flags="0x08", control_period_ms=5, speed_period_ms=40)
+            if not plan.qemu:
+                extra_meta["dmp_sha256"] = digest(Path(env["GIENAH_YB_DMP"]))
         manifest = dict(
             plan.manifest(),
             **extra_meta,
@@ -421,6 +451,32 @@ def verify(plan, image):
         verify_container_footer(image.read_bytes(), sdk=plan.board == SDK)
         if plan.ota and meta["files"]["update.bin"] != meta["files"]["factory.bin"]:
             raise ValueError("eboot OTA package differs from the factory image")
+    if plan.board == YB_BST01:
+        if plan.qemu:
+            if any(
+                (image.parent / name).exists() or (image.parent / name).is_symlink()
+                for name in ARTIFACTS
+                if name != "firmware.elf"
+            ):
+                raise ValueError("Unexpected hardware or loader artifact beside YB-BST01 QEMU ELF")
+            # The direct LM3S ELF has its vector table at address 0 and uses
+            # the full 64 KiB SRAM of lm3s6965evb. Never package it as an STM32
+            # factory image or accept an ELF built for physical peripherals.
+            payload = stm32_boot_image.read_elf_image(image, 0, 256 * 1024, 0x20010000)
+            if struct.unpack_from("<I", payload)[0] != 0x20010000:
+                raise ValueError("YB-BST01 QEMU ELF has an incorrect initial MSP")
+        else:
+            layout = stm32_boot_image.LAYOUTS[STM32[plan.board]]
+            base = layout["base"]
+            payload = stm32_boot_image.read_elf_image(
+                image.parent / "firmware.elf", base, layout["size"], layout["ram_end"]
+            )
+            if struct.unpack_from("<I", payload)[0] != layout["ram_end"]:
+                raise ValueError("YB-BST01 hardware ELF has an incorrect initial MSP")
+            if image.read_bytes() != payload:
+                raise ValueError("YB-BST01 factory image does not match the hardware ELF")
+            if (image.parent / "factory.hex").read_bytes() != stm32_boot_image.intel_hex(base, payload):
+                raise ValueError("YB-BST01 HEX does not match the direct-boot image")
     if plan.board == STM32_CORE and not plan.qemu and plan.boot == "stm32-loader":
         header, payload = stm32_boot_image.read_serial_update(
             (image.parent / "update.bin").read_bytes()
@@ -449,7 +505,22 @@ def qemu_command(plan, image):
         if plan.board in STM32
         else ["qemu-system-xtensa", "-M", "lx60-nommu", "-cpu", "lx106"]
     )
+    if plan.balance:
+        return command + [
+            "-display", "none", "-monitor", "none", "-serial", "stdio", "-kernel", str(image)
+        ]
     return command + ["-nographic", "-monitor", "none", "-kernel", str(image)]
+
+
+def run_balance_test(plan, image):
+    if not plan.balance or not plan.qemu:
+        raise ValueError("The balance replay requires a YB-BST01 QEMU profile")
+    verify(plan, image)
+    subprocess.run(
+        [sys.executable, ROOT / "tools/test_balance_qemu.py", "--image", image.resolve()],
+        cwd=ROOT,
+        check=True,
+    )
 
 
 def main():
@@ -483,16 +554,19 @@ def main():
         entry = "test_paired_system.py" if args.action == "test" else "paired_qemu.py"
         subprocess.run([sys.executable, ROOT / "tools" / entry], check=True)
         return
-    if args.action == "test" and not (plan.shell or plan.web):
-        raise ValueError("The test suite requires a shell or a headless web listener")
+    if args.action == "test" and not (plan.shell or plan.web or plan.balance):
+        raise ValueError("The test suite requires a shell, a headless web listener or a balance profile")
     image = build(plan, checked_version)
     verify(plan, image)
     if args.action == "run":
         subprocess.run(qemu_command(plan, image), check=True)
     elif args.action == "test":
-        from test_qemu import test_plan
+        if plan.balance:
+            run_balance_test(plan, image)
+        else:
+            from test_qemu import test_plan
 
-        test_plan(plan, image)
+            test_plan(plan, image)
     elif args.action == "flash":
         subprocess.run(
             [sys.executable, ROOT / "tools/flash_esp8266.py", "flash", image, "--port", args.port],

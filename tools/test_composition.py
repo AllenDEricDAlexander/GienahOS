@@ -13,6 +13,7 @@ from firmware_profile import (
     SERVICES,
     STM32,
     STM32_CORE,
+    YB_BST01,
     load,
 )
 
@@ -52,6 +53,11 @@ def graph(manifest, features=()):
 class Composition(unittest.TestCase):
     def test_optional_components_follow_the_plan(self):
         for board in BOARDS:
+            if board == YB_BST01:
+                for qemu in (False, True):
+                    with self.subTest(board=board, profile="balance", qemu=qemu):
+                        self.check_plan(load("balance", board, qemu))
+                continue
             profiles = ["core"] if board == SDK else ["core", "diagnostics"]
             if board not in STM32:
                 profiles += ["device-only", "shell-ota", "web-only", "mqtt-only", "headless", "full"]
@@ -76,7 +82,12 @@ class Composition(unittest.TestCase):
             "large-files" in packages["gienah-os-core"],
             plan.board == STM32_CORE and plan.filesystem == "flash",
         )
-        self.assertEqual(packages["gienah-service"] & SERVICES, set(plan.services))
+        self.assertEqual(packages.get("gienah-service", set()) & SERVICES, set(plan.services))
+        if plan.board == YB_BST01:
+            self.assertNotIn("gienah-bootloader-stm32", packages)
+            self.assertFalse({"demo", "shell", "fs", "iot"} & packages["gienah-os"])
+            self.assertEqual("qemu" in packages["gienah-os"], plan.qemu)
+            self.assertEqual("qemu" in packages["gienah-stm32f1-hal"], plan.qemu)
         if plan.board == STM32_CORE:
             self.assertIn("high", packages["gienah-stm32f1-hal"])
             if plan.panel:

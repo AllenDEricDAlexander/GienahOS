@@ -1,6 +1,8 @@
 """Configuration errors must fail before compilation or access to hardware."""
 
 import json
+import struct
+import sys
 import tempfile
 import tomllib
 import unittest
@@ -11,11 +13,13 @@ import xtensa_release
 from firmware_profile import (
     ARM,
     ESP,
+    GIENAH_BALANCE,
     GIENAH_NODE,
     GIENAH_PANEL,
     PROFILES,
     SDK,
     STM32_CORE,
+    YB_BST01,
     load,
     resolve,
 )
@@ -24,6 +28,157 @@ import firmware
 
 
 class Profiles(unittest.TestCase):
+    def test_balance_reserves_real_car_peripherals(self):
+        plan = load("balance")
+        self.assertEqual((plan.board, plan.app, plan.boot), (YB_BST01, GIENAH_BALANCE, "direct"))
+        self.assertEqual(plan.task_stacks, {"IDLE": 1024, "balance": 4096, "balance_imu": 2048})
+        self.assertEqual(plan.features, ("watchdog",))
+        self.assertEqual(firmware.expected_artifacts(plan), {"firmware.elf", "factory.hex", "factory.bin"})
+        self.assertTrue({"mpu6050", "tb6612fng", "usart3", "pc13-status"} <= set(plan.drivers))
+        for profile, board, qemu in [
+            ("balance", ARM, False), ("core", YB_BST01, False),
+            ("balance", ARM, True), ("core", YB_BST01, True),
+        ]:
+            with self.assertRaises(ValueError):
+                load(profile, board, qemu)
+        data = tomllib.loads(PROFILES["balance"].read_text())
+        for extra in (
+            {"os": {"watchdog": False}},
+            {"os": {"demo": True}},
+            {"bootloader": {"enabled": True}},
+            {"bootloader": {"enabled": True, "qemu_enabled": False}},
+            {"bootloader": {"enabled": False, "qemu_enabled": True}},
+            {"services": {"enabled": ["shell"]}},
+            {"drivers": {"enabled": ["ssd1306"]}},
+        ):
+            for qemu in (False, True):
+                with self.subTest(extra=extra, qemu=qemu), self.assertRaises(ValueError):
+                    resolve({**data, **extra}, YB_BST01, "unsafe", qemu)
+
+    def test_balance_qemu_preserves_app_and_replaces_only_board_io(self):
+        physical = load("balance")
+        simulated = load("balance", qemu=True)
+        self.assertTrue(simulated.balance)
+        self.assertEqual((simulated.board, simulated.app), (physical.board, physical.app))
+        self.assertEqual(simulated.boot, "direct")
+        self.assertEqual(simulated.features, ("qemu", "watchdog"))
+        self.assertEqual(simulated.drivers, ("pl011-uart0", "sim-balance-plant"))
+        self.assertFalse(simulated.services)
+        self.assertEqual({**simulated.task_stacks, "balance_imu": 2048}, physical.task_stacks)
+        self.assertEqual(simulated.limits(), physical.limits())
+        self.assertEqual(firmware.startup_file(simulated), "firmware.elf")
+        self.assertEqual(firmware.expected_artifacts(simulated), {"firmware.elf"})
+        self.assertEqual(
+            firmware.qemu_command(simulated, "firmware.elf"),
+            ["qemu-system-arm", "-M", "lm3s6965evb", "-cpu", "cortex-m3",
+             "-display", "none", "-monitor", "none", "-serial", "stdio", "-kernel", "firmware.elf"],
+        )
+        with self.assertRaises(ValueError):
+            firmware.qemu_command(physical, "factory.bin")
+
+    def test_balance_cli_dispatches_dedicated_replay_after_build(self):
+        plan = load("balance", qemu=True)
+        image = Path("target/firmware/stm32-yb-bst01/balance/qemu/direct/firmware.elf")
+        with (
+            patch.object(sys, "argv", ["firmware.py", "test", "--profile", "balance"]),
+            patch("firmware.build", return_value=image) as build,
+            patch("firmware.verify") as verify,
+            patch("firmware.run_balance_test") as replay,
+        ):
+            firmware.main()
+            build.assert_called_once_with(plan, None)
+            verify.assert_called_once_with(plan, image)
+            replay.assert_called_once_with(plan, image)
+        with patch("firmware.verify") as verify, patch("firmware.subprocess.run") as run:
+            firmware.run_balance_test(plan, image)
+            verify.assert_called_once_with(plan, image)
+            run.assert_called_once_with(
+                [sys.executable, firmware.ROOT / "tools/test_balance_qemu.py", "--image", image.resolve()],
+                cwd=firmware.ROOT,
+                check=True,
+            )
+        with self.assertRaises(ValueError):
+            firmware.run_balance_test(load("balance"), image)
+        with self.assertRaises(ValueError):
+            firmware.run_balance_test(load("core", ARM, True), image)
+
+    def test_balance_artifacts_cannot_mix_simulated_and_physical_elfs(self):
+        def elf_at(base, stack):
+            # Minimal ARM ELF with a Thumb reset vector and a single PT_LOAD.
+            reset = base + 9
+            payload = struct.pack("<II", stack, reset) + bytes(56)
+            header = struct.pack(
+                "<16sHHIIIIIHHHHHH", b"\x7fELF\x01\x01\x01", 2, 40, 1, reset,
+                52, 0, 0, 52, 32, 1, 0, 0, 0,
+            )
+            program = struct.pack("<IIIIIIII", 1, 84, base, base, 64, 64, 5, 4)
+            return header + program + payload, payload
+
+        physical = load("balance")
+        simulated = load("balance", qemu=True)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            hardware_dir = root / "hardware"
+            qemu_dir = root / "qemu"
+            hardware_dir.mkdir()
+            qemu_dir.mkdir()
+            hardware_elf = hardware_dir / "firmware.elf"
+            hardware_image = hardware_dir / "factory.bin"
+            hardware_hex = hardware_dir / "factory.hex"
+            qemu_image = qemu_dir / "firmware.elf"
+            hardware_code, payload = elf_at(0x08000000, 0x20005000)
+            qemu_code, _ = elf_at(0, 0x20010000)
+            hardware_elf.write_bytes(hardware_code)
+            hardware_image.write_bytes(payload)
+            hardware_hex.write_bytes(firmware.stm32_boot_image.intel_hex(0x08000000, payload))
+            qemu_image.write_bytes(qemu_code)
+
+            def manifest(plan, image, extra=()):
+                files = {
+                    name: {
+                        "bytes": (image.parent / name).stat().st_size,
+                        "sha256": firmware.digest(image.parent / name),
+                    }
+                    for name in firmware.expected_artifacts(plan) | set(extra)
+                }
+                (image.parent / "manifest.json").write_text(
+                    json.dumps(dict(plan.manifest(), image=image.name, files=files))
+                )
+
+            manifest(physical, hardware_image)
+            manifest(simulated, qemu_image)
+            firmware.verify(physical, hardware_image)
+            firmware.verify(simulated, qemu_image)
+            with self.assertRaisesRegex(ValueError, "do not match"):
+                firmware.verify(simulated, hardware_image)
+            with self.assertRaisesRegex(ValueError, "do not match"):
+                firmware.verify(physical, qemu_image)
+
+            # Even a matching manifest and hash cannot disguise the wrong link layout.
+            qemu_image.write_bytes(hardware_code)
+            manifest(simulated, qemu_image)
+            with self.assertRaises(ValueError):
+                firmware.verify(simulated, qemu_image)
+            hardware_elf.write_bytes(qemu_code)
+            manifest(physical, hardware_image)
+            with self.assertRaises(ValueError):
+                firmware.verify(physical, hardware_image)
+
+            # The QEMU ELF uses all of the emulated SRAM, not a physical 20 KiB layout.
+            qemu_image.write_bytes(elf_at(0, 0x20005000)[0])
+            manifest(simulated, qemu_image)
+            with self.assertRaisesRegex(ValueError, "initial MSP"):
+                firmware.verify(simulated, qemu_image)
+
+            qemu_image.write_bytes(qemu_code)
+            (qemu_dir / "factory.bin").write_bytes(payload)
+            manifest(simulated, qemu_image)
+            with self.assertRaisesRegex(ValueError, "Unexpected hardware or loader artifact"):
+                firmware.verify(simulated, qemu_image)
+            manifest(simulated, qemu_image, ("factory.bin",))
+            with self.assertRaisesRegex(ValueError, "Incomplete or unexpected"):
+                firmware.verify(simulated, qemu_image)
+
     def test_zet6_is_independent_of_bluepill_and_esp(self):
         for qemu in (False, True):
             for name in ("core", "diagnostics", "files"):
@@ -96,11 +251,14 @@ class Profiles(unittest.TestCase):
     def test_minimum_is_exact_aligned_heap_requirement(self):
         for profile in PROFILES:
             plan = load(profile, qemu=True)
-            static = {"IDLE", "tft_anim", "panel_keys", "panel_signal", "panel_sense", "panel_io"}
+            static = {"IDLE", "tft_anim", "panel_keys", "panel_signal", "panel_sense", "panel_io", "balance"}
             budget = sum(size + 64 for task, size in plan.task_stacks.items() if task not in static)
             self.assertEqual(plan.heap_min_bytes % 16, 0)
             self.assertGreaterEqual(plan.heap_min_bytes * 7, budget * 8)
-            self.assertLess((plan.heap_min_bytes - 16) * 7, budget * 8)
+            if budget:
+                self.assertLess((plan.heap_min_bytes - 16) * 7, budget * 8)
+            else:
+                self.assertEqual(plan.heap_min_bytes, 1024)
 
     def test_isolated_features(self):
         for board in (ESP, SDK):
@@ -203,7 +361,9 @@ class Profiles(unittest.TestCase):
             data = tomllib.loads(PROFILES[profile].read_text())
             self.assertNotIn("apps", data)
             if "app" in data:
-                expected = GIENAH_PANEL if PROFILES[profile].parent.parent.name == "panel" else GIENAH_NODE
+                expected = {"panel": GIENAH_PANEL, "balance": GIENAH_BALANCE, "iot-node": GIENAH_NODE}[
+                    PROFILES[profile].parent.parent.name
+                ]
                 self.assertEqual(data["app"], {"name": expected})
 
     def test_paired_profiles_isolate_console_and_gateway_transports(self):

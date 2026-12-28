@@ -8,6 +8,8 @@ GienahOS 是面向单核 MCU 的 Rust `no_std` 实时操作系统。应用、驱
 
 ## 先运行一块板
 
+[亚博 YB-BST01 平衡车](firmware/balance/README.md)使用独立的 `balance` 固件。车端负责姿态和轮速闭环，Mac 遥控器通过蓝牙串口收发驾驶目标、参数和遥测。无需超声波。0327 CONT 自动平衡版采用 M1 右、M2 左。电池冷启动后从控制首帧进入闭环，可能立即满功率出力，无需蓝牙。自动模式跌倒停转后，扶正也可能重新出力。首次试车先备份，仅 USB 供电时核对轮组，电池测试时两轮接地并做好防倒限位。可以先在 Mac 选择「本地演示」体验操作。
+
 在仓库根目录执行。主机工具使用 macOS 或 Linux、Python 3.11+、GNU Make、rustup 和 stable Rust。Cortex-M3 需要 `thumbv7m-none-eabi`。ESP8266 需要带 LX106 后端和 `rust-src` 的 `esp` 工具链、Xtensa LX106 GNU 工具及 Arduino ESP8266 3.x 平台。构建脚本搜索 `~/Library/Arduino15` 和 `~/.arduino15`。QEMU 测试需要 `qemu-system-xtensa` 和 `qemu-system-arm`，主机桥接测试需要支持 ASan 和 UBSan 的 C 编译器，页面 JavaScript 测试使用 Node.js。
 
 ```sh
@@ -35,6 +37,7 @@ make qemu PROFILE=lab
 | [drivers/](drivers/lib.rs) | SSD1306、串口 AT Wi-Fi、BLE、ESP-AT 多连接网络驱动 |
 | [service/](service/lib.rs) | 按需启用的 [TFT 显示](service/interaction/tft-display/mod.rs)、灯效、[HTTP 服务器](service/net/http-server/runtime.rs)、[MQTT 客户端](service/net/mqtt-client/runtime.rs)、Wi-Fi 扫描、Shell、OTA |
 | [app/gienah-panel/](app/gienah-panel/src/lib.rs) | Gienah Panel 面板应用。管理按键与触控、NEC 遥控、点阵、灯组、声光提醒、RTC、六轴和光敏采样 |
+| [app/gienah-balance/](app/gienah-balance/src/lib.rs) | Gienah Balance 平衡车应用。姿态估计、角度 PD、速度 PI、安全状态机和[蓝牙协议](firmware/balance/PROTOCOL.md) |
 | [app/gienah-node/](app/gienah-node/src/lib.rs) | Gienah Node 端侧应用。管理设备状态、配网、按键和显示、Web 控制台、MQTT 指令与遥测、升级策略 |
 | [firmware/](firmware/) | 选择板卡配置、一个应用及所需服务。[IoT 固件](firmware/iot-node/Cargo.toml)负责选配，[启动代码](firmware/iot-node/src/runtime.rs)编排 RTOS 任务或 SDK 轮询 |
 | [os/](os/src/lib.rs) | 板级兼容入口，保留 `gienah_os::device`、`drivers` 和按功能启用的 `shell`、`iot` 导入 |
@@ -74,12 +77,14 @@ cargo test -p gienah-node --features shell,web,mqtt,ota
 | `esp8266-nodemcu` | 原生 Xtensa LX106 抢占内核 | 常规网络配置自动加入外接 ESP-AT，GPIO14 TX、GPIO12 RX、38400 波特。4 MiB Flash，默认 ROM → eboot → 应用 |
 | `esp8266-onboard-wifi` | Espressif NONOS SDK 回调驱动 Rust 服务 | 使用板载 2.4 GHz、C 桥接与 lwIP2。SDK 管理调度与看门狗，使用 eboot。此目标仅做硬件构建和主机桥接测试 |
 | `stm32-bluepill` | 原生 Cortex-M3 抢占内核 | STM32F103C8，64 KiB Flash、20 KiB SRAM。可启用独立二级引导。当前 BSP 没有网络后端和外部 NOR |
+| [`stm32-yb-bst01`](boards/stm32-yb-bst01/src/bsp.rs) | STM32F103C8，72 MHz | 亚博 v3.0，MPU6050、双编码器、TB6612、蓝牙串口，直启 |
 | [`stm32f103-core`](boards/stm32f103-core/README.md) | STM32F103ZET6，Cortex-M3，72 MHz | 512 KiB 片内 Flash、64 KiB 片内 SRAM。USART1 中断接收、ADC、TIM2 PWM、24C02、W25Q128/GD25Q128、FSMC 外部 SRAM、TFT 和面板 SDIO。无网络后端 |
 
 | 内置配置 | 选入内容 | 支持范围 |
 | --- | --- | --- |
-| [core](firmware/core/profiles/core.toml) | Shell、看门狗、默认引导路径 | 全部板卡 |
-| [diagnostics](firmware/core/profiles/diagnostics.toml) | Shell、演示任务、可选外接 OLED、RAM 文件，直启 | 原生 ESP8266、两种 STM32 |
+| [core](firmware/core/profiles/core.toml) | Shell、看门狗、默认引导路径 | 两种 ESP8266、BluePill、ZET6 核心板 |
+| [diagnostics](firmware/core/profiles/diagnostics.toml) | Shell、演示任务、可选外接 OLED、RAM 文件，直启 | 原生 ESP8266、BluePill、ZET6 核心板 |
+| [balance](firmware/balance/profiles/balance.toml) | 200 Hz 平衡任务、蓝牙控制、看门狗，配合 [Mac 遥控器](tools/balance-mac/) | `stm32-yb-bst01` 实板和 Cortex-M3 QEMU 闭环测试 |
 | [panel](firmware/panel/profiles/panel.toml) | Gienah Panel、触屏监测、四键、声光、点阵、八路灯、RTC、NEC、六轴、光敏、PA1 输入、Shell、Flash 文件和日志、EEPROM 偏好、TF 卡，直启 | `stm32f103-core` 的普中 F103-Z400 四键接线 |
 | [panel-boot](firmware/panel/profiles/panel-boot.toml) | 同一面板应用，增加单槽引导、串口升级和中断恢复 | 普中 F103-Z400 |
 | [panel-paired](firmware/panel/profiles/panel-paired.toml) | 双板面板，独立 USART3、通信页、采样和调光，实板保留单槽引导 | 普中 F103-Z400 |
@@ -154,6 +159,8 @@ Gienah Node 自动引入 `led-effect` 和 `wifi-scan`。其余服务按配置启
 make firmware BOARD=esp8266-nodemcu PROFILE=full
 make firmware BOARD=esp8266-onboard-wifi PROFILE=headless
 make firmware BOARD=stm32-bluepill PROFILE=core
+make test-profile PROFILE=balance  # QEMU 运行 0327 控制回放与闭环模型
+make firmware PROFILE=balance      # 本地亚博 0327 资料提供 MPU6050 DMP 程序
 make firmware BOARD=stm32f103-core PROFILE=diagnostics
 make firmware BOARD=stm32f103-core PROFILE=panel
 ```

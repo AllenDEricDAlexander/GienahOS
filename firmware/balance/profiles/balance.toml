@@ -1,0 +1,19 @@
+# YB-BST01 v3.0, STM32F103C8. Start the control loop on the first DMP frame at battery power-on.
+[board]
+name = "stm32-yb-bst01"
+
+[bootloader]
+enabled = false
+
+[kernel]
+max_tasks = 4
+max_timers = 2
+heap_bytes = 2048
+tick_hz = 1000
+
+[os]
+filesystem = "off"
+watchdog = true
+
+[app]
+name = "gienah-balance"

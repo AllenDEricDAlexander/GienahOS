@@ -45,6 +45,12 @@ impl SmoothLoop {
         self.speed_target = v_term;
     }
 
+    pub(crate) fn on_imu_dropout(&mut self) {
+        self.reset_integrators();
+    }
+
+    pub(crate) fn on_transient_pause(&mut self) {}
+
     fn reset_integrators(&mut self) {
         self.count = 0;
         self.pulses_r = 0;

@@ -2138,4 +2138,159 @@ mod direct_0327 {
             prev_mag = f.duties[0];
         }
     }
+
+    #[test]
+    fn smooth_transient_timing_and_imu_dropouts_recover_while_sustained_faults_latch() {
+        // Invalid pose at tick 0 cold boot must still immediately latch Fault::Imu.
+        let mut bad_boot = Rig::new();
+        bad_boot.ctrl = Controller::smooth_boot(true, true);
+        assert_eq!(step(&mut bad_boot, None, &[]), [0, 0]);
+        assert_eq!(bad_boot.ctrl.state, State::Fault);
+        assert_eq!(bad_boot.ctrl.fault, Fault::Imu);
+        assert_eq!(step(&mut bad_boot, Some(packet(1.0, 0)), &[]), [0, 0]);
+        assert_eq!(bad_boot.ctrl.state, State::Fault);
+
+        // Single-tick and 2-tick timing jitter pause output to [0, 0] and recover;
+        // 3 consecutive bad timing ticks (15 ms) permanently latch Fault::Timing.
+        let mut r = Rig::new();
+        r.ctrl = Controller::smooth_boot(true, true);
+        r.sample.battery_mv = 11_350;
+        assert!(step(&mut r, Some(packet(1.0, 0)), &[])[0] > 0);
+        r.sample.timing_ok = false;
+        assert_eq!(step(&mut r, None, &[]), [0, 0]);
+        assert!(!r.ctrl.balancing());
+        assert_eq!(r.ctrl.state, State::Balancing);
+        assert_eq!(step(&mut r, Some(packet(1.0, 0)), &[]), [0, 0]);
+        assert_eq!(r.ctrl.fault, Fault::None);
+        r.sample.timing_ok = true;
+        let resumed = step(&mut r, None, &[]);
+        assert!(resumed[0] > 0 && resumed[0] == resumed[1]);
+        assert!(r.ctrl.balancing());
+
+        // Now 3 consecutive timing faults must latch Fault::Timing.
+        r.sample.timing_ok = false;
+        assert_eq!(step(&mut r, Some(packet(1.0, 0)), &[]), [0, 0]);
+        assert_eq!(step(&mut r, None, &[]), [0, 0]);
+        assert_eq!(r.ctrl.state, State::Balancing);
+        assert_eq!(step(&mut r, Some(packet(1.0, 0)), &[]), [0, 0]);
+        assert_eq!(r.ctrl.state, State::Fault);
+        assert_eq!(r.ctrl.fault, Fault::Timing);
+        r.sample.timing_ok = true;
+        assert_eq!(step(&mut r, Some(packet(1.0, 0)), &[]), [0, 0]);
+
+        // 25 ms transient IMU dropout (5 ticks) pauses output to [0, 0] and recovers
+        // when a fresh valid packet arrives; 8 consecutive ticks (40 ms) latch Fault::Imu.
+        let mut r = Rig::new();
+        r.ctrl = Controller::smooth_boot(true, true);
+        r.sample.battery_mv = 11_350;
+        assert!(step(&mut r, Some(packet(1.5, 0)), &[])[0] > 0);
+        r.sample.imu_ok = false;
+        for _ in 0..5 {
+            assert_eq!(step(&mut r, None, &[]), [0, 0]);
+            assert!(!r.ctrl.balancing());
+            assert_eq!(r.ctrl.state, State::Balancing);
+            assert_eq!(r.ctrl.fault, Fault::None);
+        }
+        r.sample.imu_ok = true;
+        // Without a fresh packet after dropout, pose remains invalid.
+        assert_eq!(step(&mut r, None, &[]), [0, 0]);
+        assert_eq!(r.ctrl.state, State::Balancing);
+        // Fresh valid pose clears bad_imu and resumes closed-loop balance!
+        let recovered = step(&mut r, Some(packet(1.5, 0)), &[]);
+        assert!(recovered[0] > 0 && recovered[0] == recovered[1]);
+        assert!(r.ctrl.balancing());
+
+        // Stale DMP stream beyond SMOOTH_DMP_TIMEOUT_MS (20 ms) pauses at 20 ms
+        // and permanently latches Fault::Imu after 8 consecutive invalid ticks (40 ms).
+        let mut stale = Rig::new();
+        stale.ctrl = Controller::smooth_boot(true, true);
+        stale.sample.battery_mv = 11_350;
+        assert!(step(&mut stale, Some(packet(1.0, 0)), &[])[0] > 0); // age 0
+        for _ in 0..3 {
+            assert!(step(&mut stale, None, &[])[0] > 0); // ages 5, 10, 15 (< 20 ms)
+        }
+        for i in 0..8 {
+            assert_eq!(step(&mut stale, None, &[]), [0, 0]);
+            assert_eq!(stale.ctrl.state == State::Fault, i == 7);
+        }
+        assert_eq!(stale.ctrl.fault, Fault::Imu);
+    }
+
+    #[test]
+    fn smooth_voltage_filters_ride_through_adc_spikes_and_latch_brownout() {
+        let mut r = Rig::new();
+        r.ctrl = Controller::smooth_boot(true, true);
+        r.sample.battery_mv = 11_350;
+        let base_pwm = step(&mut r, Some(packet(2.0, 0)), &[]);
+        assert!(base_pwm[0] > 300);
+
+        // Single-tick 13.5 V regenerative spike rides through without tripping
+        // Fault::Power and smooth IIR keeps PWM torque perturbation minimal.
+        r.sample.battery_mv = 13_500;
+        let spike_hi = step(&mut r, None, &[]);
+        assert_eq!(r.ctrl.state, State::Balancing);
+        assert_eq!(r.ctrl.fault, Fault::None);
+        assert!((spike_hi[0] - base_pwm[0]).abs() <= 6);
+
+        r.sample.battery_mv = 11_350;
+        assert!(step(&mut r, Some(packet(2.0, 0)), &[])[0] > 300);
+
+        // Single-tick 6.0 V raw ADC glitch outputs [0, 0] on that tick
+        // without clearing autonomous or latching Fault::Power.
+        r.sample.battery_mv = 6_000;
+        assert_eq!(step(&mut r, None, &[]), [0, 0]);
+        assert!(!r.ctrl.balancing());
+        assert_eq!(r.ctrl.state, State::Balancing);
+        assert_eq!(r.ctrl.fault, Fault::None);
+
+        r.sample.battery_mv = 11_350;
+        let after_low = step(&mut r, Some(packet(2.0, 0)), &[]);
+        assert!(after_low[0] > 0 && r.ctrl.balancing());
+
+        // Sustained 9.776 V brownout from 11.35 V latches Fault::Power at 120 ms (24 ticks),
+        // well inside the 150 ms (30-tick) brownout window.
+        let mut brownout = Rig::new();
+        brownout.ctrl = Controller::smooth_boot(true, true);
+        brownout.sample.battery_mv = 11_350;
+        for i in 0..6 {
+            let p = (i % 2 == 0).then(|| packet(1.0, 0));
+            assert!(step(&mut brownout, p, &[])[0] > 0);
+        }
+        brownout.sample.battery_mv = 9_776;
+        let mut tripped_at = None;
+        for i in 1..=30 {
+            let p = (i % 2 == 0).then(|| packet(1.0, 0));
+            let out = step(&mut brownout, p, &[]);
+            if brownout.ctrl.state == State::Fault {
+                assert_eq!(out, [0, 0]);
+                tripped_at = Some(i);
+                break;
+            }
+        }
+        assert_eq!(tripped_at, Some(24)); // 24 * 5 ms = 120 ms
+        assert_eq!(brownout.ctrl.fault, Fault::Power);
+
+        // Sustained extreme drop (< 6.5 V) and sustained overvoltage (> 13.35 V) also latch.
+        let mut vdrop = Rig::new();
+        vdrop.ctrl = Controller::smooth_boot(true, true);
+        vdrop.sample.battery_mv = 11_350;
+        step(&mut vdrop, Some(packet(1.0, 0)), &[]);
+        vdrop.sample.battery_mv = 5_000;
+        for i in 0..10 {
+            let p = (i % 2 == 0).then(|| packet(1.0, 0));
+            assert_eq!(step(&mut vdrop, p, &[]), [0, 0]);
+        }
+        assert_eq!(vdrop.ctrl.fault, Fault::Power);
+
+        let mut ov = Rig::new();
+        ov.ctrl = Controller::smooth_boot(true, true);
+        ov.sample.battery_mv = 13_250;
+        step(&mut ov, Some(packet(1.0, 0)), &[]);
+        ov.sample.battery_mv = 13_800;
+        for i in 0..10 {
+            let p = (i % 2 == 0).then(|| packet(1.0, 0));
+            step(&mut ov, p, &[]);
+        }
+        assert_eq!(ov.ctrl.fault, Fault::Power);
+    }
 }

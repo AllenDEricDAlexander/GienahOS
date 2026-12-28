@@ -13,6 +13,11 @@ use super::{
 /// recoveries while still cutting motor drive promptly on genuine sensor loss.
 pub const DMP_TIMEOUT_MS: u32 = 40;
 
+/// Tighter DMP packet freshness timeout for 200 Hz `SmoothLoop` control.
+/// Beyond 20 ms without a fresh packet, output drops to `[0, 0]` in transient
+/// IMU hold and latches `Fault::Imu` after 8 consecutive invalid ticks (40 ms).
+pub const SMOOTH_DMP_TIMEOUT_MS: u32 = 20;
+
 #[derive(Default)]
 pub(super) struct Direct {
     control: stock::Loop,
@@ -25,15 +30,43 @@ pub(super) struct Direct {
     calibration: Calibration,
     pub(super) autonomous: bool,
     drive_synced: bool,
+    v_init: bool,
+    v_fast_mv: u16,
+    v_norm_mv: u16,
+    bad_timing: u8,
+    bad_imu: u8,
+    bad_vdrop: u8,
+    bad_ov: u8,
+    vdrop_pause: bool,
 }
 
 impl Direct {
+    pub(super) fn transient_paused(&self) -> bool {
+        self.bad_timing != 0 || self.bad_imu != 0 || self.vdrop_pause
+    }
+
+    fn update_voltage(&mut self, raw_mv: u16) {
+        if !self.v_init {
+            if raw_mv > 0 {
+                self.v_fast_mv = raw_mv;
+                self.v_norm_mv = raw_mv;
+                self.v_init = true;
+            }
+        } else {
+            self.v_fast_mv =
+                ((3 * u32::from(self.v_fast_mv) + u32::from(raw_mv) + 2) / 4) as u16;
+            self.v_norm_mv =
+                ((15 * u32::from(self.v_norm_mv) + u32::from(raw_mv) + 8) / 16) as u16;
+        }
+    }
+
     pub(super) fn set_motion(&mut self, moving: bool, vp: i16) {
         if self.autonomous && core::mem::replace(&mut self.driving, moving) && !moving {
             let vp_scaled = f32::from(vp) / 100.;
-            self.control.hold_here(vp_scaled);
             if let Some(smooth) = self.smooth.as_mut() {
                 smooth.hold_here(vp_scaled);
+            } else {
+                self.control.hold_here(vp_scaled);
             }
         }
     }
@@ -67,9 +100,10 @@ impl Direct {
             self.set_motion(false, vp);
         } else {
             let vp_scaled = f32::from(vp) / 100.;
-            self.control.hold_here(vp_scaled);
             if let Some(smooth) = self.smooth.as_mut() {
                 smooth.hold_here(vp_scaled);
+            } else {
+                self.control.hold_here(vp_scaled);
             }
         }
     }
@@ -99,6 +133,11 @@ impl Direct {
         }
         self.driving = false;
         self.inhibited = false;
+        self.bad_timing = 0;
+        self.bad_imu = 0;
+        self.bad_vdrop = 0;
+        self.bad_ov = 0;
+        self.vdrop_pause = false;
     }
 }
 
@@ -161,6 +200,40 @@ impl Controller {
         }
     }
 
+    #[inline(never)]
+    fn take_dmp_pose(
+        &mut self,
+        sample: &mut Sample,
+        fresh: Option<DmpPacket>,
+        timeout_ms: u32,
+        clear_stale: bool,
+    ) -> Option<Pose> {
+        let Some(d) = self.direct.as_mut() else {
+            sample.imu_ok = false;
+            return None;
+        };
+        if let Some(frame) = fresh {
+            d.last = Some((sample.now_ms, frame));
+        }
+        if !sample.imu_ok {
+            d.last = None;
+        }
+        if let Some((_, frame)) = d
+            .last
+            .filter(|(at, _)| sample.now_ms.wrapping_sub(*at) < timeout_ms)
+        {
+            sample.accel_mg = frame.accel.map(|n| i32::from(n) * 1000 / 16384);
+            sample.gyro_mdps = frame.gyro.map(|n| i32::from(n) * 10_000 / 164);
+            Some(frame.pose)
+        } else {
+            if clear_stale {
+                d.last = None;
+            }
+            sample.imu_ok = false;
+            None
+        }
+    }
+
     /// A new DMP packet is produced every other control tick (100 Hz).
     /// A missing stream beyond `DMP_TIMEOUT_MS` stops motor drive.
     pub fn step_dmp(
@@ -169,30 +242,211 @@ impl Controller {
         fresh: Option<DmpPacket>,
         bytes: &[u8],
     ) -> Output {
-        let Some(d) = self.direct.as_mut() else {
+        if self.direct.as_ref().is_some_and(|d| d.smooth.is_some()) {
+            return self.step_smooth_dmp(sample, fresh, bytes);
+        }
+        if self.direct.is_none() {
             sample.imu_ok = false;
             return self.step(sample, bytes);
-        };
-        if let Some(frame) = fresh {
-            d.last = Some((sample.now_ms, frame));
         }
-        if !sample.imu_ok {
-            d.last = None;
-        }
-        let pose = if let Some((_, frame)) = d
-            .last
-            .filter(|(at, _)| sample.now_ms.wrapping_sub(*at) < DMP_TIMEOUT_MS)
-        {
-            sample.accel_mg = frame.accel.map(|n| i32::from(n) * 1000 / 16384);
-            sample.gyro_mdps = frame.gyro.map(|n| i32::from(n) * 10_000 / 164);
-            Some(frame.pose)
-        } else {
-            sample.imu_ok = false;
-            None
-        };
+        let pose = self.take_dmp_pose(&mut sample, fresh, DMP_TIMEOUT_MS, false);
         self.step_inner(sample, pose, bytes)
     }
 
+    /// Dedicated static-dispatch 200 Hz entry point for `SmoothLoop` hardware
+    /// builds. Never references legacy `Loops::run`, `Attitude::update`,
+    /// `recovery_control`, or `stock::Loop::step` so LTO can prune them.
+    pub fn step_smooth_dmp(
+        &mut self,
+        mut sample: Sample,
+        fresh: Option<DmpPacket>,
+        bytes: &[u8],
+    ) -> Output {
+        let pose = self.take_dmp_pose(&mut sample, fresh, SMOOTH_DMP_TIMEOUT_MS, true);
+        let (previous, dt) = self.begin_tick(sample);
+        let valid = self.update_direct(sample, pose);
+        if !valid {
+            if let Some(d) = self.direct.as_mut() {
+                d.last = None;
+            }
+        }
+
+        let (v_init, v_fast_mv, v_norm_mv) = if let Some(d) = self.direct.as_mut() {
+            d.update_voltage(sample.battery_mv);
+            (d.v_init, d.v_fast_mv, d.v_norm_mv)
+        } else {
+            (false, 0, 0)
+        };
+        let supply_ready = v_init && (10200..=13350).contains(&v_fast_mv);
+        if previous.is_none() {
+            if let Some(d) = &mut self.direct {
+                d.autonomous &= supply_ready;
+                if d.autonomous {
+                    self.state = State::Balancing;
+                }
+            }
+        }
+
+        self.low_voltage = if v_init && v_fast_mv < 10200 {
+            self.low_voltage.saturating_add(1)
+        } else {
+            0
+        };
+        let on_time = sample.timing_ok && (4..=6).contains(&dt);
+        self.update_settled(valid, on_time, supply_ready);
+        self.receive(sample, bytes);
+
+        let powered_or_standby = self.state.powered() || self.waiting_for_pickup();
+        let raw_vdrop = sample.battery_mv < 6500;
+        let (bad_timing, bad_imu, power_fault) = if let Some(d) = self.direct.as_mut() {
+            d.bad_timing = if on_time {
+                0
+            } else {
+                d.bad_timing.saturating_add(1)
+            };
+            d.bad_imu = if valid {
+                0
+            } else {
+                d.bad_imu.saturating_add(1)
+            };
+            if powered_or_standby {
+                d.bad_vdrop = if !d.v_init || d.v_fast_mv < 6500 {
+                    d.bad_vdrop.saturating_add(1)
+                } else {
+                    0
+                };
+                d.bad_ov = if d.v_init && d.v_fast_mv > 13350 {
+                    d.bad_ov.saturating_add(1)
+                } else {
+                    0
+                };
+                d.vdrop_pause = raw_vdrop;
+            } else {
+                d.bad_vdrop = 0;
+                d.bad_ov = 0;
+                d.vdrop_pause = false;
+            }
+            let pf = d.bad_vdrop >= 4 || d.bad_ov >= 6 || self.low_voltage >= 20;
+            (d.bad_timing, d.bad_imu, pf)
+        } else {
+            (3, 8, true)
+        };
+
+        let autonomous = self.direct.as_ref().is_some_and(|d| d.autonomous);
+        let mut transient_pause = false;
+        if previous.is_none() && !valid {
+            self.trip(Fault::Imu);
+        } else if bad_timing >= 3 {
+            self.trip(Fault::Timing);
+        } else if bad_imu >= 8 {
+            self.trip(Fault::Imu);
+        } else if powered_or_standby && power_fault {
+            self.trip(Fault::Power);
+        } else if powered_or_standby && self.wheels.fast && !autonomous {
+            self.trip(Fault::Wheels);
+        } else if powered_or_standby && self.imu.fallen && !autonomous {
+            self.trip(Fault::Fallen);
+        } else {
+            if !valid {
+                if let Some(smooth) = self.direct.as_mut().and_then(|d| d.smooth.as_mut()) {
+                    smooth.on_imu_dropout();
+                }
+                transient_pause = true;
+            }
+            if !on_time || (powered_or_standby && raw_vdrop) {
+                if let Some(smooth) = self.direct.as_mut().and_then(|d| d.smooth.as_mut()) {
+                    smooth.on_transient_pause();
+                }
+                transient_pause = true;
+            }
+        }
+
+        let motors = if transient_pause {
+            [0; 2]
+        } else if self.state == State::Pulse {
+            self.jog_output(sample)
+        } else if self.state.balancing() || self.waiting_for_pickup() {
+            self.smooth_control(v_norm_mv)
+        } else {
+            [0; 2]
+        };
+
+        self.finish_tick(sample, motors)
+    }
+
+    #[inline(never)]
+    fn direct_inputs(&self) -> (stock::Gains, stock::Command, [i16; 2]) {
+        let [p, g, v, i, z] = self.effective_gains().map(f32::from);
+        let cfg = self.config;
+        let gains = stock::Gains {
+            kp: p / 10.,
+            kd: g / 1000.,
+            vp: v / 100.,
+            vi: i / 1000.,
+            zero: z / 100.,
+        };
+        let cmd = stock::Command {
+            speed: f32::from(self.loops.target[0]) * 0.8,
+            direction: f32::from(self.loops.target[1]) * 0.3 * cfg.sign(6) as f32,
+            sonar: 0.,
+        };
+        let [a, b] = self.wheels.delta;
+        (gains, cmd, [a as i16, b as i16])
+    }
+
+    #[inline(never)]
+    fn apply_direct_output(&mut self, request: [i16; 2], inhibited: bool) -> [i16; 2] {
+        let Some(d) = self.direct.as_mut() else {
+            return [0; 2];
+        };
+        let cfg = self.config;
+        let electrical = [0, 1].map(|k| request[k] * cfg.sign(k) as i16);
+        if inhibited {
+            if d.autonomous {
+                // Match official SetMotorVoltageAndDirection: zero motor PWM
+                // while outside ±50° Roll / ±10° Pitch without permanently
+                // latching off, so returning within bounds immediately resumes
+                // closed-loop balance. Expose Fault::Fallen while inhibited so
+                // telemetry and the flight recorder capture the excursion.
+                d.inhibited = true;
+                d.lose_link(cfg.gains[2]);
+                self.link.expire();
+                self.loops.stop_motion();
+                self.fault = Fault::Fallen;
+                self.state = State::Fault;
+                return [0; 2];
+            }
+            self.trip(Fault::Fallen);
+            return [0; 2];
+        }
+        if d.inhibited {
+            d.inhibited = false;
+            self.state = State::Balancing;
+            self.fault = Fault::None;
+            self.link.expire();
+        }
+        if self.state.balancing() {
+            electrical
+        } else {
+            [0; 2]
+        }
+    }
+
+    fn smooth_control(&mut self, v_norm_mv: u16) -> [i16; 2] {
+        let (gains, cmd, wheel_forward) = self.direct_inputs();
+        let Some((request, inhibited)) = self.direct.as_mut().and_then(|d| {
+            let out = d
+                .smooth
+                .as_mut()?
+                .step(d.pose, wheel_forward, cmd, gains, v_norm_mv);
+            Some((out.duties, out.inhibited))
+        }) else {
+            return [0; 2];
+        };
+        self.apply_direct_output(request, inhibited)
+    }
+
+    #[inline(never)]
     pub(super) fn update_direct(&mut self, s: Sample, pose: Option<Pose>) -> bool {
         let Some(mut pose) = pose.filter(|p| s.imu_ok && p.valid()) else {
             return false;
@@ -228,66 +482,21 @@ impl Controller {
     }
 
     pub(super) fn direct_control(&mut self, _now: u32, battery_mv: u16) -> [i16; 2] {
-        let [p, g, v, i, z] = self.effective_gains().map(f32::from);
+        let (gains, cmd, [a, b]) = self.direct_inputs();
         let Some(d) = self.direct.as_mut() else {
             return [0; 2];
         };
-        let cfg = self.config;
-        let gains = stock::Gains {
-            kp: p / 10.,
-            kd: g / 1000.,
-            vp: v / 100.,
-            vi: i / 1000.,
-            zero: z / 100.,
-        };
-        // The speed command is added to position exactly as in CarStateOut.
-        let cmd = stock::Command {
-            speed: f32::from(self.loops.target[0]) * 0.8,
-            direction: f32::from(self.loops.target[1]) * 0.3 * cfg.sign(6) as f32,
-            sonar: 0.,
-        };
-        // Wheels.delta already applies the configurable encoder signs.
-        let [a, b] = self.wheels.delta;
         let (request, inhibited) = if let Some(smooth) = d.smooth.as_mut() {
-            let out = smooth.step(d.pose, [a as i16, b as i16], cmd, gains, battery_mv);
+            let out = smooth.step(d.pose, [a, b], cmd, gains, battery_mv);
             (out.duties, out.inhibited)
         } else {
             // Reconstruct the two timer arguments in the convention expected
             // by GetMotorPulse: C performs the TIM4 negation inside the loop.
-            let output =
-                d.control
-                    .step(d.pose, [a as i16, (b as i16).wrapping_neg()], cmd, gains);
+            let output = d
+                .control
+                .step(d.pose, [a, b.wrapping_neg()], cmd, gains);
             (output.duties(), output.inhibited)
         };
-        let electrical = [0, 1].map(|k| request[k] * cfg.sign(k) as i16);
-        if inhibited {
-            if d.autonomous {
-                // Match official SetMotorVoltageAndDirection: zero motor PWM
-                // while outside ±50° Roll / ±10° Pitch without permanently
-                // latching off, so returning within bounds immediately resumes
-                // closed-loop balance. Expose Fault::Fallen while inhibited so
-                // telemetry and the flight recorder capture the excursion.
-                d.inhibited = true;
-                d.lose_link(cfg.gains[2]);
-                self.link.expire();
-                self.loops.stop_motion();
-                self.fault = Fault::Fallen;
-                self.state = State::Fault;
-                return [0; 2];
-            }
-            self.trip(Fault::Fallen);
-            return [0; 2];
-        }
-        if d.inhibited {
-            d.inhibited = false;
-            self.state = State::Balancing;
-            self.fault = Fault::None;
-            self.link.expire();
-        }
-        if self.state.balancing() {
-            electrical
-        } else {
-            [0; 2]
-        }
+        self.apply_direct_output(request, inhibited)
     }
 }

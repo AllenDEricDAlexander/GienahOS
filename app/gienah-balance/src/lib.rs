@@ -108,6 +108,10 @@ impl Controller {
     /// Only active balance uses the factory direction levels at zero duty.
     pub fn balancing(&self) -> bool {
         self.state.balancing()
+            && !self
+                .direct
+                .as_ref()
+                .is_some_and(direct::Direct::transient_paused)
     }
 
     fn lock(&mut self) {
@@ -246,6 +250,7 @@ impl Controller {
         true
     }
 
+    #[inline(never)]
     fn receive(&mut self, s: Sample, bytes: &[u8]) {
         if s.link_error || bytes.len() > 32 {
             self.link.expire();
@@ -316,7 +321,8 @@ impl Controller {
         self.step_inner(s, None, bytes)
     }
 
-    fn step_inner(&mut self, s: Sample, pose: Option<stock::Pose>, bytes: &[u8]) -> Output {
+    #[inline(never)]
+    pub(crate) fn begin_tick(&mut self, s: Sample) -> (Option<u32>, u32) {
         let now = s.now_ms;
         let previous = self.last_ms.replace(now);
         let dt = previous.map_or(5, |t| now.wrapping_sub(t));
@@ -336,6 +342,47 @@ impl Controller {
             }
         }
         self.wheels.update(s.encoders, self.config);
+        (previous, dt)
+    }
+
+    #[inline(never)]
+    pub(crate) fn update_settled(&mut self, valid: bool, on_time: bool, supply_ready: bool) {
+        let steady = if self.state == State::LinkLost {
+            self.wheels.slow && self.wheels.speed.iter().all(|v| v.unsigned_abs() <= 3)
+        } else {
+            self.wheels.still
+        };
+        self.settled = if valid
+            && on_time
+            && supply_ready
+            && steady
+            && !self.wheels.fast
+            && self.imu.calibrated()
+            && self.imu.upright
+        {
+            self.settled.saturating_add(1)
+        } else {
+            0
+        };
+        if self.state == State::Calibrating && self.imu.calibrated() {
+            self.state = State::Locked;
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn finish_tick(&mut self, s: Sample, motors: [i16; 2]) -> Output {
+        let now = s.now_ms;
+        let telemetry = if self.last_tx.map_or(true, |t| now.wrapping_sub(t) >= 100) {
+            self.last_tx = Some(now);
+            Some(self.telemetry(s, motors))
+        } else {
+            None
+        };
+        Output { motors, telemetry }
+    }
+
+    fn step_inner(&mut self, s: Sample, pose: Option<stock::Pose>, bytes: &[u8]) -> Output {
+        let (previous, dt) = self.begin_tick(s);
         let valid = if self.direct.is_some() {
             self.update_direct(s, pose)
         } else {
@@ -370,26 +417,7 @@ impl Controller {
             0
         };
         let on_time = s.timing_ok && (4..=6).contains(&dt);
-        let steady = if self.state == State::LinkLost {
-            self.wheels.slow && self.wheels.speed.iter().all(|v| v.unsigned_abs() <= 3)
-        } else {
-            self.wheels.still
-        };
-        self.settled = if valid
-            && on_time
-            && supply_ready
-            && steady
-            && !self.wheels.fast
-            && self.imu.calibrated()
-            && self.imu.upright
-        {
-            self.settled.saturating_add(1)
-        } else {
-            0
-        };
-        if self.state == State::Calibrating && self.imu.calibrated() {
-            self.state = State::Locked;
-        }
+        self.update_settled(valid, on_time, supply_ready);
         if self.direct.is_none() {
             self.update_recovery_entry(s, valid && on_time && supply_ready);
         }
@@ -416,13 +444,7 @@ impl Controller {
             }
         }
         let motors = self.control(s, dt.clamp(4, 6) as i32);
-        let telemetry = if self.last_tx.map_or(true, |t| now.wrapping_sub(t) >= 100) {
-            self.last_tx = Some(now);
-            Some(self.telemetry(s, motors))
-        } else {
-            None
-        };
-        Output { motors, telemetry }
+        self.finish_tick(s, motors)
     }
 
     fn telemetry(&mut self, s: Sample, motors: [i16; 2]) -> [u8; TELEMETRY_LEN] {

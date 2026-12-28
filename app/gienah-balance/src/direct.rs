@@ -19,6 +19,12 @@ pub const DMP_TIMEOUT_MS: u32 = 40;
 /// at 35 ms, and latches `Fault::Imu` after 8 consecutive invalid ticks (40 ms).
 pub const SMOOTH_DMP_TIMEOUT_MS: u32 = 35;
 
+/// Consecutive healthy upright 5 ms ticks (350 ms) required to automatically
+/// re-arm `SmoothLoop` autonomous balance after a recoverable fault (such as
+/// 18650 battery-holder spring bounce or motor-EMI glitch on floor impact) or
+/// power-switch contact bounce at boot.
+const SMOOTH_REARM_TICKS: u8 = 70;
+
 #[derive(Default)]
 pub(super) struct Direct {
     control: stock::Loop,
@@ -30,6 +36,8 @@ pub(super) struct Direct {
     automatic_bias: bool,
     calibration: Calibration,
     pub(super) autonomous: bool,
+    auto_rearm: bool,
+    rearm_ticks: u8,
     drive_synced: bool,
     v_init: bool,
     v_fast_mv: u16,
@@ -125,12 +133,23 @@ impl Direct {
     }
 
     #[inline(never)]
+    pub(super) fn disarm_manual(&mut self) {
+        self.auto_rearm = false;
+        self.clear();
+    }
+
+    #[inline(never)]
     pub(super) fn clear(&mut self) {
         self.autonomous = false;
+        self.rearm_ticks = 0;
         self.drive_synced = false;
         self.control = stock::Loop::default();
         if let Some(smooth) = self.smooth.as_mut() {
-            *smooth = SmoothLoop::default();
+            if self.auto_rearm {
+                smooth.prepare_reengage();
+            } else {
+                *smooth = SmoothLoop::default();
+            }
         }
         self.driving = false;
         self.inhibited = false;
@@ -176,10 +195,12 @@ impl Controller {
         if let Some(g) = gains {
             ctrl.config.gains = g;
         }
+        let auto_rearm = power_on && smooth.is_some();
         ctrl.direct = Some(Direct {
             smooth,
             automatic_bias: !bias_written,
             autonomous: power_on,
+            auto_rearm,
             ..Direct::default()
         });
         ctrl
@@ -379,6 +400,60 @@ impl Controller {
                 }
             }
             transient_pause = true;
+        }
+
+        if !transient_pause
+            && !self.state.powered()
+            && !self.waiting_for_pickup()
+            && self.fault != Fault::Emergency
+        {
+            let zero = f32::from(self.config.gains[4]) / 100.0;
+            let quiet_wheels =
+                self.wheels.delta[0].abs() <= 3 && self.wheels.delta[1].abs() <= 3;
+            let rearmed = if let Some(d) = self.direct.as_mut() {
+                let trim = d.smooth.as_ref().map_or(0.0, SmoothLoop::current_trim);
+                let raw_rel = d.pose.roll - zero;
+                let upright = (raw_rel - trim).abs() <= 12.0
+                    && raw_rel.abs() <= 15.0
+                    && d.pose.pitch.abs() <= 9.5
+                    && d.pose.gyro_x.unsigned_abs() <= 900;
+                if d.auto_rearm
+                    && valid
+                    && on_time
+                    && supply_ready
+                    && !raw_vdrop
+                    && upright
+                    && quiet_wheels
+                {
+                    d.rearm_ticks = d.rearm_ticks.saturating_add(1);
+                    if d.rearm_ticks >= SMOOTH_REARM_TICKS {
+                        d.autonomous = true;
+                        d.inhibited = false;
+                        d.rearm_ticks = 0;
+                        d.bad_timing = 0;
+                        d.bad_imu = 0;
+                        d.bad_vdrop = 0;
+                        d.bad_ov = 0;
+                        d.vdrop_pause = false;
+                        if let Some(smooth) = d.smooth.as_mut() {
+                            smooth.prepare_reengage();
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    d.rearm_ticks = 0;
+                    false
+                }
+            } else {
+                false
+            };
+            if rearmed {
+                self.low_voltage = 0;
+                self.fault = Fault::None;
+                self.state = State::Balancing;
+            }
         }
 
         let motors = if transient_pause {

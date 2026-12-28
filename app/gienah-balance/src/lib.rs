@@ -187,8 +187,18 @@ impl Controller {
             return false;
         }
         match cmd.action {
-            Action::Emergency => self.trip(Fault::Emergency),
-            Action::Lock => self.lock(),
+            Action::Emergency => {
+                if let Some(d) = self.direct.as_mut() {
+                    d.disarm_manual();
+                }
+                self.trip(Fault::Emergency);
+            }
+            Action::Lock => {
+                if let Some(d) = self.direct.as_mut() {
+                    d.disarm_manual();
+                }
+                self.lock();
+            }
             Action::Drive(target) => {
                 if self.state == State::Balancing {
                     if let Some(d) = &mut self.direct {
@@ -212,6 +222,9 @@ impl Controller {
                 self.state = State::Balancing;
             }
             Action::Recalibrate if !self.state.powered() && self.link.neutral(now) => {
+                if let Some(d) = self.direct.as_mut() {
+                    d.disarm_manual();
+                }
                 self.calibrate();
             }
             Action::Configure {

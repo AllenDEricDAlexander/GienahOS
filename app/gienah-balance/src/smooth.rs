@@ -113,6 +113,18 @@ impl SmoothLoop {
         self.prev_duties = [0; 2];
     }
 
+    pub(crate) fn prepare_reengage(&mut self) {
+        self.reset_integrators();
+        self.pickup_standby = false;
+        self.pickup_settle = 0;
+        self.was_inhibited = true;
+        self.ramp_ticks = 0;
+    }
+
+    pub(crate) fn current_trim(&self) -> f32 {
+        self.cg_trim
+    }
+
     fn enter_inhibited(&mut self) -> SmoothOutput {
         self.reset_integrators();
         self.was_inhibited = true;
@@ -158,6 +170,7 @@ impl SmoothLoop {
     ) -> SmoothOutput {
         let raw_angle = pose.roll - gains.zero;
         if !pose.valid() || pose.pitch.abs() > 10.0 || raw_angle.abs() > 50.0 {
+            self.pickup_standby = false;
             self.pickup_settle = 0;
             return self.enter_inhibited();
         }

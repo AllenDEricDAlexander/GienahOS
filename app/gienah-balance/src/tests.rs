@@ -2750,4 +2750,118 @@ mod direct_0327 {
             "expected car to step out ({max_excursion_m:.3} m) and return to origin ({x_m:.3} m)"
         );
     }
+
+    #[test]
+    fn smooth_recovers_automatically_after_fall_spring_bounce_imu_glitch_and_switch_bounce() {
+        // 1. Air free-spin followed by a >50° fall must clear pickup_standby so
+        //    lifting back within ±50° immediately resumes smooth balance!
+        let mut fall = Rig::new();
+        fall.ctrl = Controller::smooth_boot(true, true);
+        fall.sample.battery_mv = 11_350;
+        for i in 0..24 {
+            fall.sample.encoders[0] = fall.sample.encoders[0].wrapping_add(25);
+            fall.sample.encoders[1] = fall.sample.encoders[1].wrapping_sub(25);
+            let p = (i % 2 == 0).then(|| packet(4.0, 20));
+            step(&mut fall, p, &[]);
+        }
+        assert!(fall.ctrl.waiting_for_pickup());
+        // Now the car hits the floor at 60°:
+        assert_eq!(step(&mut fall, Some(packet(60.0, 0)), &[]), [0, 0]);
+        // User picks the car up to 10° (even outside ±8°!) -> immediately engages
+        // at 25% initial soft-ramp torque (1000 * 19 / 76 = 250)!
+        let resumed = step(&mut fall, Some(packet(10.0, 0)), &[]);
+        assert!(resumed[0] >= 245 && resumed[0] == resumed[1]);
+        assert!(fall.ctrl.balancing());
+
+        // 2. Recoverable runtime faults (Fault::Power from 18650 spring bounce on
+        //    impact, Fault::Imu, Fault::Timing) must NOT permanently kill autonomous:
+        //    holding the car upright for 350 ms (70 ticks) automatically re-arms!
+        for mode in 0..3 {
+            let mut r = Rig::new();
+            r.ctrl = Controller::smooth_boot(true, true);
+            r.sample.battery_mv = 11_350;
+            assert!(step(&mut r, Some(packet(1.5, 0)), &[])[0] > 0);
+            match mode {
+                0 => {
+                    // 18650 spring disconnect (< 4.8 V) on floor impact (62°)
+                    r.sample.battery_mv = 2_500;
+                    for _ in 0..8 {
+                        assert_eq!(step(&mut r, Some(packet(62.0, 0)), &[]), [0, 0]);
+                    }
+                    assert_eq!(r.ctrl.fault, Fault::Power);
+                }
+                1 => {
+                    // 45 ms IMU glitch on crash
+                    r.sample.imu_ok = false;
+                    for _ in 0..9 {
+                        assert_eq!(step(&mut r, None, &[]), [0, 0]);
+                    }
+                    assert_eq!(r.ctrl.fault, Fault::Imu);
+                }
+                _ => {
+                    // 3 consecutive scheduler timing overruns
+                    r.sample.timing_ok = false;
+                    for _ in 0..3 {
+                        assert_eq!(step(&mut r, Some(packet(1.5, 0)), &[]), [0, 0]);
+                    }
+                    assert_eq!(r.ctrl.fault, Fault::Timing);
+                }
+            }
+            assert_eq!(r.ctrl.state, State::Fault);
+
+            // Restore healthy battery / IMU / timing; while still lying on the floor (62°),
+            // motors stay [0, 0] and state stays Fault.
+            r.sample.battery_mv = 11_350;
+            r.sample.imu_ok = true;
+            r.sample.timing_ok = true;
+            for i in 0..40 {
+                let p = (i % 2 == 0).then(|| packet(62.0, 0));
+                assert_eq!(step(&mut r, p, &[]), [0, 0]);
+                assert_eq!(r.ctrl.state, State::Fault);
+            }
+
+            // User picks the car up upright (2.0°): after 70 ticks (350 ms) it
+            // automatically clears Fault and re-arms smooth closed-loop balance!
+            let mut rearmed_out = [0i16; 2];
+            for i in 0..75 {
+                let p = (i % 2 == 0).then(|| packet(2.0, 0));
+                rearmed_out = step(&mut r, p, &[]);
+                if r.ctrl.state == State::Balancing {
+                    break;
+                }
+            }
+            assert_eq!(r.ctrl.state, State::Balancing, "mode {mode} failed to auto-rearm");
+            assert_eq!(r.ctrl.fault, Fault::None);
+            assert!(rearmed_out[0] > 80 && rearmed_out[0] == rearmed_out[1]);
+        }
+
+        // 3. Startup switch bounce / USB-first then battery switch ON also auto-arms
+        //    once VM is ready and held upright, whereas explicit Emergency never auto-rearms.
+        let mut usb_first = Rig::new();
+        usb_first.ctrl = Controller::smooth_boot(true, true);
+        usb_first.sample.battery_mv = 3_560; // USB only at tick 0
+        for i in 0..20 {
+            let p = (i % 2 == 0).then(|| packet(1.5, 0));
+            assert_eq!(step(&mut usb_first, p, &[]), [0, 0]);
+        }
+        assert!(!usb_first.ctrl.balancing());
+        // Flip battery switch ON to 11.8 V while holding upright:
+        usb_first.sample.battery_mv = 11_800;
+        let mut started = [0i16; 2];
+        for i in 0..95 {
+            let p = (i % 2 == 0).then(|| packet(1.5, 0));
+            started = step(&mut usb_first, p, &[]);
+        }
+        assert!(usb_first.ctrl.balancing() && started[0] > 200);
+
+        // Explicit Emergency stop permanently disables auto_rearm.
+        let stop = usb_first.frame(4, 0, [0; 5]);
+        assert_eq!(step(&mut usb_first, Some(packet(1.5, 0)), &stop), [0, 0]);
+        assert_eq!(usb_first.ctrl.fault, Fault::Emergency);
+        for i in 0..100 {
+            let p = (i % 2 == 0).then(|| packet(1.5, 0));
+            assert_eq!(step(&mut usb_first, p, &[]), [0, 0]);
+        }
+        assert_eq!(usb_first.ctrl.state, State::Fault);
+    }
 }

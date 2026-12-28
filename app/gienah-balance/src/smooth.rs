@@ -6,9 +6,9 @@
 //! the physical limit-cycle vibration sources on YB-BST01:
 //! 1. High-stiffness upright PD (`Kp=165.0`, `Kd=0.215`) with gentle
 //!    progressive stiffening on larger leans (`+2.8%/deg` up to `10°`).
-//! 2. 8-substep linear interpolation of the 40 ms velocity/position PI output
-//!    across every 5 ms tick, eliminating the 25 Hz square-wave torque hammer.
-//! 3. Automatic single-encoder forward-dropout symmetry compensation + 3S
+//! 2. Zero-lag 200 Hz 8-tick sliding-window velocity/position PI with
+//!    bumpless exponential decay on stop/release and command slew limiting.
+//! 3. Hardened single-encoder forward-dropout symmetry compensation + 3S
 //!    battery voltage gain normalization (`11.35 V / V_bat`, clamped `±10%`).
 
 use crate::stock::{Command, Gains, Pose};
@@ -23,6 +23,32 @@ const PICKUP_SPIN_COUNTS: i32 = 160;
 const PICKUP_CONFIRM_TICKS: u8 = 24;
 const PICKUP_SETTLE_TICKS: u8 = 30;
 const REENGAGE_RAMP_TICKS: u8 = 20;
+const DROPOUT_CONFIRM_TICKS: u8 = 16;
+const MAX_DIR_STEP: f32 = 25.0;
+const MAX_SPEED_STEP: f32 = 60.0;
+
+#[inline(never)]
+fn slew(current: f32, target: f32, max_step: f32) -> f32 {
+    let diff = target - current;
+    if diff > max_step {
+        current + max_step
+    } else if diff < -max_step {
+        current - max_step
+    } else {
+        target
+    }
+}
+
+#[inline(never)]
+fn clamp_sym(val: f32, limit: f32) -> f32 {
+    if val > limit {
+        limit
+    } else if val < -limit {
+        -limit
+    } else {
+        val
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SmoothOutput {
@@ -32,18 +58,18 @@ pub struct SmoothOutput {
 
 #[derive(Default)]
 pub struct SmoothLoop {
-    count: u8,
-    pulses_r: i32,
-    pulses_l: i32,
     ring_r: [i16; 8],
     ring_l: [i16; 8],
     ring_idx: u8,
     win_r: i32,
     win_l: i32,
+    ticks_seen: u8,
+    dropout_confirm: u8,
     filtered: f32,
     position: f32,
-    speed_prev: f32,
-    speed_target: f32,
+    speed_ramped: f32,
+    dir_ramped: f32,
+    releasing_position: bool,
     pickup_spin: u8,
     pickup_settle: u8,
     pickup_standby: bool,
@@ -52,11 +78,9 @@ pub struct SmoothLoop {
 }
 
 impl SmoothLoop {
-    pub fn hold_here(&mut self, vp: f32) {
-        self.position = 0.0;
-        let v_term = self.filtered * vp;
-        self.speed_prev = v_term;
-        self.speed_target = v_term;
+    pub fn hold_here(&mut self, _vp: f32) {
+        self.releasing_position = true;
+        self.speed_ramped = 0.0;
     }
 
     pub(crate) fn on_imu_dropout(&mut self) {
@@ -79,18 +103,18 @@ impl SmoothLoop {
     }
 
     fn reset_integrators(&mut self) {
-        self.count = 0;
-        self.pulses_r = 0;
-        self.pulses_l = 0;
         self.ring_r = [0; 8];
         self.ring_l = [0; 8];
         self.ring_idx = 0;
         self.win_r = 0;
         self.win_l = 0;
+        self.ticks_seen = 0;
+        self.dropout_confirm = 0;
         self.filtered = 0.0;
         self.position = 0.0;
-        self.speed_prev = 0.0;
-        self.speed_target = 0.0;
+        self.speed_ramped = 0.0;
+        self.dir_ramped = 0.0;
+        self.releasing_position = false;
         self.pickup_spin = 0;
     }
 
@@ -129,24 +153,26 @@ impl SmoothLoop {
             }
         }
 
-        let idx = usize::from(self.ring_idx);
+        let idx = usize::from(self.ring_idx & 7);
         self.win_r += i32::from(wheel_forward[0]) - i32::from(self.ring_r[idx]);
         self.win_l += i32::from(wheel_forward[1]) - i32::from(self.ring_l[idx]);
         self.ring_r[idx] = wheel_forward[0];
         self.ring_l[idx] = wheel_forward[1];
         self.ring_idx = (self.ring_idx + 1) & 7;
+        self.ticks_seen = self.ticks_seen.saturating_add(1).min(8);
 
         let dominant_win = if self.win_r.abs() >= self.win_l.abs() {
             self.win_r
         } else {
             self.win_l
         };
+        let max_abs = dominant_win.abs();
         let same_side_or_zero = angle.abs() < 0.25
             || (angle >= 1.5 && dominant_win > 0)
             || (angle <= -1.5 && dominant_win < 0);
         let not_pitching_back = dominant_win.signum() * i32::from(pose.gyro_x) > -150
             && pose.gyro_x.unsigned_abs() < 650;
-        if dominant_win.abs() >= PICKUP_SPIN_COUNTS && same_side_or_zero && not_pitching_back {
+        if max_abs >= PICKUP_SPIN_COUNTS && same_side_or_zero && not_pitching_back {
             self.pickup_spin = self.pickup_spin.saturating_add(1);
             if self.pickup_spin >= PICKUP_CONFIRM_TICKS {
                 self.pickup_standby = true;
@@ -162,53 +188,73 @@ impl SmoothLoop {
             self.ramp_ticks = REENGAGE_RAMP_TICKS;
         }
 
+        if cmd.speed != 0.0 {
+            self.releasing_position = false;
+        }
+        self.speed_ramped = slew(self.speed_ramped, cmd.speed, MAX_SPEED_STEP);
+        self.dir_ramped = slew(self.dir_ramped, cmd.direction, MAX_DIR_STEP);
+
+        let min_abs = self.win_r.abs().min(self.win_l.abs());
+        let same_sign =
+            (self.win_r >= 0 && self.win_l >= 0) || (self.win_r <= 0 && self.win_l <= 0);
+        if self.dir_ramped.abs() < 1.0 && same_sign && max_abs >= 8 && min_abs * 3 < max_abs {
+            self.dropout_confirm = self.dropout_confirm.saturating_add(1);
+        } else {
+            self.dropout_confirm = 0;
+        }
+        let sum = if self.dropout_confirm >= DROPOUT_CONFIRM_TICKS {
+            2 * dominant_win
+        } else {
+            self.win_r + self.win_l
+        };
+
+        if self.ticks_seen >= 1 {
+            self.filtered = self.filtered * 0.9564 + (sum as f32) * 0.0436;
+            self.position = clamp_sym(
+                self.position + (self.filtered + self.speed_ramped + cmd.sonar) * 0.125,
+                3000.0,
+            );
+        }
+        if self.releasing_position {
+            self.position *= 0.94;
+            if self.position.abs() < 0.5 {
+                self.position = 0.0;
+                self.releasing_position = false;
+            }
+        }
+        let speed_used = self.filtered * gains.vp + self.position * gains.vi;
+
         // MPU6050 CONFIG=0x02 already applies a hardware 42 Hz DLPF before DMP
         // decimation; use DMP body-frame gyro_x directly with zero extra phase lag.
-        let kp_eff = gains.kp * (1.0 + NONLINEAR_KP_PER_DEG * angle.abs().min(NONLINEAR_CAP_DEG));
+        let abs_angle = angle.abs();
+        let cap_angle = if abs_angle > NONLINEAR_CAP_DEG {
+            NONLINEAR_CAP_DEG
+        } else {
+            abs_angle
+        };
+        let kp_eff = gains.kp * (1.0 + NONLINEAR_KP_PER_DEG * cap_angle);
         let angle_out = angle * kp_eff + f32::from(pose.gyro_x) * gains.kd;
-
-        self.pulses_r += i32::from(wheel_forward[0]);
-        self.pulses_l += i32::from(wheel_forward[1]);
-
-        let frac = f32::from(self.count + 1) * 0.125;
-        let speed_used = self.speed_prev + (self.speed_target - self.speed_prev) * frac;
 
         let mut common = angle_out + speed_used;
         if battery_mv >= 6500 {
-            let v_scale = (NOMINAL_BATTERY_MV / f32::from(battery_mv)).clamp(0.90, 1.10);
+            let raw_scale = NOMINAL_BATTERY_MV / f32::from(battery_mv);
+            let v_scale = if raw_scale < 0.90 {
+                0.90
+            } else if raw_scale > 1.10 {
+                1.10
+            } else {
+                raw_scale
+            };
             common *= v_scale;
         }
 
-        let mut left = (common + cmd.direction).clamp(-1000.0, 1000.0) as i32;
-        let mut right = (common - cmd.direction).clamp(-1000.0, 1000.0) as i32;
+        let mut left = clamp_sym(common + self.dir_ramped, 1000.0) as i32;
+        let mut right = clamp_sym(common - self.dir_ramped, 1000.0) as i32;
         if self.ramp_ticks > 0 {
             let num = 19 + 3 * i32::from(REENGAGE_RAMP_TICKS - self.ramp_ticks);
             left = left * num / 76;
             right = right * num / 76;
             self.ramp_ticks -= 1;
-        }
-
-        self.count += 1;
-        if self.count == 8 {
-            self.count = 0;
-            let pr = core::mem::take(&mut self.pulses_r);
-            let pl = core::mem::take(&mut self.pulses_l);
-            let max_abs = pr.abs().max(pl.abs());
-            let min_abs = pr.abs().min(pl.abs());
-            let sum = if cmd.direction.abs() < 1.0
-                && pr * pl >= 0
-                && max_abs >= 2
-                && min_abs * 3 < max_abs
-            {
-                2 * if pr.abs() >= pl.abs() { pr } else { pl }
-            } else {
-                pr + pl
-            };
-            self.filtered = self.filtered * 0.7 + (sum as f32) * 0.3;
-            self.position =
-                (self.position + self.filtered + cmd.speed + cmd.sonar).clamp(-3000.0, 3000.0);
-            self.speed_prev = self.speed_target;
-            self.speed_target = self.filtered * gains.vp + self.position * gains.vi;
         }
 
         SmoothOutput {

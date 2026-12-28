@@ -114,6 +114,7 @@ impl Controller {
                 .is_some_and(direct::Direct::transient_paused)
     }
 
+    #[inline(never)]
     fn lock(&mut self) {
         self.recovery.cancel(self.fault);
         if let Some(d) = self.direct.as_mut() {
@@ -130,6 +131,7 @@ impl Controller {
         }
     }
 
+    #[inline(never)]
     fn trip(&mut self, fault: Fault) {
         // Preserve the primary failure until it is explicitly acknowledged.
         if self.fault == Fault::None || fault == Fault::Emergency || self.waiting_for_pickup() {
@@ -149,6 +151,7 @@ impl Controller {
         self.lock();
     }
 
+    #[inline(never)]
     fn permissions(&self, now: u32) -> u8 {
         let heartbeat = self.link.online(now)
             && self
@@ -170,7 +173,7 @@ impl Controller {
         bits
     }
 
-    fn handle(&mut self, cmd: Command, s: Sample) -> bool {
+    fn handle(&mut self, cmd: Command, s: &Sample) -> bool {
         let now = s.now_ms;
         let fresh = self.link.consume(cmd, now);
         if matches!(cmd.action, Action::Lock | Action::Emergency) {
@@ -231,7 +234,7 @@ impl Controller {
                 }
             }
             Action::Recover(mode) if self.recovery_permissions(now) & (1 << (mode - 1)) != 0 => {
-                self.start_recovery(s, cmd.seq, mode);
+                self.start_recovery(*s, cmd.seq, mode);
             }
             Action::Pulse {
                 index,
@@ -239,7 +242,7 @@ impl Controller {
                 profile,
             } if self.permissions(now) & 2 != 0 => {
                 let direction = sign * self.config.sign(index) as i16;
-                self.jog = Some(jog::Jog::new(profile, cmd.seq, index, direction, s));
+                self.jog = Some(jog::Jog::new(profile, cmd.seq, index, direction, *s));
                 self.state = State::Pulse;
             }
             _ => return false,
@@ -251,26 +254,33 @@ impl Controller {
     }
 
     #[inline(never)]
-    fn receive(&mut self, s: Sample, bytes: &[u8]) {
+    fn receive(&mut self, s: &Sample, bytes: &[u8]) {
         if s.link_error || bytes.len() > 32 {
-            self.link.expire();
             self.link.decoder = wire::Decoder::default();
             self.link.rejected = self.link.rejected.saturating_add(1);
-            if let Some(d) = self
-                .direct
-                .as_mut()
-                .filter(|d| d.autonomous && bytes.len() <= 32)
-            {
-                // USART3 is an optional source of motion targets. Losing a
-                // byte revokes steering immediately, including any previous
-                // neutral handshake. Keep the local feedback loop running.
-                d.lose_link(self.config.gains[2]);
-                self.loops.stop_motion();
-            } else {
-                if self.state.powered() || self.waiting_for_pickup() {
-                    self.trip(Fault::Serial);
+            let smooth_tolerate = bytes.len() <= 32
+                && self
+                    .direct
+                    .as_ref()
+                    .is_some_and(|d| d.smooth.is_some() && d.autonomous);
+            if !smooth_tolerate {
+                self.link.expire();
+                if let Some(d) = self
+                    .direct
+                    .as_mut()
+                    .filter(|d| d.autonomous && bytes.len() <= 32)
+                {
+                    // USART3 is an optional source of motion targets. Losing a
+                    // byte revokes steering immediately, including any previous
+                    // neutral handshake. Keep the local feedback loop running.
+                    d.lose_link(self.config.gains[2]);
+                    self.loops.stop_motion();
+                } else {
+                    if self.state.powered() || self.waiting_for_pickup() {
+                        self.trip(Fault::Serial);
+                    }
+                    return;
                 }
-                return;
             }
             // The UART drops the damaged byte and everything before it.
             // Parse fresh bytes after the gap so the next STOP isn't lost.
@@ -322,7 +332,7 @@ impl Controller {
     }
 
     #[inline(never)]
-    pub(crate) fn begin_tick(&mut self, s: Sample) -> (Option<u32>, u32) {
+    pub(crate) fn begin_tick(&mut self, s: &Sample) -> (Option<u32>, u32) {
         let now = s.now_ms;
         let previous = self.last_ms.replace(now);
         let dt = previous.map_or(5, |t| now.wrapping_sub(t));
@@ -346,7 +356,31 @@ impl Controller {
     }
 
     #[inline(never)]
-    pub(crate) fn update_settled(&mut self, valid: bool, on_time: bool, supply_ready: bool) {
+    pub(crate) fn mid_tick(
+        &mut self,
+        s: &Sample,
+        first_tick: bool,
+        dt: u32,
+        valid: bool,
+        has_vm: bool,
+        vm_mv: u16,
+        supply_ready: bool,
+        bytes: &[u8],
+    ) -> bool {
+        if first_tick {
+            if let Some(d) = &mut self.direct {
+                d.autonomous &= supply_ready;
+                if d.autonomous {
+                    self.state = State::Balancing;
+                }
+            }
+        }
+        self.low_voltage = if has_vm && vm_mv < 10200 {
+            self.low_voltage.saturating_add(1)
+        } else {
+            0
+        };
+        let on_time = s.timing_ok && dt >= 4 && dt <= 6;
         let steady = if self.state == State::LinkLost {
             self.wheels.slow && self.wheels.speed.iter().all(|v| v.unsigned_abs() <= 3)
         } else {
@@ -367,10 +401,12 @@ impl Controller {
         if self.state == State::Calibrating && self.imu.calibrated() {
             self.state = State::Locked;
         }
+        self.receive(s, bytes);
+        on_time
     }
 
     #[inline(never)]
-    pub(crate) fn finish_tick(&mut self, s: Sample, motors: [i16; 2]) -> Output {
+    pub(crate) fn finish_tick(&mut self, s: &Sample, motors: [i16; 2]) -> Output {
         let now = s.now_ms;
         let telemetry = if self.last_tx.map_or(true, |t| now.wrapping_sub(t) >= 100) {
             self.last_tx = Some(now);
@@ -382,9 +418,9 @@ impl Controller {
     }
 
     fn step_inner(&mut self, s: Sample, pose: Option<stock::Pose>, bytes: &[u8]) -> Output {
-        let (previous, dt) = self.begin_tick(s);
+        let (previous, dt) = self.begin_tick(&s);
         let valid = if self.direct.is_some() {
-            self.update_direct(s, pose)
+            self.update_direct(&s, pose)
         } else {
             self.imu
                 .update(s, self.config, dt.clamp(4, 6) as i32, self.wheels.still)
@@ -395,33 +431,25 @@ impl Controller {
         // and component tolerances.
         let is_direct = self.direct.is_some();
         let supply_ready = if is_direct {
-            (10200..=13350).contains(&s.battery_mv)
+            s.battery_mv >= 10200 && s.battery_mv <= 13350
         } else {
-            (10500..=12900).contains(&s.battery_mv)
+            s.battery_mv >= 10500 && s.battery_mv <= 12900
         };
-        // main.c starts SysTick immediately after MPU6050_Init and
-        // CarUpstandInit. Consume the boot decision on the very first tick.
-        // Commands and faults below still take priority before MotorOutput.
-        if previous.is_none() {
-            if let Some(d) = &mut self.direct {
-                d.autonomous &= supply_ready;
-                if d.autonomous {
-                    self.state = State::Balancing;
-                }
-            }
-        }
-        let autonomous = self.direct.as_ref().is_some_and(|d| d.autonomous);
-        self.low_voltage = if s.battery_mv < 10200 {
-            self.low_voltage.saturating_add(1)
-        } else {
-            0
-        };
-        let on_time = s.timing_ok && (4..=6).contains(&dt);
-        self.update_settled(valid, on_time, supply_ready);
+        let on_time = s.timing_ok && dt >= 4 && dt <= 6;
         if self.direct.is_none() {
             self.update_recovery_entry(s, valid && on_time && supply_ready);
         }
-        self.receive(s, bytes);
+        let on_time = self.mid_tick(
+            &s,
+            previous.is_none(),
+            dt,
+            valid,
+            true,
+            s.battery_mv,
+            supply_ready,
+            bytes,
+        );
+        let autonomous = self.direct.as_ref().is_some_and(|d| d.autonomous);
         if !on_time {
             self.trip(Fault::Timing);
         } else if !valid {
@@ -433,7 +461,7 @@ impl Controller {
                 // while cutting immediately if battery power is switched off.
                 s.battery_mv < 6500 || s.battery_mv > 13350 || self.low_voltage >= 20
             } else {
-                !(9500..=12900).contains(&s.battery_mv) || self.low_voltage >= 20
+                s.battery_mv < 9500 || s.battery_mv > 12900 || self.low_voltage >= 20
             };
             if power_fault {
                 self.trip(Fault::Power);
@@ -444,24 +472,34 @@ impl Controller {
             }
         }
         let motors = self.control(s, dt.clamp(4, 6) as i32);
-        self.finish_tick(s, motors)
+        self.finish_tick(&s, motors)
     }
 
-    fn telemetry(&mut self, s: Sample, motors: [i16; 2]) -> [u8; TELEMETRY_LEN] {
+    #[inline(never)]
+    fn telemetry(&mut self, s: &Sample, motors: [i16; 2]) -> [u8; TELEMETRY_LEN] {
         let mut data = self.link.header(self.config.flags);
         self.recovery.token = u16::from_le_bytes([data[6], data[7]]);
         data[8] = self.state as u8;
         data[9] = self.fault as u8;
         data[10..12].copy_from_slice(&s.battery_mv.to_le_bytes());
-        let values = [(self.imu.tilt_md / 10) as i16, (self.imu.rate / 100) as i16];
-        for (dest, n) in data[12..34].chunks_exact_mut(2).zip(
-            values
-                .into_iter()
-                .chain(self.wheels.speed)
-                .chain(motors)
-                .chain(self.effective_gains()),
-        ) {
-            dest.copy_from_slice(&n.to_le_bytes());
+        let g = self.effective_gains();
+        let words = [
+            (self.imu.tilt_md / 10) as i16,
+            (self.imu.rate / 100) as i16,
+            self.wheels.speed[0],
+            self.wheels.speed[1],
+            motors[0],
+            motors[1],
+            g[0],
+            g[1],
+            g[2],
+            g[3],
+            g[4],
+        ];
+        for i in 0..11 {
+            let [lo, hi] = words[i].to_le_bytes();
+            data[12 + i * 2] = lo;
+            data[13 + i * 2] = hi;
         }
         data[34] = (self.imu.count * 100 / CAL_SAMPLES) as u8;
         // Slot 0 was the legacy firmware. Slots 1..7 encode 0..12 in steps of two.

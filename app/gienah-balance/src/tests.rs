@@ -2120,23 +2120,140 @@ mod direct_0327 {
             vi: 0.085,
             zero: 0.0,
         };
+
+        // (a) 200 Hz sliding-window immediate velocity response on tick 0 (zero 40 ms lag!).
+        let mut fast_resp = SmoothLoop::default();
+        let first = fast_resp.step(Pose::default(), [4, 4], Motion::default(), gains, 11_350);
+        assert!(
+            first.duties[0] >= 2 && first.duties[0] == first.duties[1],
+            "expected immediate 5 ms velocity response, got {:?}",
+            first.duties
+        );
+
+        // (b) Near-zero 2-count asymmetry (e.g. gear backlash) must NOT trigger 2x jump.
+        let mut tiny_asym = SmoothLoop::default();
+        let mut tiny_sym = SmoothLoop::default();
+        for i in 0..24 {
+            let step_a = if i % 8 == 0 { [0, 2] } else { [0, 0] };
+            let step_s = if i % 8 == 0 { [1, 1] } else { [0, 0] };
+            let a = tiny_asym.step(Pose::default(), step_a, Motion::default(), gains, 11_350);
+            let s = tiny_sym.step(Pose::default(), step_s, Motion::default(), gains, 11_350);
+            assert_eq!(
+                a.duties, s.duties,
+                "2-count asymmetry must not trigger 2x reconstruction at tick {i}"
+            );
+        }
+
+        // Sustained >= 8 count single-encoder forward dropout achieves 1:1 symmetry
+        // with dual-encoder reverse motion once confirmed across 16 ticks.
         let mut fwd_dropout = SmoothLoop::default();
         let mut rev_both = SmoothLoop::default();
-        // M1 forward quadrature cancels to 0 while M2 counts +4; in reverse both count -4.
-        for _ in 0..8 {
+        for _ in 0..120 {
             fwd_dropout.step(Pose::default(), [0, 4], Motion::default(), gains, 11_350);
             rev_both.step(Pose::default(), [-4, -4], Motion::default(), gains, 11_350);
         }
-        // Over the next 8 sub-ticks, speed PI must ramp linearly step-by-step
-        // AND have exact 1:1 symmetric magnitude despite M1 forward dropout!
-        let mut prev_mag = 0;
-        for _ in 0..8 {
-            let f = fwd_dropout.step(Pose::default(), [0, 0], Motion::default(), gains, 11_350);
-            let b = rev_both.step(Pose::default(), [0, 0], Motion::default(), gains, 11_350);
-            assert_eq!(f.duties[0], -b.duties[0]);
-            assert!(f.duties[0] > prev_mag, "expected monotonic 8-step ramp");
-            prev_mag = f.duties[0];
+        let f = fwd_dropout.step(Pose::default(), [0, 4], Motion::default(), gains, 11_350);
+        let b = rev_both.step(Pose::default(), [-4, -4], Motion::default(), gains, 11_350);
+        assert!(
+            (f.duties[0] + b.duties[0]).abs() <= 6,
+            "expected 1:1 forward/reverse symmetry, got {} vs {}",
+            f.duties[0],
+            b.duties[0]
+        );
+    }
+
+    #[test]
+    fn smooth_bumpless_decay_slew_rate_and_uart_noise_tolerance() {
+        use crate::smooth::SmoothLoop;
+        let gains = Gains {
+            kp: 165.0,
+            kd: 0.215,
+            vp: 6.2,
+            vi: 0.085,
+            zero: 0.0,
+        };
+
+        // (c) Bumpless position decay on hold_here / joystick release: no abrupt torque step!
+        let mut loop_state = SmoothLoop::default();
+        let mut last_drive = 0i16;
+        for _ in 0..30 {
+            let out = loop_state.step(
+                Pose::default(),
+                [0, 0],
+                Motion {
+                    speed: 500.0,
+                    ..Motion::default()
+                },
+                gains,
+                11_350,
+            );
+            last_drive = out.duties[0];
         }
+        assert!(last_drive > 80);
+        loop_state.hold_here(gains.vp);
+        let mut prev = last_drive;
+        for _ in 0..40 {
+            let out = loop_state.step(Pose::default(), [0, 0], Motion::default(), gains, 11_350);
+            let step_diff = (out.duties[0] - prev).abs();
+            assert!(
+                step_diff <= 12,
+                "expected smooth bumpless decay without torque jump, got {prev} -> {}",
+                out.duties[0]
+            );
+            assert!(out.duties[0] <= prev);
+            prev = out.duties[0];
+        }
+        assert!(prev < last_drive / 5);
+
+        // (d) Steering command slew-rate limit (max 25.0 per 5 ms tick).
+        let mut steer = SmoothLoop::default();
+        let turn_cmd = Motion {
+            direction: 200.0,
+            ..Motion::default()
+        };
+        let t1 = steer.step(Pose::default(), [0, 0], turn_cmd, gains, 11_350);
+        assert_eq!(t1.duties, [-25, 25]);
+        let t2 = steer.step(Pose::default(), [0, 0], turn_cmd, gains, 11_350);
+        assert_eq!(t2.duties, [-50, 50]);
+        for _ in 0..6 {
+            steer.step(Pose::default(), [0, 0], turn_cmd, gains, 11_350);
+        }
+        let t8 = steer.step(Pose::default(), [0, 0], turn_cmd, gains, 11_350);
+        assert_eq!(t8.duties, [-200, 200]);
+
+        // (e) Single noisy UART byte in smooth autonomous mode does NOT revoke active steering!
+        let mut r = Rig::new();
+        r.ctrl = Controller::smooth_boot(true, true);
+        r.sample.battery_mv = 11_350;
+        for i in 0..50 {
+            let cmd = (i > 0 && i % 5 == 0).then(|| r.frame(1, 0, [0; 5]));
+            let p = (i % 2 == 0).then(|| packet(0.0, 0));
+            step(&mut r, p, cmd.as_ref().map_or(&[][..], |b| &b[..]));
+        }
+        assert_eq!(r.ctrl.link.rejected, 0);
+        let turn = r.frame(1, 0, [0, 500, 0, 0, 0]);
+        let s1 = step(&mut r, Some(packet(0.0, 0)), &turn);
+        assert_eq!(s1, [-25, 25]);
+        // Inject a single UART link_error while steering is active.
+        r.sample.link_error = true;
+        let s2 = step(&mut r, None, &[]);
+        r.sample.link_error = false;
+        assert_eq!(s2, [-50, 50], "single noisy UART byte must not drop steering");
+        assert!(r.ctrl.link.online(r.sample.now_ms));
+        assert_eq!(r.ctrl.link.rejected, 1);
+
+        // Genuine link loss (300 ms without heartbeats) still expires steering cleanly.
+        for i in 0..65 {
+            let p = (i % 2 == 0).then(|| packet(0.0, 0));
+            step(&mut r, p, &[]);
+        }
+        assert!(!r.ctrl.link.online(r.sample.now_ms));
+        assert_eq!(r.ctrl.loops.target, [0, 0]);
+        // Emergency stop right after a noisy byte still takes immediate priority!
+        r.sample.link_error = true;
+        let stop = r.frame(4, 0, [0; 5]);
+        assert_eq!(step(&mut r, Some(packet(1.0, 0)), &stop), [0, 0]);
+        assert_eq!(r.ctrl.fault, Fault::Emergency);
     }
 
     #[test]

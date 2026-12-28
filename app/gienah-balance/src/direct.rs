@@ -21,7 +21,7 @@ pub const SMOOTH_DMP_TIMEOUT_MS: u32 = 20;
 #[derive(Default)]
 pub(super) struct Direct {
     control: stock::Loop,
-    smooth: Option<SmoothLoop>,
+    pub(super) smooth: Option<SmoothLoop>,
     last: Option<(u32, DmpPacket)>,
     pub(super) pose: Pose,
     driving: bool,
@@ -60,14 +60,18 @@ impl Direct {
         }
     }
 
+    fn hold_here(&mut self, vp: i16) {
+        let vp_scaled = f32::from(vp) / 100.;
+        if let Some(smooth) = self.smooth.as_mut() {
+            smooth.hold_here(vp_scaled);
+        } else {
+            self.control.hold_here(vp_scaled);
+        }
+    }
+
     pub(super) fn set_motion(&mut self, moving: bool, vp: i16) {
         if self.autonomous && core::mem::replace(&mut self.driving, moving) && !moving {
-            let vp_scaled = f32::from(vp) / 100.;
-            if let Some(smooth) = self.smooth.as_mut() {
-                smooth.hold_here(vp_scaled);
-            } else {
-                self.control.hold_here(vp_scaled);
-            }
+            self.hold_here(vp);
         }
     }
 
@@ -96,15 +100,8 @@ impl Direct {
 
     pub(super) fn lose_link(&mut self, vp: i16) {
         self.drive_synced = false;
-        if self.autonomous {
-            self.set_motion(false, vp);
-        } else {
-            let vp_scaled = f32::from(vp) / 100.;
-            if let Some(smooth) = self.smooth.as_mut() {
-                smooth.hold_here(vp_scaled);
-            } else {
-                self.control.hold_here(vp_scaled);
-            }
+        if !self.autonomous || core::mem::replace(&mut self.driving, false) {
+            self.hold_here(vp);
         }
     }
 
@@ -124,6 +121,7 @@ impl Direct {
         target == [0; 2] || self.drive_synced
     }
 
+    #[inline(never)]
     pub(super) fn clear(&mut self) {
         self.autonomous = false;
         self.drive_synced = false;
@@ -162,12 +160,19 @@ impl Controller {
         Self::direct_boot(false, true)
     }
 
-    /// Fault resets (such as watchdog or software resets) pass `power_on = false`
-    /// to stay locked. Cold power-on and clean hardware pin resets pass `true`.
-    pub fn direct_boot(bias_written: bool, power_on: bool) -> Self {
+    fn boot_with(
+        bias_written: bool,
+        power_on: bool,
+        gains: Option<[i16; 5]>,
+        smooth: Option<SmoothLoop>,
+    ) -> Self {
         let mut ctrl = Self::default();
         ctrl.config.flags = 0x08;
+        if let Some(g) = gains {
+            ctrl.config.gains = g;
+        }
         ctrl.direct = Some(Direct {
+            smooth,
             automatic_bias: !bias_written,
             autonomous: power_on,
             ..Direct::default()
@@ -175,15 +180,21 @@ impl Controller {
         ctrl
     }
 
+    /// Fault resets (such as watchdog or software resets) pass `power_on = false`
+    /// to stay locked. Cold power-on and clean hardware pin resets pass `true`.
+    pub fn direct_boot(bias_written: bool, power_on: bool) -> Self {
+        Self::boot_with(bias_written, power_on, None, None)
+    }
+
     /// Upgraded anti-jitter 200 Hz balance controller used on the physical
     /// YB-BST01 vehicle (`Kp=165.0`, `Kd=0.215`, `Vp=6.20`, `Vi=0.085`).
     pub fn smooth_boot(bias_written: bool, power_on: bool) -> Self {
-        let mut ctrl = Self::direct_boot(bias_written, power_on);
-        ctrl.config.gains = SMOOTH_GAINS;
-        if let Some(d) = ctrl.direct.as_mut() {
-            d.smooth = Some(SmoothLoop::default());
-        }
-        ctrl
+        Self::boot_with(
+            bias_written,
+            power_on,
+            Some(SMOOTH_GAINS),
+            Some(SmoothLoop::default()),
+        )
     }
 
     /// PC13 shows the live state without a connected remote. The control
@@ -263,42 +274,34 @@ impl Controller {
         bytes: &[u8],
     ) -> Output {
         let pose = self.take_dmp_pose(&mut sample, fresh, SMOOTH_DMP_TIMEOUT_MS, true);
-        let (previous, dt) = self.begin_tick(sample);
-        let valid = self.update_direct(sample, pose);
-        if !valid {
-            if let Some(d) = self.direct.as_mut() {
+        let (previous, dt) = self.begin_tick(&sample);
+        let valid = self.update_direct(&sample, pose);
+
+        let (v_init, v_fast_mv, v_norm_mv, supply_ready) = if let Some(d) = self.direct.as_mut() {
+            if !valid {
                 d.last = None;
             }
-        }
-
-        let (v_init, v_fast_mv, v_norm_mv) = if let Some(d) = self.direct.as_mut() {
             d.update_voltage(sample.battery_mv);
-            (d.v_init, d.v_fast_mv, d.v_norm_mv)
+            let ready = d.v_init && d.v_fast_mv >= 10200 && d.v_fast_mv <= 13350;
+            (d.v_init, d.v_fast_mv, d.v_norm_mv, ready)
         } else {
-            (false, 0, 0)
+            (false, 0, 0, false)
         };
-        let supply_ready = v_init && (10200..=13350).contains(&v_fast_mv);
-        if previous.is_none() {
-            if let Some(d) = &mut self.direct {
-                d.autonomous &= supply_ready;
-                if d.autonomous {
-                    self.state = State::Balancing;
-                }
-            }
-        }
 
-        self.low_voltage = if v_init && v_fast_mv < 10200 {
-            self.low_voltage.saturating_add(1)
-        } else {
-            0
-        };
-        let on_time = sample.timing_ok && (4..=6).contains(&dt);
-        self.update_settled(valid, on_time, supply_ready);
-        self.receive(sample, bytes);
+        let on_time = self.mid_tick(
+            &sample,
+            previous.is_none(),
+            dt,
+            valid,
+            v_init,
+            v_fast_mv,
+            supply_ready,
+            bytes,
+        );
 
         let powered_or_standby = self.state.powered() || self.waiting_for_pickup();
         let raw_vdrop = sample.battery_mv < 6500;
-        let (bad_timing, bad_imu, power_fault) = if let Some(d) = self.direct.as_mut() {
+        let (bad_timing, bad_imu, power_fault, autonomous) = if let Some(d) = self.direct.as_mut() {
             d.bad_timing = if on_time {
                 0
             } else {
@@ -327,12 +330,11 @@ impl Controller {
                 d.vdrop_pause = false;
             }
             let pf = d.bad_vdrop >= 4 || d.bad_ov >= 6 || self.low_voltage >= 20;
-            (d.bad_timing, d.bad_imu, pf)
+            (d.bad_timing, d.bad_imu, pf, d.autonomous)
         } else {
-            (3, 8, true)
+            (3, 8, true, false)
         };
 
-        let autonomous = self.direct.as_ref().is_some_and(|d| d.autonomous);
         let mut transient_pause = false;
         if previous.is_none() && !valid {
             self.trip(Fault::Imu);
@@ -346,19 +348,15 @@ impl Controller {
             self.trip(Fault::Wheels);
         } else if powered_or_standby && self.imu.fallen && !autonomous {
             self.trip(Fault::Fallen);
-        } else {
-            if !valid {
-                if let Some(smooth) = self.direct.as_mut().and_then(|d| d.smooth.as_mut()) {
+        } else if !valid || !on_time || (powered_or_standby && raw_vdrop) {
+            if let Some(smooth) = self.direct.as_mut().and_then(|d| d.smooth.as_mut()) {
+                if !valid {
                     smooth.on_imu_dropout();
-                }
-                transient_pause = true;
-            }
-            if !on_time || (powered_or_standby && raw_vdrop) {
-                if let Some(smooth) = self.direct.as_mut().and_then(|d| d.smooth.as_mut()) {
+                } else {
                     smooth.on_transient_pause();
                 }
-                transient_pause = true;
             }
+            transient_pause = true;
         }
 
         let motors = if transient_pause {
@@ -371,7 +369,7 @@ impl Controller {
             [0; 2]
         };
 
-        self.finish_tick(sample, motors)
+        self.finish_tick(&sample, motors)
     }
 
     #[inline(never)]
@@ -447,7 +445,7 @@ impl Controller {
     }
 
     #[inline(never)]
-    pub(super) fn update_direct(&mut self, s: Sample, pose: Option<Pose>) -> bool {
+    pub(super) fn update_direct(&mut self, s: &Sample, pose: Option<Pose>) -> bool {
         let Some(mut pose) = pose.filter(|p| s.imu_ok && p.valid()) else {
             return false;
         };
@@ -473,7 +471,7 @@ impl Controller {
             let fresh = d.last.is_some_and(|(at, _)| at == s.now_ms);
             if let Some(count) =
                 d.calibration
-                    .update(s, pose, self.wheels.still, fresh, d.automatic_bias)
+                    .update(*s, pose, self.wheels.still, fresh, d.automatic_bias)
             {
                 attitude.count = count;
             }

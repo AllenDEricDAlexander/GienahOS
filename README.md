@@ -1,134 +1,223 @@
 # GienahOS
 
-GienahOS 是面向单核 MCU 的 Rust `no_std` 实时操作系统。应用、驱动和可选服务在构建时静态链接到同一份固件。原生内核按优先级抢占调度，任务共用地址空间。项目不要求 UEFI、MMU、用户态进程或运行时动态装载器，也不承诺 FreeRTOS 的 API 或 ABI 兼容。
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Rust MSRV](https://img.shields.io/badge/Rust-1.80%2B%20(no__std)-orange.svg)](clippy.toml)
+[![Architectures](https://img.shields.io/badge/Targets-ARM%20Cortex--M3%20%7C%20Xtensa%20LX106-teal.svg)](Cargo.toml)
+[![Verification](https://img.shields.io/badge/Verification-Host%20%2B%20QEMU%20%2B%20Hardware-success.svg)](Makefile)
 
-目前支持 ESP8266、STM32F103C8 BluePill 和 [STM32F103ZET6 核心板 V1.3、普中 F103-Z400](embedded/boards/stm32/f103-core/README.md)。ZET6 版支持 3.5 寸 TFT 动画、SPI Flash 持久化文件和 1 MiB 外部 SRAM。Z400 的 `panel` 固件上电后逐行显示启动信息，播放 3 秒流光动画，再进入随环境光切换深浅主题的触屏面板。可查看六轴和双温度、调节 5×5 点阵与八路灯效、设置时钟与闹钟。四个实体键可以切换 DS0 灯效、启动和静音 SOS。
+English | [简体中文](README.zh-CN.md)
 
-[STM32 + ESP8266 双机版](embedded/boards/stm32/f103-core/docs/esp8266-wifi.md) 通过 USART3 连接两块板。STM32 负责实时采集、TFT 与点阵，ESP8266 负责 Wi-Fi、本地 Web 和 MQTT。Server 保存传感器历史、通信事件和控制回执。Wi-Fi 或 Server 中断时，STM32 在当前串口会话中保留最近 120 条采样。恢复后优先上报实时值，再逐条补传。执行 `make qemu-paired` 可以在本机体验完整链路。
+A pure-Rust `no_std` preemptive real-time operating system and full-stack firmware platform for single-core MCUs.
 
-## 先运行一块板
+GienahOS statically links the kernel, hardware abstraction layer (HAL), device drivers, optional runtime services, and at most one product application into a single deterministic firmware image at build time. Tasks run in a shared physical address space under a 1000 Hz priority-based preemptive scheduler with round-robin time slicing and priority-inheritance mutexes. By design, GienahOS does **not** require an MMU, UEFI, user-space processes, or runtime dynamic loaders, and it does **not** claim FreeRTOS API or ABI compatibility.
 
-[亚博 YB-BST01 平衡车](embedded/firmware/balance/README.md)使用独立的 `balance` 固件。车端负责姿态和轮速闭环，Mac 遥控器通过蓝牙串口收发驾驶目标、参数和遥测。无需超声波。0327 CONT 自动平衡版采用 M1 右、M2 左。电池冷启动后从控制首帧进入闭环，可能立即满功率出力，无需蓝牙。自动模式跌倒停转后，扶正也可能重新出力。首次试车先备份，仅 USB 供电时核对轮组，电池测试时两轮接地并做好防倒限位。可以先在 Mac 选择「本地演示」体验操作。
+Beyond the core RTOS, the repository includes dual-architecture bootloaders (`STM32F1` and `ESP8266`), three complete embedded applications (**Gienah Panel**, **Gienah Node**, and **Gienah Balance**), companion host applications (an Axum/MQTT/SQLite + React IoT management console and a macOS SwiftUI Bluetooth remote), and hardware-free QEMU system regression suites.
 
-在仓库根目录执行。主机工具使用 macOS 或 Linux、Python 3.11+、GNU Make、rustup 和 stable Rust。Cortex-M3 需要 `thumbv7m-none-eabi`。ESP8266 需要带 LX106 后端和 `rust-src` 的 `esp` 工具链、Xtensa LX106 GNU 工具及 Arduino ESP8266 3.x 平台。构建脚本搜索 `~/Library/Arduino15` 和 `~/.arduino15`。QEMU 测试需要 `qemu-system-xtensa` 和 `qemu-system-arm`，主机桥接测试需要支持 ASan 和 UBSan 的 C 编译器，页面 JavaScript 测试使用 Node.js。
+## Features
 
-```sh
+- **Deterministic Preemptive RTOS Kernel**: 1000 Hz tick scheduler, priority preemption, equal-priority time slicing, priority-inheritance mutexes, bounded FIFO queues, counting semaphores, event groups, 32-bit ISR-safe direct task notifications, phase-preserving periodic tasks, and Idle-aggregated hardware watchdog monitoring.
+- **Declarative Firmware Profiles & Pre-Build Budget Checks**: TOML profiles select board targets, bootloaders, apps, drivers, and services. Before invoking Cargo, the profile planner validates service dependencies, GPIO/bus conflicts, task-slot counts (4–32), software timer limits (1–32), and 16-byte-aligned heap/stack budgets.
+- **Dual-Architecture MCU & Bootloader Stack**: Supports **ARM Cortex-M3** (`STM32F103C8` BluePill / YB-BST01, `STM32F103ZET6` V1.3 / Puzhong F103-Z400) and **Xtensa LX106** (`ESP8266` bare-metal RTOS and Espressif NONOS SDK hosted modes), paired with CRC-verified bootloaders, `GNUP` UART recovery, and `GNBE`/`GNSE` OTA containers.
+- **Three Integrated Product Applications**:
+  - **Gienah Panel** (`STM32F103ZET6`): 480×320 RGB565 TFT status UI with ambient-light dark/light auto-switching, XPT2046 touch, MPU6050 6-axis Kalman filtering and 6-face calibration, 5×5 WS2812 matrix, 8-channel LEDs, NEC IR, RTC alarms, SPI NOR file/log storage, 24C02 EEPROM preferences, and SDIO FAT16/32 support.
+  - **Gienah Node** (`ESP8266`): Wi-Fi AP provisioning, embedded HTTP console with session auth, MQTT telemetry/command client, serial shell, chunked OTA staging, and USART3 dual-MCU gateway pairing (`STM32 + ESP8266`) with 120-sample SRAM offline backfill.
+  - **Gienah Balance** (`YB-BST01 STM32F103C8`): 200 Hz attitude PD + wheel-velocity PI self-balancing controller (`SmoothLoop` anti-jitter control law and stock `0327` compatibility), 100 Hz MPU6050 DMP quaternion decoding, TB6612FNG PWM motor control, recoverable fault state machine, and macOS Bluetooth SPP remote control.
+- **Hardware-Free Full-Stack Simulation**: Instruction-level Cortex-M3 and Xtensa QEMU tests verify task preemption, priority inheritance, watchdog rollback, OTA stream chunking, paired STM32↔ESP8266 UART link outages, and end-to-end browser flows against the real Rust/SQLite IoT backend.
+
+## Project Status
+
+> [!IMPORTANT]
+> **Status: Beta (Active Engineering & Research Platform).** The RTOS kernel, bootloaders, QEMU regression suites, and supported `STM32F103` / `ESP8266` board profiles are validated on both simulation and physical boards. Internal crate APIs and TOML profile schemas may evolve between minor releases.
+
+> [!CAUTION]
+> **Security & Kinetic Safety Notice:**
+> 1. **Network & Image Trust**: Bootloaders and OTA paths check accidental corruption (CRC-32/MD5/SHA-256) without cryptographic signatures, Secure Boot, or TLS. Operate embedded HTTP/MQTT nodes only on isolated or trusted networks (see [SECURITY.md](SECURITY.md)).
+> 2. **Self-Balancing Robot (`balance` profile)**: On 3S battery cold-boot, `stm32-yb-bst01` engages active closed-loop motor torque immediately upon the first valid DMP attitude frame **without waiting for Bluetooth**. Verify wheel wiring on USB-only power first, install physical tip-over stops before battery tests, and always switch off battery power before picking up the chassis.
+
+## Table of Contents
+
+- [Quick Start](#quick-start)
+- [Prerequisites](#prerequisites)
+- [Installation](#installation)
+- [Configuration](#configuration)
+- [Usage](#usage)
+- [Architecture & Project Structure](#architecture--project-structure)
+- [Documentation & Protocols](#documentation--protocols)
+- [Testing & Verification](#testing--verification)
+- [Build, Packaging & Flashing](#build-packaging--flashing)
+- [Compatibility & Operational Boundaries](#compatibility--operational-boundaries)
+- [Security](#security)
+- [Troubleshooting](#troubleshooting)
+- [Roadmap](#roadmap)
+- [Contributing](#contributing)
+- [Maintainers](#maintainers)
+- [License](#license)
+
+## Quick Start
+
+The fastest path requires **no physical MCU hardware** and runs directly on macOS or Linux using standard `rustup`, Python 3.11+, and `qemu-system-arm`.
+
+### 1. Inspect Built-in Firmware Profiles & Build Plan
+
+```bash
+git clone https://github.com/AllenDEricDAlexander/GienahOS.git
+cd GienahOS
 make profiles
-make plan PROFILE=full
-make test-profile PROFILE=core
+make plan BOARD=stm32-bluepill PROFILE=core
+```
+
+Expected output from `make plan BOARD=stm32-bluepill PROFILE=core`:
+
+```json
+{
+  "board": "stm32-bluepill",
+  "profile": "core",
+  "qemu": false,
+  "boot": "stm32-loader",
+  "rollback": false,
+  "runtime": "rtos",
+  "filesystem": "off",
+  "watchdog": true,
+  "app": null,
+  "services": [
+    "shell"
+  ],
+  "drivers": [],
+  "features": [
+    "bootloader",
+    "shell",
+    "watchdog"
+  ],
+  "max_tasks": 6,
+  "max_timers": 2,
+  "time_slice_ticks": 5,
+  "heap_bytes": 6144,
+  "task_slots_needed": 2,
+  "task_stacks": {
+    "IDLE": 1024,
+    "os_shell": 2304
+  },
+  "heap_min_bytes": 2720
+}
+```
+
+### 2. Run Host Unit & Composition Checks
+
+```bash
+make test
+```
+
+This validates the RTOS kernel, synchronization primitives, FAT and micro-file volumes, bootloader journals, HTTP/MQTT/panel-link services, embedded web assets, and production Cargo dependency graphs on your host machine.
+
+### 3. Boot & Verify GienahOS in QEMU
+
+Run automated UART assertion tests on Cortex-M3 (`qemu-system-arm` required):
+
+```bash
 make test-profile BOARD=stm32-bluepill PROFILE=core
-make test-profile BOARD=stm32f103-core PROFILE=diagnostics
-make test-profile PROFILE=panel
-make test-profile PROFILE=device-only
-make test-profile PROFILE=web-only
+make test-profile BOARD=stm32f103-core PROFILE=panel
+```
+
+If you also have the ESP8266 Xtensa toolchain and `qemu-system-xtensa` installed, launch an interactive RTOS shell or full dual-board (`STM32 + ESP8266 + IoT Server`) live simulation:
+
+```bash
+# Interactive Xtensa RTOS shell (try: help, sys, ps, free, dev, rt-test)
 make qemu PROFILE=lab
+
+# Full paired STM32 + ESP8266 + Axum/MQTT/React live stack (prints local URL & temp credentials)
+make qemu-paired
 ```
 
-`test-profile` 构建镜像并自动断言串口输出，`qemu` 进入交互模式。默认目标为 `esp8266-nodemcu`，默认配置为 `core`。先试 `help`、`sys`、`ps`、`free` 和 `dev`。只看双槽方案时使用 `python3 tools/build/firmware.py plan --profile dual-slot --qemu`，硬件构建会拒绝仿真专用布局。
+## Prerequisites
 
-## 代码如何分工
+Install only the tools required for your target workflow:
 
-仓库按四个顶层支柱分层组织：
+| Dependency | Minimum | Recommended | Required For / Notes |
+| --- | --- | --- | --- |
+| Host OS | macOS 14 / Linux | macOS 14+ / Ubuntu 24.04 | macOS 14+ & Xcode/CLT required for `Gienah Balance.app` |
+| Rust (`rustup`) | `1.80.0` (MSRV) | Latest `stable` | `rust-toolchain.toml` auto-selects `stable` + `thumbv7m-none-eabi` |
+| Python | `3.11` | `3.12+` | Uses standard `tomllib` for profile planning, packaging, and test runners |
+| GNU Make | `3.81` | `4.x` | Root build and verification entrypoints |
+| C Compiler | Clang 15 / GCC 12 | System Clang / GCC | Must support ASan & UBSan for host SDK C-bridge unit tests |
+| QEMU | `8.0` | `9.x` | `qemu-system-arm` (STM32) and `qemu-system-xtensa` (ESP8266) |
+| Rust `esp` Toolchain | `1.80.0.0` | `1.80.0.0` + `rust-src` | Required only for `esp8266-*` builds (`+esp` with LX106 backend) |
+| Arduino ESP8266 Core | `3.x` | `3.1.x` | Provides `xtensa-lx106-elf-gcc`, NONOS SDK, and `eboot.elf` |
+| Node.js & npm | `20.x` | `22 LTS` | Embedded web asset JS tests and `server/iot/frontend` |
+| `uv` (Optional) | `0.4+` | Latest | Used for `make test-paired-ui` (Playwright) and STM32 serial utilities |
 
-```text
-GienahOS/
-├── rtos/                        # MCU 实时操作系统内核与基础层
-│   ├── bootloader/              # common、stm32、esp8266 二级引导与镜像校验
-│   ├── kernel/                  # 抢占调度、上下文切换、同步原语与堆分配器
-│   ├── hal/                     # core 抽象接口及 stm32f1、esp8266 芯片实现
-│   ├── os/                      # core 运行时服务与 facade 板级兼容入口
-│   ├── drivers/                 # 显示、网络、传感器、电机与 storage/fat 驱动
-│   ├── services/                # TFT 显示、灯效、HTTP、MQTT、panel-link、Shell、OTA
-│   └── sim/                     # 仅测试使用的虚拟外设与协议对端
-├── embedded/                    # 板级支持包、业务应用与固件选配
-│   ├── apps/                    # panel、balance、node 三个独立产品应用
-│   ├── firmware/                # core、panel、balance、iot-node 配置与启动编排
-│   ├── boards/                  # esp8266/{nodemcu,onboard-wifi}、stm32/{bluepill,f103-core,yb-bst01}
-│   └── examples/telemetry/      # 队列与定时器遥测示例
-├── server/                      # 主机侧配套控制端与管理后台
-│   ├── iot/                     # backend (Rust/Axum/MQTT/SQLite) 与 frontend (React/Vite)
-│   └── balance/macos/           # 平衡车 macOS Swift 蓝牙遥控器
-└── tools/                       # 构建、打包、烧录与自动化验证工具链
-    ├── build/                   # 配置解析、固件构建与 Xtensa 发布工作区
-    ├── image/                   # STM32 / ESP8266 引导镜像与升级包打包
-    ├── flash/                   # ESP8266 / STM32 串口烧录、在线升级与实板自检
-    └── verify/                  # unit 主机单测、qemu 系统回归、balance 闭环与对拍验证
+## Installation
+
+### 1. Core Workspace & ARM Cortex-M3 Setup
+
+```bash
+git clone https://github.com/AllenDEricDAlexander/GienahOS.git
+cd GienahOS
+rustup target add thumbv7m-none-eabi
 ```
 
-| 位置 | 职责 |
-| --- | --- |
-| [rtos/bootloader/](rtos/bootloader/README.md) | 镜像校验、引导记录、选槽与试启动（`common`、`stm32`、`esp8266`）。各平台独立链接 |
-| [rtos/kernel/](rtos/kernel/src/lib.rs) | CPU 上下文、中断、抢占调度、任务、[定向通知](rtos/kernel/src/scheduler/notification.rs)、队列、信号量、互斥锁、堆分配器 |
-| [rtos/hal/](rtos/hal/core/src/lib.rs) | 硬件接口（`core`）及 `stm32f1`、`esp8266` 寄存器、时钟、引脚、总线和 Flash 实现 |
-| [rtos/os/core/](rtos/os/core/src/lib.rs) | [周期任务](rtos/os/core/src/periodic.rs)、设备注册、资源占用、I/O、内存观测、定时器、事件组、存储、文件、空闲等待与看门狗 |
-| [rtos/os/facade/](rtos/os/facade/src/lib.rs) | 板级兼容入口，保留 `gienah_os::device`、`drivers` 和按功能启用的 `shell`、`iot` 导入 |
-| [rtos/drivers/](rtos/drivers/lib.rs) | SSD1306、XPT2046、MPU6050（含 DMP）、TB6612、W25Q128、[FAT](rtos/drivers/storage/fat/Cargo.toml)、串口 AT Wi-Fi、BLE、ESP-AT 多连接网络驱动 |
-| [rtos/services/](rtos/services/lib.rs) | 按需启用的 [TFT 显示](rtos/services/interaction/tft-display/mod.rs)、灯效、[HTTP 服务器](rtos/services/net/http-server/runtime.rs)、[MQTT 客户端](rtos/services/net/mqtt-client/runtime.rs)、[双机链路](rtos/services/net/panel-link/mod.rs)、Wi-Fi 扫描、Shell、OTA |
-| [rtos/sim/](rtos/sim/mod.rs) | 仅测试使用的虚拟外设和协议对端 |
-| [embedded/apps/panel/](embedded/apps/panel/src/lib.rs) | Gienah Panel 面板应用。管理按键与触控、NEC 遥控、点阵、灯组、声光提醒、RTC、六轴和光敏采样 |
-| [embedded/apps/balance/](embedded/apps/balance/src/lib.rs) | Gienah Balance 平衡车应用。姿态估计、角度 PD、速度 PI、安全状态机和[蓝牙协议](embedded/firmware/balance/PROTOCOL.md) |
-| [embedded/apps/node/](embedded/apps/node/src/lib.rs) | Gienah Node 端侧应用。管理设备状态、配网、按键和显示、Web 控制台、MQTT 指令与遥测、升级策略 |
-| [embedded/firmware/](embedded/firmware/) | 选择板卡配置、一个应用及所需服务。[IoT 固件](embedded/firmware/iot-node/Cargo.toml)负责选配，[启动代码](embedded/firmware/iot-node/src/runtime.rs)编排 RTOS 任务或 SDK 轮询 |
-| [embedded/boards/](embedded/boards/) | 板卡入口、驱动实例、引脚保留、复位向量、看门狗及[引导确认](embedded/boards/boot_check.rs) |
-| [embedded/examples/telemetry/](embedded/examples/telemetry/mod.rs) | 可选的队列与定时器遥测示例（由 `diagnostics` 配置启用） |
-| [server/iot/](server/iot/backend/README.md)、[server/balance/macos/](server/balance/macos/Package.swift) | 双机管理后台（`iot/backend` + `iot/frontend`）与平衡车 macOS 蓝牙遥控器 |
-| [tools/](tools/build/firmware.py) | 固件构建（`build`）、镜像打包（`image`）、烧录工具（`flash`）及单元/QEMU/平衡车验证套件（`verify`） |
+### 2. Optional QEMU & Web Console Dependencies
 
-### Gienah Panel
+```bash
+# macOS (Homebrew)
+brew install qemu node python uv
 
-[周期任务接口](rtos/os/core/src/periodic.rs)用静态栈创建独立的可抢占任务，按绝对时刻唤醒。执行超时会跳过错过的周期，避免连续补跑占满 CPU。F103 是单核，多个任务靠优先级抢占实现并发。
-
-在 [panel 配置](embedded/firmware/panel/profiles/panel.toml)中，[按键扫描和声光输出](embedded/apps/panel/src/tasks.rs)各自每 5 ms 执行一次，优先级高于采样、显示和 Shell。[传感器任务](embedded/apps/panel/src/sensing.rs)每 50 ms 读一次光敏与六轴数据。[外设任务](embedded/apps/panel/src/peripherals.rs)每 10 ms 处理触摸、遥控、时钟与灯效，WS2812 由 TIM1 和 DMA 异步发送。`tft-display` 服务管理[启动终端、动画和实时状态页](rtos/services/interaction/tft-display/monitor/mod.rs)，只读取快照、分批更新画面。按键与声光任务不等待屏幕总线。这些任务都使用同一套 OS 周期接口。
-
-### Gienah Node
-
-[应用入口](embedded/apps/node/src/lib.rs)和[应用清单](embedded/apps/node/Cargo.toml)对应同一个 `no_std` crate。`embedded/apps/` 下的每个子目录代表一个完整产品，一份固件最多链接一个业务应用。当前产品的各模块共用同一份设备状态和 [A/B 配置](embedded/apps/node/src/config.rs)。
-
-| 模块 | 源码 |
-| --- | --- |
-| 本地控制 | [配网](embedded/apps/node/src/provisioning.rs)、[按键与显示](embedded/apps/node/src/interaction.rs)、[Shell 命令](embedded/apps/node/src/shell.rs)、[升级协调](embedded/apps/node/src/update.rs) |
-| Web 控制台 | [HTTP 适配器](embedded/apps/node/src/web/runtime.rs)、[路由](embedded/apps/node/src/web/routes.rs)、[会话鉴权](embedded/apps/node/src/web/auth.rs)、[页面源码](embedded/apps/node/assets/README.md) |
-| MQTT | [主题](embedded/apps/node/src/mqtt/topics.rs)、[指令](embedded/apps/node/src/mqtt/commands.rs)、[遥测](embedded/apps/node/src/mqtt/telemetry.rs)、[会话策略](embedded/apps/node/src/mqtt/runtime.rs) |
-
-访问 `/login` 时，通用 `HttpServer` 负责连接和请求解析，Gienah Node 的 `RequestHandler` 决定页面和登录规则。MQTT 客户端通过 `Application` 回调交给节点处理命令。其他产品可以复用这些服务，自行实现处理器。服务不依赖应用，应用不依赖固件。
-
-以下命令分别检查通用 HTTP 服务、测试 Gienah Node 的 Web 配置和完整配置。
-
-```sh
-cargo check -p gienah-service --no-default-features --features http-server
-cargo test -p gienah-node --features web
-cargo test -p gienah-node --features shell,web,mqtt,ota
+# Install IoT frontend dependencies (needed for web-build, qemu-paired, and UI tests)
+cd server/iot/frontend && npm ci && cd ../../..
 ```
 
-## 选择固件
+### 3. Optional ESP8266 Xtensa Toolchain Setup
 
-| 板卡 | 运行方式 | 网络和引导 |
+ESP8266 firmware targets require:
+
+1. The Rust `esp` (`1.80.0.0`) Xtensa toolchain with `rust-src` (sourced automatically if `~/export-esp.sh` exists, or registered as `+esp` in `rustup`).
+2. The Arduino ESP8266 `3.x` package installed in `~/Library/Arduino15` (macOS) or `~/.arduino15` (Linux), where the build scripts locate `xtensa-lx106-elf-gcc` and `eboot`.
+
+Verify discovery by building a hardware plan or running a profile check:
+
+```bash
+make plan BOARD=esp8266-nodemcu PROFILE=full
+make test-profile PROFILE=core
+```
+
+## Configuration
+
+### Supported Boards
+
+`PROFILE` defaults to `core`, and `BOARD` defaults to `esp8266-nodemcu` unless specified by the profile TOML or command line.
+
+| Board ID | Architecture & Runtime | Memory, Peripherals & Boot Path |
 | --- | --- | --- |
-| `esp8266-nodemcu` | 原生 Xtensa LX106 抢占内核 | 常规网络配置自动加入外接 ESP-AT，GPIO14 TX、GPIO12 RX、38400 波特。4 MiB Flash，默认 ROM → eboot → 应用 |
-| `esp8266-onboard-wifi` | Espressif NONOS SDK 回调驱动 Rust 服务 | 使用板载 2.4 GHz、C 桥接与 lwIP2。SDK 管理调度与看门狗，使用 eboot。此目标仅做硬件构建和主机桥接测试 |
-| `stm32-bluepill` | 原生 Cortex-M3 抢占内核 | STM32F103C8，64 KiB Flash、20 KiB SRAM。可启用独立二级引导。当前 BSP 没有网络后端和外部 NOR |
-| [`stm32-yb-bst01`](embedded/boards/stm32/yb-bst01/src/bsp.rs) | STM32F103C8，72 MHz | 亚博 v3.0，MPU6050、双编码器、TB6612、蓝牙串口，直启 |
-| [`stm32f103-core`](embedded/boards/stm32/f103-core/README.md) | STM32F103ZET6，Cortex-M3，72 MHz | 512 KiB 片内 Flash、64 KiB 片内 SRAM。USART1 中断接收、ADC、TIM2 PWM、24C02、W25Q128/GD25Q128、FSMC 外部 SRAM、TFT 和面板 SDIO。无网络后端 |
+| `esp8266-nodemcu` | Xtensa LX106 preemptive RTOS kernel | 4 MiB Flash. Network profiles attach external ESP-AT on GPIO14 TX / GPIO12 RX (38400 baud). Default: ROM → `eboot` → App |
+| `esp8266-onboard-wifi` | Espressif NONOS SDK callback-driven Rust services | Uses onboard 2.4 GHz Wi-Fi, C bridge, and lwIP2. SDK owns scheduling & watchdog; uses `eboot`. Hardware build & host bridge tests only |
+| `stm32-bluepill` | ARM Cortex-M3 preemptive RTOS kernel | `STM32F103C8` (64 KiB Flash, 20 KiB SRAM). Optional standalone second-stage bootloader; no network backend or external NOR |
+| [`stm32-yb-bst01`](embedded/boards/stm32/yb-bst01/src/bsp.rs) | ARM Cortex-M3 (`STM32F103C8`, 72 MHz) | Yahboom YB-BST01 v3.0 chassis: MPU6050 DMP, dual encoders (TIM3/TIM4), TB6612FNG PWM, USART3 Bluetooth SPP. Direct boot |
+| [`stm32f103-core`](embedded/boards/stm32/f103-core/README.md) | ARM Cortex-M3 (`STM32F103ZET6`, 72 MHz) | 512 KiB Flash, 64 KiB SRAM, 1 MiB FSMC SRAM, W25Q128/GD25Q128 NOR, 24C02 EEPROM, 480×320 TFT, XPT2046, SDIO TF, USART1/USART3 |
 
-| 内置配置 | 选入内容 | 支持范围 |
+### Built-in Firmware Profiles
+
+Run `make profiles` to list all built-in profiles:
+
+| Profile | Included Application & Services | Supported Targets |
 | --- | --- | --- |
-| [core](embedded/firmware/core/profiles/core.toml) | Shell、看门狗、默认引导路径 | 两种 ESP8266、BluePill、ZET6 核心板 |
-| [diagnostics](embedded/firmware/core/profiles/diagnostics.toml) | Shell、演示任务、可选外接 OLED、RAM 文件，直启 | 原生 ESP8266、BluePill、ZET6 核心板 |
-| [balance](embedded/firmware/balance/profiles/balance.toml) | 200 Hz 平衡任务、蓝牙控制、看门狗，配合 [Mac 遥控器](server/balance/macos/) | `stm32-yb-bst01` 实板和 Cortex-M3 QEMU 闭环测试 |
-| [panel](embedded/firmware/panel/profiles/panel.toml) | Gienah Panel、触屏监测、四键、声光、点阵、八路灯、RTC、NEC、六轴、光敏、PA1 输入、Shell、Flash 文件和日志、EEPROM 偏好、TF 卡，直启 | `stm32f103-core` 的普中 F103-Z400 四键接线 |
-| [panel-boot](embedded/firmware/panel/profiles/panel-boot.toml) | 同一面板应用，增加单槽引导、串口升级和中断恢复 | 普中 F103-Z400 |
-| [panel-paired](embedded/firmware/panel/profiles/panel-paired.toml) | 双板面板，独立 USART3、通信页、采样和调光，实板保留单槽引导 | 普中 F103-Z400 |
-| [node-gateway](embedded/firmware/iot-node/profiles/node-gateway.toml) | 双板网关，独占 UART0、本地 Web、MQTT、OTA，无串口 Shell | 实板为 NodeMCU 板载 Wi-Fi，QEMU 为 LX106 + OpenCores 以太网 |
-| [files](embedded/firmware/core/profiles/files.toml) | Shell、双扇区 Flash 文件、12 KiB 内核堆、3 tick 时间片 | 原生 ESP8266、`stm32f103-core` |
-| [device-only](embedded/firmware/iot-node/profiles/device-only.toml) | 设备控制、扫描、灯效与 Shell，无 Web 和 MQTT | 两种 ESP8266 |
-| [shell-ota](embedded/firmware/iot-node/profiles/shell-ota.toml) | 设备控制加 Shell、OTA，通过串口命令发起升级，无 Web 和 MQTT | 两种 ESP8266 |
-| [web-only](embedded/firmware/iot-node/profiles/web-only.toml)、[mqtt-only](embedded/firmware/iot-node/profiles/mqtt-only.toml) | 同一个 Gienah Node，选择 Shell 加 Web 或 MQTT | 两种 ESP8266 |
-| [headless](embedded/firmware/iot-node/profiles/headless.toml) | Web 配网与 MQTT，串口仅输出日志 | 两种 ESP8266 |
-| [full](embedded/firmware/iot-node/profiles/full.toml) | Web、MQTT、OTA、Shell、OLED | 两种 ESP8266 |
-| [lab](embedded/firmware/iot-node/profiles/lab.toml) | Gienah Node 完整配置，10 个任务槽，独立运行压力测试 | 原生 ESP8266，主要用于 QEMU 联调 |
-| [dual-slot](embedded/firmware/core/profiles/dual-slot.toml)、[xtensa-trial](embedded/firmware/core/profiles/xtensa-trial.toml) | 独立加载器、A/B 固件、试启动与回退 | 分别仅用于 BluePill、LX106 的 QEMU 配置 |
+| [`core`](embedded/firmware/core/profiles/core.toml) | Shell, hardware watchdog, default boot path (`app = null`) | Both ESP8266 targets, `stm32-bluepill`, `stm32f103-core` |
+| [`diagnostics`](embedded/firmware/core/profiles/diagnostics.toml) | Shell, telemetry demo tasks, optional SSD1306 OLED, RAM file volume, direct boot | `esp8266-nodemcu`, `stm32-bluepill`, `stm32f103-core` |
+| [`files`](embedded/firmware/core/profiles/files.toml) | Shell, dual-sector Flash micro-file volume, 12 KiB kernel heap, 3-tick time slice | `esp8266-nodemcu`, `stm32f103-core` |
+| [`panel`](embedded/firmware/panel/profiles/panel.toml) | `gienah-panel`: 3.5" TFT monitor, 4 keys, SOS buzzer/LED, 5×5 matrix, 8-ch LEDs, RTC, NEC IR, MPU6050, ambient light, Flash files/log, 24C02, TF card (direct boot) | `stm32f103-core` (Puzhong F103-Z400) |
+| [`panel-boot`](embedded/firmware/panel/profiles/panel-boot.toml) | Same `gienah-panel` app + single-slot `stm32-loader` and `GNUP` UART serial upgrade/recovery | `stm32f103-core` (Puzhong F103-Z400) |
+| [`panel-paired`](embedded/firmware/panel/profiles/panel-paired.toml) | Paired `gienah-panel` with dedicated USART3 `panel-link`, link status TFT page, sampling & remote dimming (`stm32-loader` on hardware) | `stm32f103-core` (Puzhong F103-Z400) |
+| [`node-gateway`](embedded/firmware/iot-node/profiles/node-gateway.toml) | Paired `gienah-node` gateway: exclusive UART0 `panel-link`, local Web, MQTT, OTA (no serial shell) | Hardware: `esp8266-onboard-wifi`; QEMU: LX106 + OpenCores Ethernet |
+| [`balance`](embedded/firmware/balance/profiles/balance.toml) | `gienah-balance`: 200 Hz control loop, Bluetooth SPP drive/telemetry, watchdog, paired with [macOS remote](server/balance/macos/) | `stm32-yb-bst01` hardware & Cortex-M3 QEMU closed-loop replay |
+| [`device-only`](embedded/firmware/iot-node/profiles/device-only.toml) | `gienah-node`: local device control, Wi-Fi scan, LED effects, and Shell (no Web/MQTT) | Both ESP8266 targets |
+| [`shell-ota`](embedded/firmware/iot-node/profiles/shell-ota.toml) | `gienah-node`: device control + Shell + OTA triggered via serial commands (no Web/MQTT) | Both ESP8266 targets |
+| [`web-only`](embedded/firmware/iot-node/profiles/web-only.toml), [`mqtt-only`](embedded/firmware/iot-node/profiles/mqtt-only.toml) | `gienah-node`: Shell + either HTTP Web console or MQTT client | Both ESP8266 targets |
+| [`headless`](embedded/firmware/iot-node/profiles/headless.toml) | `gienah-node`: Web provisioning + MQTT client; UART outputs logs only | Both ESP8266 targets |
+| [`full`](embedded/firmware/iot-node/profiles/full.toml) | `gienah-node`: Web, MQTT, OTA, Shell, and SSD1306 OLED | Both ESP8266 targets |
+| [`lab`](embedded/firmware/iot-node/profiles/lab.toml) | Full `gienah-node` with 10 task slots and virtual peripheral injection for stress testing | `esp8266-nodemcu` (primarily QEMU integration) |
+| [`dual-slot`](embedded/firmware/core/profiles/dual-slot.toml), [`xtensa-trial`](embedded/firmware/core/profiles/xtensa-trial.toml) | Standalone bootloader, A/B firmware slots, trial boot, and watchdog rollback | QEMU-only (`stm32-bluepill` and `esp8266-nodemcu` respectively) |
 
-复制任一个 TOML 即可自定义。下面的配置运行 Gienah Node，启用外置 AT 网络、Web、MQTT 和 Shell。
+### Custom Firmware Profiles
+
+Copy any `.toml` profile to customize kernel capacities, drivers, and services:
 
 ```toml
 [board]
@@ -159,145 +248,347 @@ name = "gienah-node"
 enabled = ["shell", "http-server", "mqtt-client"]
 ```
 
-```sh
+Validate, test in QEMU, and build hardware artifacts from your custom profile:
+
+```bash
 make plan PROFILE=./my-node.toml
 make test-profile PROFILE=./my-node.toml
 make firmware PROFILE=./my-node.toml
 ```
 
-`[app].name` 是单个应用名。系统专用的 `core` 配置省略这一段，清单中的 `app` 为 `null`。ESP8266 联网产品选 `gienah-node`，Z400 四键控制选 `gienah-panel`，后者带 `shell`、`led-effect` 和 `tft-display`，不启用网络和 OTA。构建工具拒绝多应用列表，也禁止将遥测示例与业务应用混编。遥测示例由 `diagnostics` 单独运行。
+**Profile Composition Rules** ([`tools/build/firmware_profile.py`](tools/build/firmware_profile.py)):
 
-Gienah Node 自动引入 `led-effect` 和 `wifi-scan`。其余服务按配置启用。
+- **Single Application**: `[app].name` selects at most one product application (`gienah-node`, `gienah-panel`, or `gienah-balance`). System profiles omit `[app]` (`app: null`). Multi-app lists and mixing `demo = true` with a product app are rejected.
+- **Selectable Services for `gienah-node`** (`led-effect` and `wifi-scan` are pulled in automatically):
+  - `shell`: Registers `iot` serial configuration and self-test commands.
+  - `http-server`: Builds embedded web assets and serves the management & provisioning portal on port `80`.
+  - `mqtt-client`: Connects to the configured MQTT broker for telemetry publishing and command subscriptions.
+  - `panel-link`: Inter-board UART framing, session tracking, and diagnostics between paired STM32 and ESP8266 boards.
+  - `ota`: Stages firmware update containers (requires `shell` or `mqtt-client` to trigger upgrades).
+- **Resource & Pin Guards**: `max_tasks` must be `4..=32`, `max_timers` must be `1..=32`, tick rate is fixed at `1000 Hz`, and `heap_bytes` is 16-byte aligned with automatic headroom enforcement (dynamic task stacks + allocator overhead + ≥12.5% free reserve). Conflicting peripherals (such as HSPI and external ESP-AT sharing `GPIO12`/`GPIO14`) fail at plan time. To inspect simulation-only A/B layouts, pass `--qemu`: `python3 tools/build/firmware.py plan --profile dual-slot --qemu`.
 
-| 服务名 | 节点内的功能 |
+### IoT Server Environment Variables
+
+`server/iot/backend` (`gienah-iot-server`) combines an HTTP API/static console server with an embedded MQTT 3.1.1 broker and SQLite persistence:
+
+| Environment Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `GIENAH_HTTP_ADDR` | No | `0.0.0.0:8080` | HTTP console, REST API, and SSE bind address |
+| `GIENAH_MQTT_ADDR` | No | `0.0.0.0:1883` | Embedded MQTT 3.1.1 broker TCP bind address |
+| `GIENAH_ADMIN_USER` | No | `admin` | Initial administrator username |
+| `GIENAH_DEFAULT_PASSWORD` | No | `123456` | Bootstrap password (first login forces a password change; override outside local testing) |
+| `GIENAH_AUTH_STORE` | No | `./data/auth.json` | Session & credential store path (set to `""` for in-memory only) |
+| `GIENAH_PANEL_STORE` | No | `./data/panel.sqlite` | SQLite WAL database for paired telemetry, minute rollups, events, and commands (`""` for in-memory) |
+| `GIENAH_FRONTEND_DIST` | No | `../frontend/dist` | Path to compiled React console static bundle |
+
+```bash
+export GIENAH_DEFAULT_PASSWORD="<replace-with-strong-bootstrap-secret>"
+make server-iot-build
+make server-iot-run
+```
+
+## Usage
+
+### 1. Interactive RTOS Shell & Diagnostics
+
+Connect via `make qemu PROFILE=...` or a physical UART terminal (`115200 8N1` on STM32 `USART1`, or `make monitor-esp8266` on ESP8266):
+
+| Command Group | Key Commands | Purpose |
+| --- | --- | --- |
+| Kernel & Memory | `ps`, `free`, `sys`, `uptime` | Inspect base/effective task priorities, stack high-water marks, largest free heap block, allocation failures, and task recycling |
+| Real-Time Metrics | `sys periodic`, `sys timers`, `sys watchdog` | View periodic run/skip counts & max latency, timer coalescing/dispatch delay, and per-client watchdog heartbeat age vs. budget |
+| Device & Bus I/O | `dev`, `dev scan`, `dev detach disp0`, `gpio`, `pwm`, `adc`, `i2c scan` | Probe/detach devices (stale handles are invalidated) and exercise pins/buses respecting board reservation locks |
+| ZET6 Core Board | `board keys`, `board led1 on`, `board lcd`, `board eeprom 0`, `board sram` | Verify buttons, status LEDs, TFT scan/logo modes (`board lcd logo` / `monitor`), 24C02 EEPROM, and 1 MiB FSMC SRAM (`board sram check`) |
+| Gienah Panel | `panel status`, `panel next/prev/sos/off`, `stats`, `io`, `rtc` | Control DS0 LED modes & SOS buzzer, WS2812 matrix/8-ch LEDs (`io mode chase`, `io config save`), and local RTC clock/daily alarm |
+| Panel Sensors | `sensors`, `sensors raw`, `sensors cal`, `sensors zero/six/save`, `sensors auto/dark/light` | Compare raw vs. Kalman-filtered IMU frames, run gyro zeroing or 6-face calibration, persist to 24C02, and toggle ambient-light themes |
+| Storage & TF Card | `parts`, `fs info/ls/write/cat/rm/sync`, `board log`, `tf info/ls/read/log` | Manage dual-sector NOR micro-files, 64 KiB circular NOR event logs, and SDIO FAT16/32 root 8.3 files |
+| IoT & Bootloader | `iot status`, `iot wifi <ssid> <pwd>`, `iot mqtt <ip> [port]`, `iot selftest`, `boot` | Provision Wi-Fi/MQTT over UART (password echo masked), run node self-tests, and inspect bootloader slot/trial state |
+| QEMU Simulation | `rt-test`, `plug oled off/on`, `sim-iot web-flow`, `sim-iot mqtt-ops`, `button down/up` | Execute real-time preemption/priority-inheritance self-tests and inject virtual peripheral/network/button events |
+
+### 2. STM32F103ZET6 & Puzhong F103-Z400 (`Gienah Panel`)
+
+```bash
+# Run automated QEMU button/sensor/TFT verification
+make test-profile PROFILE=panel
+
+# Build physical direct-boot or serial-upgradable firmware
+make firmware BOARD=stm32f103-core PROFILE=panel
+make firmware BOARD=stm32f103-core PROFILE=panel-boot
+```
+
+- Program `target/firmware/stm32f103-core/panel/hardware/direct/factory.hex` (or `factory.bin` at `0x08000000`) and open `USART1` (`PA9/PA10`) at **115200 8N1**.
+- On boot, the 3.5" TFT prints hardware self-checks, plays a 3-second opal/stardust animation at 72 MHz, and enters the live monitor (auto-switching dark/light themes via `PF8` ambient light sensor).
+- Hardware buttons: **KEY0**/**KEY1** cycle DS0 patterns (`slow` ↔ `fast` ↔ `double` ↔ `solid`), **KEY2** toggles synchronized LED + buzzer SOS, and **KEY_UP** mutes/restores output or dismisses an active RTC alarm.
+- Keep the board stationary for ~3 seconds after power-on for automatic gyroscope zeroing; run `sensors six` followed by `sensors save` for persistent 6-face calibration. Full wiring, J8 jumper rules (`PA1`), and storage maps are in the [STM32F103 Core Board Guide](embedded/boards/stm32/f103-core/README.md).
+
+### 3. STM32 + ESP8266 Paired System & IoT Console
+
+Connect `STM32F103ZET6` (`USART3`) and `ESP8266` (`UART0`) to combine hard real-time sensing/TFT UI on STM32 with Wi-Fi, HTTP, and MQTT transport on ESP8266. During Wi-Fi or server outages, STM32 buffers up to **120 recent samples** in SRAM and backfills them automatically once connectivity resumes without delaying live telemetry.
+
+```bash
+# Run the complete two-MCU + IoT Server + Web Console stack locally in QEMU
+make qemu-paired
+
+# Simulate an 83-second network outage and verify automatic backfill & deduplication
+python3 -B tools/verify/qemu/test_paired_system.py --outage-seconds 83
+
+# Build the two paired hardware images
+make firmware PROFILE=panel-paired
+make firmware PROFILE=node-gateway
+```
+
+See the [STM32 + ESP8266 Paired Wiring & Acceptance Guide](embedded/boards/stm32/f103-core/docs/esp8266-wifi.md) and [Gienah IoT Server API Documentation](server/iot/backend/README.md).
+
+### 4. YB-BST01 Self-Balancing Robot & macOS Remote (`Gienah Balance`)
+
+```bash
+# Verify 200 Hz closed-loop control & stock 0327 replay in Cortex-M3 QEMU
+make test-profile PROFILE=balance
+
+# Build & launch the macOS SwiftUI Bluetooth remote in local demo mode (macOS 14+)
+make server-balance-build
+open 'target/Gienah Balance.app' --args --demo
+
+# Build hardware firmware (requires local Yahboom 0327 reference DMP image setup)
+make firmware PROFILE=balance
+```
+
+Before powering motors on a physical chassis, follow every bench check, wheel polarity verification (`M1` right, `M2` left), and safety procedure in the [Gienah Balance Firmware Guide](embedded/firmware/balance/README.md).
+
+### 5. Selective Crate Development
+
+Services do not depend on applications, and applications do not depend on board crates—allowing fast host-native iteration:
+
+```bash
+cargo check -p gienah-service --no-default-features --features http-server
+cargo test -p gienah-node --features web
+cargo test -p gienah-node --features shell,web,mqtt,ota
+```
+
+## Architecture & Project Structure
+
+```mermaid
+flowchart TB
+    subgraph Host["Host Companions & Tooling"]
+        IoTServer["server/iot<br/>Axum + MQTT Broker + SQLite + React"]
+        MacRemote["server/balance/macos<br/>SwiftUI Bluetooth SPP Remote"]
+        Tools["tools/<br/>Profile Planner, Image Packer, Flash & QEMU Suites"]
+    end
+
+    subgraph Embedded["embedded/ — Product Firmware Layer"]
+        Firmware["embedded/firmware<br/>TOML Profiles & Startup Orchestration"]
+        Apps["embedded/apps<br/>gienah-panel | gienah-node | gienah-balance"]
+        Boards["embedded/boards<br/>stm32/{bluepill,f103-core,yb-bst01} | esp8266/{nodemcu,onboard-wifi}"]
+    end
+
+    subgraph RTOS["rtos/ — Core MCU Operating System (no_std)"]
+        Services["rtos/services<br/>shell, tft-display, led-effect, http-server, mqtt-client, panel-link, ota"]
+        OS["rtos/os<br/>periodic tasks, 12-slot device/resource table, timers, micro-FS, watchdog"]
+        Drivers["rtos/drivers<br/>MPU6050+DMP, SSD1306, XPT2046, TB6612, W25Q128, FAT, ESP-AT, BLE"]
+        Kernel["rtos/kernel<br/>1000 Hz Preemptive Scheduler, Notifications, Mutex/Queue/Sem, Heap"]
+        HAL["rtos/hal & rtos/bootloader<br/>stm32f1 & esp8266 HAL, CRC Bootloaders, UART/OTA Containers"]
+    end
+
+    IoTServer <-->|"HTTP / MQTT"| Apps
+    MacRemote <-->|"Bluetooth SPP"| Apps
+    Tools -->|"Plans, Builds & Verifies"| Firmware
+    Firmware --> Apps
+    Firmware --> Boards
+    Apps --> Services
+    Apps --> OS
+    Boards --> Drivers
+    Boards --> HAL
+    Services --> OS
+    Services --> Drivers
+    OS --> Kernel
+    Drivers --> HAL
+    Kernel --> HAL
+```
+
+### Directory Layout
+
+```text
+GienahOS/
+├── rtos/                        # Pure-Rust no_std MCU RTOS kernel & foundational crates
+│   ├── bootloader/              # common, stm32 & esp8266 second-stage loaders and image verifiers
+│   ├── kernel/                  # Preemptive scheduler, context switching, sync primitives & heap
+│   ├── hal/                     # Hardware traits (core) and stm32f1 / esp8266 register HALs
+│   ├── os/                      # Runtime services (core) and board-compatibility facade
+│   ├── drivers/                 # Display, input, motor, network, sensor, serial & storage/fat drivers
+│   ├── services/                # Optional TFT UI, LED effects, HTTP, MQTT, panel-link, Shell & OTA
+│   └── sim/                     # Test-only virtual peripherals and protocol peers
+├── embedded/                    # Board support packages, product applications & firmware profiles
+│   ├── apps/                    # Independent product crates: panel, node, balance
+│   ├── firmware/                # TOML profiles and runtime task/SDK startup orchestration
+│   ├── boards/                  # esp8266/{nodemcu,onboard-wifi} & stm32/{bluepill,f103-core,yb-bst01}
+│   └── examples/telemetry/      # Optional queue & timer telemetry demo (diagnostics profile)
+├── server/                      # Companion host control backends and desktop clients
+│   ├── iot/                     # backend (Rust/Axum/MQTT/SQLite) & frontend (React/TypeScript/Vite)
+│   └── balance/macos/           # macOS SwiftUI Bluetooth remote controller for Gienah Balance
+└── tools/                       # Build orchestration, binary packaging, flashing & verification
+    ├── build/                   # TOML profile resolver, firmware builder & isolated Xtensa workspace
+    ├── image/                   # STM32 / ESP8266 bootable factory & OTA container packers
+    ├── flash/                   # Serial flashing, GNUP UART upgrade, TF transfer & board probes
+    └── verify/                  # Host unit/composition checks, QEMU regressions & balance closed-loop suites
+```
+
+| Path | Responsibility |
 | --- | --- |
-| `shell` | 注册 `iot` 命令，支持串口配置和自检 |
-| `http-server` | 构建页面并监听 80 端口，提供管理站点和配网入口 |
-| `mqtt-client` | 连接已配置的 Broker，订阅命令和发布状态 |
-| `panel-link` | 可选板间 UART 帧、会话及诊断。两个产品应用分别持有面板端和网关端 |
-| `ota` | 暂存升级镜像，需同时启用 Shell 或 MQTT 来发起升级 |
+| [`rtos/bootloader/`](rtos/bootloader/README.md) | Image checksums, boot metadata journals, slot selection, trial confirmation, and independently linked `stm32` / `esp8266` loaders |
+| [`rtos/kernel/`](rtos/kernel/src/lib.rs) | CPU context switching, ISR critical sections, preemptive scheduler, [32-bit task notifications](rtos/kernel/src/scheduler/notification.rs), queues, semaphores, priority-inheritance mutexes, and heap allocator |
+| [`rtos/hal/`](rtos/hal/core/src/lib.rs) | Platform-neutral HAL traits (`core`) plus `stm32f1` and `esp8266` clock, GPIO, bus, timer, and Flash implementations |
+| [`rtos/os/core/`](rtos/os/core/src/lib.rs) | [Phase-preserving periodic tasks](rtos/os/core/src/periodic.rs), 12-slot device table, pin/IRQ/bus resource locks, cooperative I/O timeouts, timers, event groups, micro-file volumes, and watchdog aggregation |
+| [`rtos/os/facade/`](rtos/os/facade/src/lib.rs) | Board-facing compatibility crate exposing `gienah_os::device`, `drivers`, and feature-gated `shell` / `iot` exports |
+| [`rtos/drivers/`](rtos/drivers/lib.rs) | SSD1306, XPT2046, MPU6050 (raw + DMP), TB6612FNG, W25Q128, [FAT](rtos/drivers/storage/fat/Cargo.toml), UART AT Wi-Fi, BLE, and multi-link ESP-AT network drivers |
+| [`rtos/services/`](rtos/services/lib.rs) | Feature-gated [TFT display](rtos/services/interaction/tft-display/mod.rs), LED effects, [HTTP server](rtos/services/net/http-server/runtime.rs), [MQTT client](rtos/services/net/mqtt-client/runtime.rs), [paired UART link](rtos/services/net/panel-link/mod.rs), Wi-Fi scan, Shell, and OTA |
+| [`embedded/apps/`](embedded/apps/) | Self-contained `no_std` product crates: [`panel`](embedded/apps/panel/src/lib.rs), [`node`](embedded/apps/node/src/lib.rs), and [`balance`](embedded/apps/balance/src/lib.rs) |
+| [`embedded/firmware/`](embedded/firmware/) & [`boards/`](embedded/boards/) | Profile definitions, startup orchestration, pin reservations, reset vectors, hardware watchdogs, and [boot confirmation](embedded/boards/boot_check.rs) |
+| [`server/`](server/iot/backend/README.md) & [`tools/`](tools/build/firmware.py) | Paired IoT backend/frontend, macOS balance remote, profile compiler, binary image packers, flash utilities, and automated verification harnesses |
 
-例如 `mqtt-only` 和 `full` 都运行同一应用。前者仅选择 `shell`、`mqtt-client`，构建时跳过 Web 资源生成。用 `make plan PROFILE=mqtt-only` 查看最终的 `app` 和 `services`。
+## Documentation & Protocols
 
-旧版仅含 `[services]` 的配置仍可通过 `web`、`mqtt` 或 `ota` 选中 Gienah Node。新配置应显式写出 `[app]` 并使用表中的服务名。旧板级 Cargo 开关 `web`、`mqtt`、`ota` 保留。原有 Flash 配置记录布局保持不变。
+Detailed subsystem specifications and hardware manuals live alongside their modules:
 
-[配置解析器](tools/build/firmware_profile.py) 在调用 Cargo 前检查板卡、服务依赖、引脚冲突、任务槽和堆预算。任务槽上限为 4～32，软件定时器上限为 1～32，tick 固定 1000 Hz。堆对齐到 16 字节，估算时为动态任务栈预留分配开销和至少八分之一空闲容量。最终镜像还要通过链接脚本的 Flash 与 RAM 容量检查。HSPI 和外接 ESP-AT 共用 GPIO12、GPIO14，不能同时启用。
+- **RTOS Programming & Diagnostics**: [GienahOS RTOS Guide](rtos/os/README.md) — IPC selection matrix, ISR handoff patterns, periodic phase/skip math, and shell latency troubleshooting.
+- **Bootloaders & Flash Memory Maps**: [MCU Bootloaders & Serial Upgrade](rtos/bootloader/README.md) and [Xtensa QEMU Loader](rtos/bootloader/esp8266/README.md).
+- **STM32F103ZET6 & Puzhong F103-Z400**: [Core Board & Gienah Panel Hardware Guide](embedded/boards/stm32/f103-core/README.md) — pinouts, NOR/EEPROM/TF storage maps, MPU6050 calibration, and hardware test results.
+- **STM32 + ESP8266 Paired Architecture**: [Dual-Board Wiring, Tooling & Acceptance](embedded/boards/stm32/f103-core/docs/esp8266-wifi.md).
+- **Self-Balancing Robot**: [Gienah Balance Hardware & Control Loop Guide](embedded/firmware/balance/README.md) and [Bluetooth SPP Wire Protocol](embedded/firmware/balance/PROTOCOL.md).
+- **Embedded & Cloud Web Consoles**: [Gienah Node Embedded Web Assets](embedded/apps/node/assets/README.md) and [Gienah IoT Server REST/MQTT/SQLite Manual](server/iot/backend/README.md).
 
-## 构建与烧录
+## Testing & Verification
 
-```sh
+```bash
+make test              # Host Rust unit tests, feature matrix, JS assets, C-bridge ASan/UBSan & Python unit/composition checks
+make test-runtime      # Build profiles and run automated Cortex-M3 & Xtensa QEMU runtime assertions
+make test-bootloader   # Dual-architecture bootloader trial, rollback, corruption & byte-interrupted journal tests
+make test-qemu         # Combined test-runtime + test-bootloader
+make test-images       # Hardware binary container verification + simulated chunked TCP OTA stream checks (no flashing)
+make test-panel-link   # Paired UART framing, fragmentation, bad CRC, packet drop, one-way disconnect & reboot tests
+make test-paired       # Full STM32 + ESP8266 + TCP/MQTT + HTTP + SQLite + TFT framebuffer verification
+make test-paired-ui    # Same paired stack + headless Chromium Playwright UI acceptance (requires uv & Chrome)
+make server-iot-test   # IoT backend loopback MQTT/HTTP/SQLite/auth/rollup integration suite
+make server-balance-test # macOS SwiftUI balance controller & protocol unit tests (macOS only)
+make check             # Full pre-release regression gate (test + test-qemu + test-images)
+make test-stress       # Extended soak: 100x rt-test per MCU, 100x NOR remount cycles & >=90s virtual IoT load
+```
+
+**Simulation vs. Physical Hardware Coverage**:
+
+- QEMU executes real compiled ARM (`lm3s6965evb / cortex-m3`) and Xtensa (`lx60-nommu / lx106`) instructions, timer interrupts, priority preemption, context switching, and stack high-water audits against `manifest.json`.
+- Virtual peripherals, AT peers, Broker endpoints, and Flash windows are deterministic test doubles (`target/firmware/stress/`, `target/paired-qemu/`, `target/bootloader-test/`).
+- Real 2.4 GHz RF behavior, UART electrical timing, brown-out Flash writes, physical sensor noise, motor H-bridge logic levels, and TFT optical appearance must still be signed off on physical hardware.
+
+## Build, Packaging & Flashing
+
+### Build Firmware Artifacts
+
+```bash
 make firmware BOARD=esp8266-nodemcu PROFILE=full
 make firmware BOARD=esp8266-onboard-wifi PROFILE=headless
 make firmware BOARD=stm32-bluepill PROFILE=core
-make test-profile PROFILE=balance  # QEMU 运行 0327 控制回放与闭环模型
-make firmware PROFILE=balance      # 本地亚博 0327 资料提供 MPU6050 DMP 程序
 make firmware BOARD=stm32f103-core PROFILE=diagnostics
 make firmware BOARD=stm32f103-core PROFILE=panel
+make firmware PROFILE=balance
 ```
 
-产物位于 `target/firmware/<板卡>/<配置>/<hardware 或 qemu>/<引导方式>/`。每个目录有 `manifest.json`，记录应用、服务、驱动、任务栈、内核容量、ELF 段尺寸、文件长度和 SHA-256。动态任务栈已计入内核堆，不要重复加到静态 RAM 上。用于烧录的硬件产物是 `hardware` 下的 `factory.bin`，启用 eboot OTA 后另有 `update.bin`。**禁止把 QEMU 镜像烧入实板。**
+Outputs are written to `target/firmware/<board>/<profile>/<hardware|qemu>/<boot>/`:
 
-### STM32F103 核心板
+- `manifest.json`: Records selected app, services, drivers, task stacks, kernel capacities, ELF section sizes, byte lengths, and SHA-256 digests (note: dynamic task stacks are allocated from the kernel heap—do not double-count them on top of static RAM).
+- `factory.bin` / `factory.hex`: Complete initial programming image under `hardware/`.
+- `update.bin`: Compact upgrade container generated for `eboot` OTA or `stm32-loader` serial upgrades.
 
-普中 F103-Z400 四键板选 `PROFILE=panel`，V1.3 核心板首次上板选 `BOARD=stm32f103-core PROFILE=diagnostics`。把对应的 `target/firmware/stm32f103-core/<配置>/hardware/direct/factory.hex` 写入并校验。HEX 自带地址，使用同目录的 `factory.bin` 时起始地址为 `0x08000000`。旧的 `make build-stm32` 和 `make qemu-stm32` 固定选择 BluePill。
+> [!WARNING]
+> **Never flash an image from a `qemu/` directory onto a physical board.** QEMU builds link simulation memory maps and virtual peripheral hooks. Always flash artifacts from `target/firmware/<board>/<profile>/hardware/...`.
 
-四键板上 **KEY0** 正向循环慢闪、快闪、双闪、常亮，**KEY1** 反向切换。**KEY2** 开关 SOS，灯和蜂鸣器同步发出三短、三长、三短。**KEY_UP** 关灯静音，再按恢复上次普通灯效。用 `stats` 同时查看模式、按键次数、声光切换次数和动画帧数。
+### Flashing STM32 Boards
 
-[面板存储](embedded/boards/stm32/f103-core/README.md#面板存储)将小文件和循环日志放在 SPI NOR 上，主题、点阵和闹钟用 `io config save` 保存到 24C02。实板可用 `tf info` 检查 FAT16/32 卡。需要串口更新时选 [panel-boot](embedded/boards/stm32/f103-core/README.md#panel-引导和串口升级)。
+- **Initial Programming (`panel`, `diagnostics`, `core`, `panel-boot`)**: Write `factory.hex` (self-addressed) or `factory.bin` at base address `0x08000000` via SWD/ISP and verify readback.
+- **In-Field Serial Upgrade (`panel-boot` / `panel-paired` with `stm32-loader`)**: Close any active serial monitor, start the host updater, and press RESET on the board to catch the 1.5-second `115200 8N1` `GNUP` bootloader window on `USART1`:
 
-接上兼容的 3.5 寸 TFT，`panel` 在 72 MHz 下先显示启动检查结果，接着播放 3 秒欧泊流光与星尘动画。状态页显示 DS0、DS1、蜂鸣器、四个按键和次数、三轴加速度、三轴角速度、MPU6050 与 MCU 各自的芯片温度、光照、日期时间、内存、Flash 和看门狗状态。光线暗时自动进入深色模式，亮时切回浅色。
+```bash
+uv run tools/flash/stm32_serial_update.py \
+    target/firmware/stm32f103-core/panel-boot/hardware/stm32-loader/update.bin \
+    --port /dev/cu.usbserial-XXXX
+```
 
-底部切换「监测」「外设控制」「时间」。[按板上丝印接好 9 根信号线](embedded/boards/stm32/f103-core/README.md#点阵与八路灯接线)后，点阵和八路 LED 会同步显示灯效；不接线也能在屏幕预览。点「校时」可直接设置日期和时间。电位器与独立电容按键共用 PA1，换用电容键前须先按[跳帽说明](embedded/boards/stm32/f103-core/README.md#电位器触摸键与红外)切换 J8。
+### Flashing ESP8266 Boards
 
-上电后将板子静放约 3 秒，陀螺仪会自动校零。加速度和角速度各轴独立做卡尔曼滤波。首次使用可通过 `sensors six` 完成[六面校准](embedded/boards/stm32/f103-core/README.md#mpu6050-校准)，检查结果后执行 `sensors save` 保存到本板的 24C02。
+Flashing overwrites the target ESP8266 boot and application sectors. Confirm 4 MiB Flash size and serial port first:
 
-通过板载 **USB_TTL** 以 **115200、8N1** 打开串口。`sensors` 查看读数，`sensors dark` 和 `sensors light` 手动切换，`sensors auto` 恢复自动。`board lcd logo` 可常驻播放原动画，`board lcd monitor` 返回状态页。无屏时仍可使用按键和串口。接线与实测见[上板指南](embedded/boards/stm32/f103-core/README.md)。
-
-### ESP8266
-
-以下烧录命令会覆盖所选 ESP8266 的应用和引导区。先核对 4 MiB Flash、板卡、串口及分区占用，按实际设备替换端口。
-
-```sh
+```bash
 make probe-esp8266
 make flash BOARD=esp8266-onboard-wifi PROFILE=full PORT=/dev/cu.usbserial-XXXX
 make monitor-esp8266 PORT=/dev/cu.usbserial-XXXX
 ```
 
-ESP8266 的配置构建在缓存目录创建独立的 [Xtensa Cargo 工作区](tools/build/xtensa_release.py)，保留板级 v3 锁文件和发布参数，并统一固件里的源码路径。比较可烧录镜像时请固定源文件、编译器和 SDK 版本，比较 `factory.bin` 的哈希。调试 ELF 包含调试记录，单独校验。
+Profile builds compile inside an isolated Xtensa Cargo workspace ([`tools/build/xtensa_release.py`](tools/build/xtensa_release.py)) that preserves the v3 lockfile, normalizes embedded source paths for reproducible `factory.bin` hashes, and **never reads `.env`**. Legacy targets (`make image-esp8266-wifi`, `make flash-esp8266-wifi`) embed local `.env` Wi-Fi credentials and must never be distributed.
 
-上面的配置构建不读取 `.env`，也不注入本机网络凭据。旧入口 `make image-esp8266` 和 `make qemu-esp8266` 仍可用。旧的 `make image-esp8266-wifi` 和对应的旧烧录目标会读本地环境与 `.env` 并将默认网络设置编进镜像，请勿分发这类镜像。
+## Compatibility & Operational Boundaries
 
-## 启动、配网与更新边界
+| Board Target | Runtime Model | Physical Bootloader / Upgrade | QEMU Target | Status |
+| --- | --- | --- | --- | --- |
+| `esp8266-nodemcu` | Preemptive RTOS (`no_std`) | ROM → `eboot` (`GNBE` 960 KiB OTA) or Direct | `lx60-nommu` (`lx106`) | Stable |
+| `esp8266-onboard-wifi` | NONOS SDK hosted callbacks | ROM → `eboot` (`GNSE` 960 KiB OTA) | Host C-bridge tests (`node-gateway` uses LX106 QEMU peer) | Stable |
+| `stm32-bluepill` (`F103C8`) | Preemptive RTOS (`no_std`) | 12 KiB loader + 50 KiB single slot + 2×1 KiB journal | `lm3s6965evb` (`cortex-m3`) | Stable |
+| `stm32f103-core` (`F103ZET6`) | Preemptive RTOS (`no_std`) | Direct or 16 KiB loader + 492 KiB single slot + 2×2 KiB journal (`GNUP` UART) | `lm3s6965evb` / `stm32vldiscovery` models | Hardware Verified |
+| `stm32-yb-bst01` (`F103C8`) | Preemptive RTOS (`no_std`) | Direct boot (`0x08000000`) | `lm3s6965evb` closed-loop model | Hardware Verified |
 
-- ESP8266 复位后首先运行片上 ROM。带 eboot 的裸机镜像把应用头放在 `0x1000`，保留 XIP 映射。裸机与 SDK 的升级包分别有 `GNBE`、`GNSE` 标识，验证平台、长度、地址范围、现有引导扇区与 CRC。直启镜像禁用 eboot OTA。
-- 硬件 ESP8266 的 OTA 暂存区为 `0x100000..0x1effff`，容量 960 KiB。下载进行长度、写入回读和可选 MD5 检查。状态 `REBOOT_PENDING` 表示等待引导程序处理。eboot 原地复制可能因断电损坏应用，当前硬件路径没有双槽自动回滚。
-- 启用二级引导时，STM32F103C8 的引导器、单应用槽和两页元数据分别占 12、50、2 KiB，STM32F103ZET6 则为 16、492、4 KiB。应用槽均含 32 字节校验尾部。双槽只在 QEMU 中测试。详见 [引导与分区](rtos/bootloader/README.md) 和 [Xtensa QEMU 加载器](rtos/bootloader/esp8266/README.md)。
-- 带 Web 的设备在无网络配置时开放 `ESP8266-IoT-Setup`，连接后访问串口报告的 AP 地址（默认 `http://192.168.4.1/login`）。[初始设置](embedded/apps/node/src/config.rs) 面向隔离测试网络，首次登录需改管理员密码。配网页面会先保存配置，响应结束后再发起连接。申请失败或 20 秒未获地址时恢复配置热点。仅 MQTT 的配置用 Shell 设置 Wi-Fi 和 Broker。
-- 管理页面走 HTTP，MQTT 使用普通 TCP，设备出厂设置及主题前缀是示例值。CRC、MD5 和清单哈希仅检查数据完整性。当前未实现固件签名、安全启动、TLS 或每台设备独立的出厂身份，部署到非受信网络前还需要补齐这些保护。
+Key architectural boundaries to keep in mind:
 
-## 运行时接口
+- **Single-Slot Hardware Upgrades**: Physical ESP8266 `eboot` OTA (`0x100000..0x1effff`, 960 KiB staging) overwrites the active application in place; power loss during `eboot` copy has no second application slot to fall back to. Physical STM32 loaders also use single-slot layouts (`dual-slot` A/B rollback is simulation-only; interrupted STM32 `GNUP` serial upgrades remain safely in bootloader UART recovery until re-sent).
+- **Micro-File Volumes vs. POSIX**: Built-in `os/core/fs` Flash volumes target compact device state using two alternating 4 KiB NOR sectors (16 files × 232 B on `stm32f103-core`; 4 files × 96 B elsewhere; flat ASCII names ≤ 16 B, max 4 open handles). They are not general-purpose POSIX directory trees.
+- **Wi-Fi Provisioning Fallback**: Unconfigured web-enabled ESP8266 nodes broadcast `ESP8266-IoT-Setup` (`http://192.168.4.1/login`). Credentials are saved before attempting STA connection; if association or DHCP fails within 20 seconds, the setup AP automatically re-opens.
 
-[RTOS 使用指南](rtos/os/README.md) 介绍任务间通信的选择、周期与超时的计算方式，以及如何定位任务延迟和看门狗超时。
+## Security
 
-| 命令或 API | 用途 |
-| --- | --- |
-| `ps`、`free`、`sys`、`uptime` | 基础与继承优先级、栈水位、最大空闲块、分配失败、任务回收、定时器、空闲等待、看门狗状态 |
-| `sys periodic` | 各周期任务完成次数、跳过的周期数、最大启动延迟和最大单次耗时 |
-| `sys timers` | 软件定时器注册数、活跃数、回调次数、合并的周期数和最大延迟 |
-| `sys watchdog` | 心跳来源、距上次心跳的时间、各自的超时阈值和首次超时记录 |
-| `dev`、`dev scan`、`dev detach disp0` | 设备实例、在线状态、探测和卸载。过期句柄不能访问新设备 |
-| `gpio mode`、`gpio set`、`pwm set`、`pwm off`、`adc`、`i2c scan` | 按板级引脚和总线保留关系访问外设 |
-| `board keys`、`board led1 on`、`board lcd`、`board eeprom 0`、`board sram` | ZET6 的按键、LED、TFT、EEPROM 和外部 SRAM 检查。`panel` 用 `board sram check` 检查独立分配的缓冲区 |
-| `panel status`、`panel next`、`panel prev`、`panel sos`、`panel off` | Z400 的模式、灯光和蜂鸣器控制。`panel sos` 会循环发声，使用 `panel off` 关灯静音 |
-| `io`、`io help`、`io page lights`、`io mode chase`、`io bar level` | Z400 状态、触控、灯效、电位器和红外控制 |
-| `rtc`、`rtc set 2026-12-26 18:30:00`、`rtc alarm 07:30`、`rtc alarm off` | 查询或设置本地时间，启用或关闭每日闹钟 |
-| `sensors raw`、`sensors cal`、`sensors zero`、`sensors six`、`sensors cancel`、`sensors save` | Z400 同帧数据对比、校准状态、静止校零、六面采集、取消采集、保存标定值 |
-| `disp text 1 Hello`、`wifi status`、`ble status` | 使用已挂载的显示和无线外设 |
-| `parts`、`fs info`、`fs write /state hello`、`fs cat /state`、`fs ls`、`fs rm /state` | 查看分区与可选小文件卷。还支持 `sync`、`mount`、`unmount` |
-| `iot status`、`iot wifi <ssid> <password>`、`iot mqtt <IPv4> [port]`、`iot scan`、`iot selftest` | 配置与诊断 IoT 服务。Shell 会遮蔽密码回显，串口链路仍传输明文 |
-| `boot`、`boot trial`、`boot reboot` | 查看加载器状态。试启动及重启命令仅在相应 QEMU 镜像中提供 |
-| `plug oled off`、`plug oled on`、`sim-iot web-flow`、`sim-iot mqtt-ops` | 在 `lab` 中驱动虚拟设备、HTTP 和 MQTT 测试 |
+Do **not** disclose security vulnerabilities in public GitHub Issues. Review our trust model, deployment boundaries, and private disclosure process in [SECURITY.md](SECURITY.md).
 
-[设备表](rtos/os/core/src/device/mod.rs) 在 MCU 上提供 12 个槽。每个设备有独立锁，[资源表](rtos/os/core/src/resource.rs) 管理引脚、IRQ、定时器、设备与 I²C 地址的共享或独占使用。[I/O 请求](rtos/os/core/src/io.rs) 的超时用于等待设备锁，驱动自行负责传输超时，取消是协作式的。重置本机网络设置无法保证擦除外接模块自己的非易失存储。
+## Troubleshooting
 
-[文件卷](rtos/os/core/src/fs/mod.rs) 适用于小块设备状态。ZET6 的 Flash 文件卷支持 16 个文件，每个最多 232 字节。其余配置保留 4 个文件、每个 96 字节。均为单层目录，文件名最多 16 个 ASCII 字节，同时最多 4 个打开句柄。RAM 卷卸载后丢弃数据。Flash 卷在两个独立扇区间交替提交，遇到未知格式会拒绝覆盖。ZET6 的 `files`、`panel` 和 `panel-boot` 使用 W25Q128/GD25Q128 末尾的 `0xffe000` 和 `0xfff000`。原生 ESP8266 使用 `0x1f0000` 和 `0x1f1000`，配置使用另外两个扇区 `0x3f9000` 和 `0x3fa000`，末尾 `0x3fb000..0x3fffff` 留给射频校准及 SDK。小文件卷不提供 POSIX 文件系统、通用目录树或大文件存储。
+### 1. ESP8266 Build Cannot Find `xtensa-lx106-elf-gcc` or `eboot.elf`
 
-## 双板联调
+Ensure the Rust `esp` toolchain (`~/export-esp.sh` or `rustup` `+esp`) is installed and that the Arduino ESP8266 `3.x` board package exists under `~/Library/Arduino15/packages/esp8266` (macOS) or `~/.arduino15/packages/esp8266` (Linux).
 
-先按 [双板接线、工具与验收](embedded/boards/stm32/f103-core/docs/esp8266-wifi.md) 准备两种 QEMU、Rust、Node.js 和 Python。交互预览及浏览器验收需要先在 `server/iot/frontend` 执行 `npm ci`。以下命令均不访问实板。
+### 2. `make plan` Fails with Pin Conflict or Heap Budget Error
 
-```sh
-make test-panel-link        # 两个协议测试镜像，分片、坏帧、丢包、单向断线及重启
-make test-paired            # 两个产品镜像、虚拟 UART、真实 TCP/MQTT、HTTP、SQLite 和 TFT 像素
-make test-paired-ui         # 加上两套页面的实际浏览器验收，需要 uv 和本机 Chrome
-python3 -B tools/verify/qemu/test_paired_system.py --outage-seconds 83  # 按面板时钟断网，检查补传和丢包重试
-make qemu-paired            # 临时双机和 Server，打印回环 URL 及临时账号，Ctrl+C 退出
-make firmware PROFILE=panel-paired
-make firmware PROFILE=node-gateway
-```
+`firmware_profile.py` blocks unsafe combinations before compilation—for example, enabling both `HSPI` and external `ESP-AT` (which share `GPIO12`/`GPIO14`), or setting `kernel.heap_bytes` below the calculated `heap_min_bytes`. Increase `heap_bytes` (16-byte multiple) or disable conflicting drivers/services, then re-run `make plan PROFILE=<your-profile>`.
 
-`target/paired-qemu/` 保存 `results.json`、`wire.jsonl`、TFT 抓屏和可选浏览器截图。两套独立硬件镜像分别位于 `target/firmware/stm32f103-core/panel-paired/hardware/stm32-loader/` 与 `target/firmware/esp8266-onboard-wifi/node-gateway/hardware/eboot/`。QEMU 使用有线网络和仿真外设。真实射频、电气连接和显示效果须单独上板验证。
+### 3. Periodic Tasks Report `skipped > 0` or Watchdog Resets Occur
 
-## 回归与验收
+Open the serial shell and run `ps`, `free`, `sys periodic`, `sys timers`, and `sys watchdog`:
 
-```sh
-make test             # Rust、配置与镜像工具、Web 页面、C 桥接
-make test-runtime     # 逐配置构建，启动 QEMU，驱动串口及虚拟客户端
-make test-bootloader  # 两架构独立引导器及故障注入
-make test-qemu        # 运行时和引导器
-make test-images      # 硬件镜像校验与两种完整升级包的模拟分片下载，无烧录
-make check            # 上述主机、QEMU 和硬件构建回归
-make test-stress      # 另跑持续负载、反复创建和回收、文件重挂载
-```
+- Compare each watchdog client's `age_ticks` against `budget_ticks` (the first expired client latches until hardware reset).
+- Check `max_start_delay_ticks` (preemption delay by higher-priority tasks or long critical sections) vs. `max_elapsed_ticks` in `sys periodic`. See [GienahOS RTOS Guide](rtos/os/README.md) for tuning guidance.
 
-原生 QEMU 执行编译出的 CPU 指令、时钟中断、抢占与上下文切换。Xtensa 使用 `lx60-nommu / lx106`，ARM 使用 `lm3s6965evb / cortex-m3`。在 `core` 的串口运行 `rt-test`，可检查忙循环抢占、多锁优先级继承、多任务事件唤醒、定时器中断定向通知、等待超时和退出后的堆回收。LX106 还会模拟连续 6 个节拍无法响应定时中断，检查恢复后系统时钟是否追上。测试会将 `ps` 的实际任务与栈容量逐项对照构建清单。
+### 4. STM32 `panel-boot` Serial Upgrade Interrupted Mid-Transfer
 
-`make test-profile PROFILE=panel` 在 QEMU 中注入四个按钮的电平，检查消抖、SOS 联动、显示任务、GPIO 占用保护、光照迟滞、六轴采样和传感器重连，也覆盖触屏校准、时钟跨日、PA1 模式互斥、NEC 按键映射与灯效控制。仿真不能判断实物按键接线、蜂鸣器音量和屏幕实际颜色。
+If power or USB disconnects after Flash page erasure starts, the application trailer remains invalidated and `stm32-loader` stays indefinitely in `GNUP` serial recovery mode (`115200 8N1` on `USART1`). Simply re-run `stm32_serial_update.py` and press RESET. External NOR files and 24C02 EEPROM calibration data are untouched.
 
-`web-only` 在 QEMU 中还会跨过 5 秒按键阈值，检查 LED 翻转与短按不会清空配网，长按仅清除一次并在松开后请求重启。命令 `button down`、`button up` 只在仿真中注入 FLASH 键电平。
+### 5. Balance Robot Stays Locked When Powered via Micro-USB
 
-`make test-stress` 在原生 ESP8266、BluePill 和 ZET6 上各执行 100 次仿真 `rt-test`，在原生 ESP8266 和 ZET6 上各做 100 轮 Flash 卷写入与重挂载，并运行至少 90 秒虚拟时间的 IoT 联合负载。压力测试与日常回归分开，日志和汇总位于 `target/firmware/stress/`。可在已有镜像上运行 `python3 tools/verify/qemu/test_qemu_stress.py --reuse lab`。
+This is an intentional safety interlock: `stm32-yb-bst01` only auto-engages closed-loop motor output on cold boot when `VM` measures within the 3S battery window (`10.2–13.35 V`). On USB-only power (`VM ≈ 3.3–3.5 V`), PWM stays locked at `0.0%` so you can safely verify wheel encoder polarity on the bench.
 
-**ZET6 实板验收**涵盖 72 MHz 启动、USART1、PA1–PA7 采样、PA2 PWM、1 MiB 外部 SRAM 读写与恢复、面板 Flash 文件、EEPROM 偏好、串口升级中断恢复、独立看门狗复位和 480×320 TFT 显存回读。[实测条件与结果](embedded/boards/stm32/f103-core/README.md#实板验证)区分了常规固件、临时测试程序和仿真覆盖的项目。
+## Roadmap
 
-虚拟外设、AT 对端、无线信号、Broker、下载源和 Flash 窗口是测试替身。双槽引导日志保留在仿真复位可保持的内存中。ARM 使用仿真看门狗复位，LX106 失败场景由 QMP 外部复位触发。外接 ESP-AT 使用轮询式软件串口，没有硬件接收 FIFO。突发接收超过缓冲区会返回错误。ESP8266 的射频、串口时序、掉电写入、看门狗及 OTA 复制重启仍需针对实物验证。每个 QEMU 配置保留 `qemu.log`，引导日志位于 `target/bootloader-test/`、`target/esp-bootloader-test/`。[OTA 测试](rtos/services/tests/ota_stream.rs) 还会将构建出的两种完整更新包经模拟 TCP 分片写入模拟 NOR，逐字节核对内容，检查截断、停滞、摘要不符和回读错误。硬件构建汇总在 `target/firmware/verified-hardware.json`。
+- [x] Preemptive 1000 Hz `no_std` kernel for ARM Cortex-M3 and Xtensa LX106
+- [x] Declarative TOML firmware profile planner with pin, slot, and heap budget verification
+- [x] Single/dual-slot CRC bootloaders, `GNUP` UART recovery, and `GNBE`/`GNSE` OTA containers
+- [x] Vertical firmware apps (`Gienah Panel`, `Gienah Node`, `Gienah Balance`) + paired `STM32 + ESP8266` offline backfill
+- [x] Full-stack QEMU runtime, bootloader fault-injection, stress, and browser-driven paired regression suites
+- [ ] Asymmetric cryptographic firmware signing (Ed25519/ECDSA) and anti-rollback counters in `rtos/bootloader`
+- [ ] Authenticated/TLS transport options for MQTT device sessions and IoT Server deployment
+- [ ] Physical dual-slot A/B rollback backed by external SPI NOR Flash on `stm32f103-core`
+- [ ] Additional Cortex-M4F / RISC-V MCU HAL ports
+
+## Contributing
+
+Issues and Pull Requests are welcome! Before submitting changes, please read [CONTRIBUTING.md](CONTRIBUTING.md) for layering rules, MSRV (`1.80.0`) guidelines, Conventional Commit scopes, and required `make test` / `make test-qemu` verification steps.
+
+## Maintainers
+
+- [@AllenDEricDAlexander](https://github.com/AllenDEricDAlexander) — System architecture, RTOS kernel, embedded firmware, and verification tooling
+
+## License
+
+This project is licensed under the [MIT License](LICENSE) (`SPDX-License-Identifier: MIT`).

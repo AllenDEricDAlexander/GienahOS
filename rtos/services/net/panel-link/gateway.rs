@@ -1,10 +1,11 @@
 //! Nonblocking gateway peer. Applications own command IDs and publication.
 //! This endpoint owns the UART sequence, session and diagnostic negotiation.
 use super::transport::Port;
-use super::{history::Reader, HistoryStats, HISTORY, HISTORY_READ, HISTORY_REPLY};
 use super::{
-    Counters, Event, Frame, GatewayStatus, PanelCounters, PanelEvent, PanelIo, Role, Sample,
-    Session, Status, Traffic, GATEWAY_STATUS, LINK_STATS, SET_BRIGHTNESS,
+    history::Reader, Counters, Event, Frame, GatewayStatus, GatewayVision, HistoryStats,
+    PanelCounters, PanelEvent, PanelIo, Role, Sample, Session, Status, Traffic, VisionAck,
+    VisionMeta, GATEWAY_STATUS, HISTORY, HISTORY_READ, HISTORY_REPLY, LINK_STATS, SET_BRIGHTNESS,
+    VISION, VISION_ACK, VISION_CMD, VISION_META, VISION_ROW,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +42,7 @@ pub struct GatewayEndpoint {
     panel: Option<(u32, PanelCounters)>,
     panel_cursor: (u32, u32),
     next_status_seq: u16,
+    next_vision_seq: u16,
     status_at: Option<u32>,
     status_flags: (bool, bool),
     awaiting_stats: bool,
@@ -59,6 +61,7 @@ impl GatewayEndpoint {
             panel: None,
             panel_cursor: (0, 0),
             next_status_seq: 0,
+            next_vision_seq: 0,
             status_at: None,
             status_flags: (false, false),
             awaiting_stats: false,
@@ -250,8 +253,33 @@ impl GatewayEndpoint {
         now: u32,
         io: &mut impl PanelIo,
         network: GatewayStatus,
+        emit: impl FnMut(GatewayEvent),
+    ) {
+        self.poll_inner(now, io, network, None, emit);
+    }
+
+    pub fn poll_with_vision(
+        &mut self,
+        now: u32,
+        io: &mut impl PanelIo,
+        network: GatewayStatus,
+        vision: &mut GatewayVision,
+        emit: impl FnMut(GatewayEvent),
+    ) {
+        self.poll_inner(now, io, network, Some(vision), emit);
+    }
+
+    #[inline(never)]
+    fn poll_inner(
+        &mut self,
+        now: u32,
+        io: &mut impl PanelIo,
+        network: GatewayStatus,
+        mut vision: Option<&mut GatewayVision>,
         mut emit: impl FnMut(GatewayEvent),
     ) {
+        self.session.offered =
+            super::DIAGNOSTICS | HISTORY | if vision.is_some() { VISION } else { 0 };
         // Reject stale traffic at the deadline, then drain buffered replies
         // before replacing the outstanding PING or retrying the same SET.
         let action = self.session.expire(now);
@@ -274,6 +302,39 @@ impl GatewayEndpoint {
                 }
                 continue;
             }
+            if matches!(f.kind, VISION_META | VISION_ROW | VISION_ACK)
+                && self.session.capabilities & VISION != 0
+            {
+                let Some(data) = self.session.extra(now, &f) else {
+                    continue;
+                };
+                if let Some(v) = vision.as_deref_mut() {
+                    v.sync_session(self.session.peer(), self.session.epoch());
+                    match f.kind {
+                        VISION_META => {
+                            if let Some(meta) = VisionMeta::decode(data) {
+                                v.on_meta(now, meta);
+                            } else {
+                                self.session.counters.invalid += 1;
+                            }
+                        }
+                        VISION_ROW => {
+                            if !v.on_raw_row(now, data) {
+                                self.session.counters.invalid += 1;
+                            }
+                        }
+                        VISION_ACK => {
+                            if let Some(ack) = VisionAck::decode(data) {
+                                v.on_ack(now, ack);
+                            } else {
+                                self.session.counters.invalid += 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                continue;
+            }
             let prior = (self.session.peer(), self.session.epoch());
             let event = self.session.receive(now, &f);
             if prior != (self.session.peer(), self.session.epoch()) {
@@ -292,6 +353,13 @@ impl GatewayEndpoint {
             }
             self.process(io, event, false, &mut emit);
         }
+        if let Some(v) = vision.as_deref_mut() {
+            if self.session.online(now) {
+                v.sync_session(self.session.peer(), self.session.epoch());
+            } else {
+                v.sync_session(0, 0);
+            }
+        }
         if self.session.capabilities & HISTORY != 0 {
             if let Some(sample) = &self.session.sample {
                 self.history
@@ -304,6 +372,16 @@ impl GatewayEndpoint {
         let action = self.session.transmit(now);
         self.process(io, action, true, &mut emit);
         self.publish_status(now, io, network);
+        if self.session.online(now) && self.session.capabilities & VISION != 0 {
+            if let Some(cmd) = vision.and_then(|v| v.take_outbound_command()) {
+                self.next_vision_seq = self.next_vision_seq.wrapping_add(1).max(1);
+                let tx = self
+                    .session
+                    .send(VISION_CMD, self.next_vision_seq, &cmd.encode());
+                self.process(io, tx, false, &mut emit);
+                return;
+            }
+        }
         if network.wifi
             && network.mqtt
             && self.session.diagnostics(now)

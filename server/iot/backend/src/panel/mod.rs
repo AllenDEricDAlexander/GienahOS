@@ -3,9 +3,14 @@
 mod minute;
 pub mod models;
 mod store;
+pub mod vision;
 
 use self::models::*;
 use self::store::{Store, Timed};
+use self::vision::{
+    empty_view as empty_vision_view, DeviceVisionState, VisionCommandReply, VisionInbound,
+    VisionView,
+};
 use crate::services::{ApiError, CommandPublisher};
 use bytes::Bytes;
 use chrono::{DateTime, TimeDelta, Utc};
@@ -38,6 +43,7 @@ struct Core {
     store: Store,
     connections: HashMap<String, Connection>,
     in_flight: HashMap<String, (String, Instant)>,
+    vision: HashMap<String, DeviceVisionState>,
     last_prune: Instant,
 }
 
@@ -70,6 +76,8 @@ pub enum PanelTopic {
     History,
     Metrics,
     Events,
+    Vision,
+    VisionAck,
     Ack,
 }
 
@@ -86,14 +94,16 @@ pub fn panel_topic<'a>(topic: &'a str, payload: &[u8]) -> Option<(&'a str, Panel
     let kind = match suffix {
         "panel/telemetry" => PanelTopic::Telemetry,
         "panel/history" => PanelTopic::History,
+        "panel/vision" => PanelTopic::Vision,
         "link/metrics" => PanelTopic::Metrics,
         "link/events" => PanelTopic::Events,
         "ack" => {
             let v: Value = serde_json::from_slice(payload).ok()?;
-            if v.get("type").and_then(Value::as_str) != Some("PANEL_BRIGHTNESS") {
-                return None;
+            match v.get("type").and_then(Value::as_str) {
+                Some("PANEL_BRIGHTNESS") => PanelTopic::Ack,
+                Some("PANEL_VISION") => PanelTopic::VisionAck,
+                _ => return None,
             }
-            PanelTopic::Ack
         }
         _ => return None,
     };
@@ -186,6 +196,8 @@ enum Inbound {
     History(Replay),
     Metrics(LinkMetrics),
     Event(LinkEvent),
+    Vision(VisionInbound),
+    VisionAck(PanelAck),
     Ack(PanelAck),
 }
 
@@ -199,6 +211,8 @@ impl Inbound {
             PanelTopic::History => serde_json::from_slice(payload).ok().map(Self::History),
             PanelTopic::Metrics => serde_json::from_slice(payload).ok().map(Self::Metrics),
             PanelTopic::Events => serde_json::from_slice(payload).ok().map(Self::Event),
+            PanelTopic::Vision => serde_json::from_slice(payload).ok().map(Self::Vision),
+            PanelTopic::VisionAck => serde_json::from_slice(payload).ok().map(Self::VisionAck),
             PanelTopic::Ack => serde_json::from_slice(payload).ok().map(Self::Ack),
         }
     }
@@ -209,6 +223,8 @@ impl Inbound {
             Self::History(t) => (&t.device_id, t.identity),
             Self::Metrics(t) => (&t.device_id, t.identity),
             Self::Event(t) => (&t.device_id, t.identity),
+            Self::Vision(t) => (&t.device_id, t.identity),
+            Self::VisionAck(t) => (&t.device_id, t.identity),
             Self::Ack(t) => (&t.device_id, t.identity),
         }
     }
@@ -227,6 +243,7 @@ impl PanelService {
             store,
             connections: HashMap::new(),
             in_flight: HashMap::new(),
+            vision: HashMap::new(),
             last_prune: Instant::now(),
         };
         // After restarting the server, the wire outcome of all in-flight
@@ -358,6 +375,92 @@ impl PanelService {
     pub fn link(&self, device: &str) -> Result<LinkView, ApiError> {
         validate_device(device)?;
         self.core.lock().link(device).map_err(db_error)
+    }
+
+    pub fn vision(&self, device: &str) -> Result<VisionView, ApiError> {
+        validate_device(device)?;
+        let core = self.core.lock();
+        let conn_fresh = core.connections.get(device).is_some_and(Connection::fresh);
+        if let Some(state) = core.vision.get(device) {
+            return Ok(state.view(device, conn_fresh));
+        }
+        let supported = core.store.latest(device).map_err(db_error)?.is_some()
+            || core.connections.contains_key(device);
+        Ok(empty_vision_view(device, supported))
+    }
+
+    pub fn submit_vision(
+        &self,
+        publisher: &dyn CommandPublisher,
+        device: &str,
+        action: &str,
+        uid: u8,
+        expected_identity: Option<Identity>,
+    ) -> Result<VisionCommandReply, ApiError> {
+        validate_device(device)?;
+        let normalized = match action.trim().to_ascii_uppercase().as_str() {
+            "IDLE" => "IDLE",
+            "DETECT" => "DETECT",
+            "RECOG" => "RECOG",
+            "ENROLL" => "ENROLL",
+            "CLEAR" => "CLEAR",
+            "KEYFRAME" => "KEYFRAME",
+            _ => return Err(ApiError::BadRequest("不支持的视觉调度动作".into())),
+        };
+        if matches!(normalized, "ENROLL" | "CLEAR") && !(1..=32).contains(&uid) {
+            return Err(ApiError::BadRequest("用户编号必须为 1 到 32 的整数".into()));
+        }
+        let (conn_id, identity, tick) = {
+            let core = self.core.lock();
+            let latest = core
+                .store
+                .latest(device)
+                .map_err(db_error)?
+                .ok_or_else(|| {
+                    if expected_identity.is_some() {
+                        ApiError::Conflict(IDENTITY_CHANGED.into())
+                    } else {
+                        ApiError::NotFound("设备尚未提供面板遥测".into())
+                    }
+                })?;
+            let live = core
+                .connections
+                .get(device)
+                .filter(|c| c.fresh() && c.boot == latest.value.identity.gateway_boot);
+            if expected_identity
+                .is_some_and(|expected| live.is_none() || expected != latest.value.identity)
+            {
+                return Err(ApiError::Conflict(IDENTITY_CHANGED.into()));
+            }
+            let conn =
+                live.ok_or_else(|| ApiError::Conflict("网关离线、面板失联或数据已过期".into()))?;
+            (conn.id, latest.value.identity, latest.value.gateway_tick)
+        };
+        let command_id = format!("vis-{}", Uuid::new_v4().simple());
+        let payload = serde_json::to_vec(&json!({
+            "commandId": command_id,
+            "type": "PANEL_VISION",
+            "action": normalized,
+            "uid": uid,
+            "gatewayBoot": identity.gateway_boot,
+            "panelBoot": identity.panel_boot,
+            "session": identity.session,
+        }))
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+        publisher.publish_vision_command(device, conn_id, Bytes::from(payload))?;
+        {
+            let core = self.core.lock();
+            let mut evt = server_event(device, identity, tick, "VISION_CMD", "INFO");
+            evt.value = Some(u32::from(uid));
+            evt.command_id = Some(command_id.clone());
+            let _ = core.store.save_event(&evt, Utc::now());
+        }
+        Ok(VisionCommandReply {
+            ok: true,
+            command_id,
+            action: normalized.into(),
+            uid,
+        })
     }
 
     pub fn history(&self, device: &str, query: &PageQuery) -> Result<Page<HistoryPoint>, ApiError> {
@@ -609,6 +712,53 @@ impl Core {
                 if self.store.save_event(&e, Utc::now())? {
                     change(changes, "link-events", device);
                 }
+            }
+            Inbound::Vision(v) if v.valid() => {
+                let telemetry = self.store.latest(device)?;
+                if self.permits_identity(
+                    device,
+                    v.identity,
+                    telemetry.as_ref().map(|t| &t.value),
+                )? {
+                    let now = Utc::now();
+                    let id = v.identity;
+                    let entry = self
+                        .vision
+                        .entry(device.into())
+                        .or_insert_with(|| DeviceVisionState::new(id, now));
+                    if let Some((kind, uid)) = entry.apply(v, now) {
+                        let tick = telemetry.map_or(0, |t| t.value.gateway_tick);
+                        let mut evt = server_event(device, id, tick, kind, "INFO");
+                        evt.value = Some(u32::from(uid));
+                        let _ = self.store.save_event(&evt, now);
+                        change(changes, "link-events", device);
+                    }
+                    change(changes, "vision", device);
+                }
+            }
+            Inbound::VisionAck(a) => {
+                let mut evt = server_event(
+                    device,
+                    a.identity,
+                    0,
+                    if a.status == CommandStatus::Applied {
+                        "VISION_ACK"
+                    } else {
+                        "VISION_REJECTED"
+                    },
+                    if a.status == CommandStatus::Applied {
+                        "INFO"
+                    } else {
+                        "WARN"
+                    },
+                );
+                evt.seq = (a.seq != 0).then_some(a.seq);
+                evt.value = a.value.map(u32::from);
+                evt.command_id = Some(a.command_id);
+                if self.store.save_event(&evt, Utc::now())? {
+                    change(changes, "link-events", device);
+                }
+                change(changes, "vision", device);
             }
             Inbound::Ack(a) if a.valid() => self.ack(device, a, changes)?,
             _ => {}

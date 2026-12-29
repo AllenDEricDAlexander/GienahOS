@@ -2,14 +2,21 @@
 //! The transport owns the encoded packet until its final byte is written.
 use super::{
     command::{self, State},
-    output, LinkState, GATEWAY,
+    log::Path,
+    output, LinkState, GATEWAY, VISION,
 };
 use crate::mqtt::{
     telemetry::PAYLOAD_BYTES,
-    topics::{TOPIC_ACK, TOPIC_HISTORY, TOPIC_LINK_EVENTS, TOPIC_LINK_METRICS, TOPIC_PANEL},
+    topics::{
+        TOPIC_ACK, TOPIC_HISTORY, TOPIC_LINK_EVENTS, TOPIC_LINK_METRICS, TOPIC_PANEL, TOPIC_VISION,
+    },
 };
 use gienah_hal::HalError;
-use gienah_service::{json::FixedStr, mqtt_client::PacketWriter};
+use gienah_service::{
+    json::{extract_json_i64, extract_json_str, FixedStr},
+    mqtt_client::PacketWriter,
+    panel_link::VisionCmdKind,
+};
 
 // Single-key, fixed-length server response. Reject trailing fields, signs,
 // oversized numbers and any token not emitted by the paired broker.
@@ -54,9 +61,89 @@ pub(crate) fn receive(now: u32, json: &str, locked: bool, ack: &mut FixedStr<320
     outcome.is_some_and(|c| output::encode(ack, |out| output::ack(out, &c)).is_ok())
 }
 
+pub(crate) fn receive_vision(
+    now: u32,
+    command_id: &str,
+    json: &str,
+    locked: bool,
+    ack: &mut FixedStr<320>,
+) -> bool {
+    if !command::valid_id(command_id) {
+        return false;
+    }
+    let mut act_buf = [0u8; 16];
+    let Some(action) = extract_json_str(json, "action", &mut act_buf) else {
+        return false;
+    };
+    let kind = match action {
+        "IDLE" | "idle" => VisionCmdKind::Idle,
+        "DETECT" | "detect" => VisionCmdKind::Detect,
+        "RECOG" | "recog" => VisionCmdKind::Recog,
+        "ENROLL" | "enroll" => VisionCmdKind::Enroll,
+        "CLEAR" | "clear" => VisionCmdKind::Clear,
+        "KEYFRAME" | "keyframe" => VisionCmdKind::Keyframe,
+        _ => return false,
+    };
+    let uid_i64 = extract_json_i64(json, "uid", 0);
+    if !(0..=32).contains(&uid_i64) {
+        return false;
+    }
+    let uid = uid_i64 as u8;
+    if matches!(kind, VisionCmdKind::Enroll | VisionCmdKind::Clear) && uid == 0 {
+        return false;
+    }
+    GATEWAY
+        .try_with(|g| {
+            let endpoint = g.endpoint.as_ref()?;
+            let p = &mut g.policy;
+            let link = LinkState::from(&endpoint.snapshot(now));
+            let (status, ok, seq) = if locked || p.updating {
+                ("BUSY", false, 0)
+            } else if !link.online {
+                ("OFFLINE", false, 0)
+            } else {
+                match VISION.try_with(|v| v.enqueue_command(kind, uid)) {
+                    Some(Ok(seq)) => {
+                        p.log.push(
+                            now,
+                            link.identity,
+                            Path::Tx,
+                            "VISION_CMD",
+                            seq,
+                            Some(u32::from(uid)),
+                        );
+                        ("APPLIED", true, seq)
+                    }
+                    _ => ("BUSY", false, 0),
+                }
+            };
+            output::encode(ack, |out| {
+                write!(
+                    out,
+                    "{{\"deviceId\":\"{}\",\"gatewayBoot\":{},\"panelBoot\":{},\"session\":{},\"commandId\":\"{}\",\"type\":\"PANEL_VISION\",\"seq\":{},\"status\":\"{}\",\"success\":{},\"value\":{},\"message\":\"{}\"}}",
+                    crate::config::DEVICE_ID,
+                    link.identity.gateway,
+                    link.identity.panel,
+                    link.identity.session,
+                    command_id,
+                    seq,
+                    status,
+                    ok,
+                    uid,
+                    status
+                )
+            })
+            .ok()
+        })
+        .flatten()
+        .is_some()
+}
+
 #[derive(Clone, Copy)]
 enum Pending {
     Event(u32),
+    VisionStrip(u32),
+    VisionMeta(u32),
     Ack {
         seq: u16,
         session: u32,
@@ -81,6 +168,7 @@ impl Publisher {
         }
     }
 
+    #[inline(never)]
     pub fn publish(
         &mut self,
         now: u32,
@@ -144,6 +232,29 @@ impl Publisher {
                         .map_err(|_| HalError::NoCapacity)?;
                     writer.publish(TOPIC_LINK_EVENTS, buf.as_bytes(), false)?;
                     self.pending = Some(Pending::Event(e.id));
+                } else if let Some(vision_pending) = VISION
+                    .try_with(|v| {
+                        if let Some((_, strip)) = v.pending_mqtt_strip(now) {
+                            let seq = strip.seq;
+                            output::encode(buf, |out| {
+                                output::vision(out, p.link.identity, now, v, true)
+                            })
+                            .ok()
+                            .map(|_| Pending::VisionStrip(seq))
+                        } else if let Some((mseq, _)) = v.pending_mqtt_meta(now) {
+                            output::encode(buf, |out| {
+                                output::vision(out, p.link.identity, now, v, true)
+                            })
+                            .ok()
+                            .map(|_| Pending::VisionMeta(mseq))
+                        } else {
+                            None
+                        }
+                    })
+                    .flatten()
+                {
+                    writer.publish(TOPIC_VISION, buf.as_bytes(), false)?;
+                    self.pending = Some(vision_pending);
                 } else if let Some(sample) = ep.history_sample(now) {
                     // One unconfirmed measurement, always behind live data and
                     // commands. TCP completion is not a database receipt.
@@ -168,6 +279,12 @@ impl Publisher {
         let _ =
             GATEWAY.try_with(|g| match pending {
                 Pending::Event(id) => g.policy.log.published(id),
+                Pending::VisionStrip(seq) => {
+                    let _ = VISION.try_with(|v| v.mark_mqtt_strip_published(seq));
+                }
+                Pending::VisionMeta(seq) => {
+                    let _ = VISION.try_with(|v| v.mark_mqtt_meta_published(seq));
+                }
                 Pending::Ack {
                     seq,
                     session,

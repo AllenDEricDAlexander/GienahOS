@@ -639,6 +639,63 @@ def panel_recovery(r):
         r.capture("communication", "restarted")
 
 
+def check_vision(r):
+    if r.factory_qemu:
+        return
+    r.case("openmv_vision_tft_esp8266_and_server_stream")
+    before_beeps = int(re.search(r"\bbeep_edges=(\d+)", r.shell("panel status"))[1])
+    check("sim=match 1" in r.shell("vision sim match 1"), "failed to start vision sim")
+
+    # 1. Verify STM32 active buzzer short chime triggered on face match.
+    after_beeps = r.wait(
+        lambda: int(re.search(r"\bbeep_edges=(\d+)", r.shell("panel status"))[1]),
+        lambda edges: edges >= before_beeps + 2,
+        5,
+    )
+
+    # 2. Verify ESP8266 local embedded web endpoint /api/vision receives RGB332 strips.
+    local_vis = r.wait(
+        lambda: r.node.request("/api/vision"),
+        lambda v: v["online"] and v["status"] == "MATCH" and v["uid"] == 1 and v["b64"] is not None,
+        10,
+    )
+    check(len(local_vis["b64"]) == 640, f"unexpected strip b64 len: {len(local_vis['b64'])}")
+
+    # 3. Verify PC Gienah IoT Server reassembles full 80x60 RGB332 frame over MQTT.
+    srv_vis = r.wait(
+        lambda: r.api("panel/vision"),
+        lambda v: (
+            v["online"]
+            and v["status"] == "MATCH"
+            and v["uid"] == 1
+            and v["stripMask"] == 0x3FF
+            and v["frameB64"] is not None
+        ),
+        16,
+    )
+    check(len(srv_vis["frameB64"]) == 6400, "expected full 4800B RGB332 frame base64")
+
+    # 4. Verify remote scheduling (Server -> MQTT -> ESP8266 -> UART -> STM32 -> Vision).
+    cmd_reply = r.api("panel/vision", {"action": "ENROLL", "uid": 2}, expected=202)
+    check(cmd_reply["ok"] and cmd_reply["uid"] == 2, f"vision enroll rejected: {cmd_reply}")
+    enrolled = r.wait(
+        lambda: r.api("panel/vision"),
+        lambda v: v["online"] and v["uid"] == 2 and v["db"] >= 2,
+        10,
+    )
+
+    # 5. Capture actual 480x320 RGB565 TFT CAM page pixels to PNG.
+    tft_png = r.capture("vision", "vision-cam")
+    r.shell("vision sim off")
+    r.passed(
+        beepEdgesDelta=after_beeps - before_beeps,
+        localStrip=local_vis["strip"],
+        serverStripMask=enrolled["stripMask"],
+        enrolledUid=enrolled["uid"],
+        tftCapture=tft_png,
+    )
+
+
 def run(images, options):
     dest = options.output
     dest.mkdir(parents=True, exist_ok=True)
@@ -662,6 +719,7 @@ def run(images, options):
             panel_recovery(r)
             network_recovery(r, options.outage_seconds)
             server_recovery(r)
+            check_vision(r)
             if options.browser:
                 from tools.verify.qemu.paired_browser import verify_ui
 

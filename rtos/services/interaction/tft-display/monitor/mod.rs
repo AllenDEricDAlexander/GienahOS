@@ -6,7 +6,7 @@ mod paint;
 use super::{effects, Config, Panel};
 use canvas::{rect, Canvas, Rect, FULL};
 pub use controls::{
-    calibration_target, hit_test, hit_test_with_link, navigation_column,
+    calibration_target, hit_test, hit_test_with_link, hit_test_with_vision, navigation_column,
     navigation_column_with_link, Action, BrightnessStore, Controls, DateTime, InputMode, Page,
     Theme,
 };
@@ -106,6 +106,40 @@ pub struct LinkEvent {
     pub value: u32,
 }
 
+#[derive(Clone, Copy)]
+pub struct VisionRowReader(pub fn(u8, &mut [u8; 80]) -> bool);
+
+impl core::fmt::Debug for VisionRowReader {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("VisionRowReader(..)")
+    }
+}
+
+impl PartialEq for VisionRowReader {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for VisionRowReader {}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VisionView {
+    pub online: bool,
+    pub revision: u32,
+    pub frame_id: u16,
+    pub mode: u8,
+    pub status: u8,
+    pub uid: u8,
+    pub enroll_step: u8,
+    pub db_count: u8,
+    pub fps_tenths: u8,
+    pub dist: u16,
+    pub box_rect: Option<[u8; 4]>,
+    pub rx_frames: u32,
+    pub rows: Option<VisionRowReader>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Snapshot {
     pub mode: &'static str,
@@ -125,6 +159,7 @@ pub struct Snapshot {
     pub watchdog: Option<bool>,
     pub panel: Controls,
     pub link: Option<LinkView>,
+    pub vision: Option<VisionView>,
 }
 impl Snapshot {
     const EMPTY: Self = Self {
@@ -145,6 +180,7 @@ impl Snapshot {
         watchdog: None,
         panel: Controls::EMPTY,
         link: None,
+        vision: None,
     };
 }
 
@@ -587,6 +623,19 @@ impl Monitor {
                                 }
                             }
                         }
+                        Page::Vision => {
+                            let v0 = old.vision.unwrap_or_default();
+                            let v1 = next.vision.unwrap_or_default();
+                            if (v0.online, v0.revision, v0.frame_id, v0.box_rect, v0.status)
+                                != (v1.online, v1.revision, v1.frame_id, v1.box_rect, v1.status)
+                            {
+                                a.add(rect(12, 48, 244, 188));
+                            }
+                            if v0 != v1 {
+                                a.add(rect(264, 48, 204, 188));
+                                a.add(rect(12, 240, 456, 32));
+                            }
+                        }
                     }
                 }
                 self.highlighted = mask;
@@ -617,32 +666,41 @@ impl Monitor {
         if !self.busy {
             return Ok(false);
         }
-        let capacity = if self.external_tile.is_some() {
+        // Keep Page::Vision renders in the internal tile so VisionRowReader can
+        // borrow the external FSMC SRAM framebuffer without a nested bus lease.
+        let use_external = self.external_tile.is_some() && self.current.panel.page != Page::Vision;
+        let capacity = if use_external {
             EXTERNAL_TILE_PIXELS
         } else {
             TILE_PIXELS
         };
         if let Some(r) = self.areas.next(capacity) {
-            let render = |pixels: &mut [u16]| {
-                let mut c = Canvas { area: r, pixels };
-                match self.view {
-                    View::Boot => paint::boot(&mut c, &self.board, cfg, &self.current, self.lines),
-                    View::Splash | View::Logo => {
-                        paint::logo(&mut c, cfg, self.view == View::Splash, self.progress)
-                    }
-                    View::Live => paint::live(
-                        &mut c,
-                        &self.board,
-                        cfg,
-                        &self.current,
-                        self.seconds,
-                        self.highlighted,
-                    ),
-                }
-            };
-            if let Some(external) = self.external_tile.as_mut() {
+            let (view, board, current, lines, progress, seconds, highlighted) = (
+                self.view,
+                &self.board,
+                &self.current,
+                self.lines,
+                self.progress,
+                self.seconds,
+                self.highlighted,
+            );
+            if use_external {
+                let external = self.external_tile.as_mut().expect("checked external tile");
                 let len = (r.w * r.h) as usize;
-                external.with_range(0, len, render)?;
+                external.with_range(0, len, |pixels| {
+                    paint_tile(
+                        view,
+                        board,
+                        cfg,
+                        current,
+                        lines,
+                        progress,
+                        seconds,
+                        highlighted,
+                        r,
+                        pixels,
+                    );
+                })?;
                 let rows_per_transfer = TILE_PIXELS / r.w as usize;
                 for first in (0..r.h as usize).step_by(rows_per_transfer) {
                     let rows = rows_per_transfer.min(r.h as usize - first);
@@ -656,7 +714,18 @@ impl Monitor {
                 }
             } else {
                 let pixels = &mut self.tile[..(r.w * r.h) as usize];
-                render(pixels);
+                paint_tile(
+                    view,
+                    board,
+                    cfg,
+                    current,
+                    lines,
+                    progress,
+                    seconds,
+                    highlighted,
+                    r,
+                    pixels,
+                );
                 panel.update(|send| send(r.x as u16, r.y as u16, r.w as u16, pixels))?;
             }
             self.areas.done(r.h);
@@ -674,6 +743,28 @@ impl Monitor {
             self.frames = self.frames.wrapping_add(1);
         }
         Ok(self.busy)
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn paint_tile(
+    view: View,
+    board: &BoardInfo,
+    cfg: Config,
+    current: &Snapshot,
+    lines: u8,
+    progress: u8,
+    seconds: u32,
+    highlighted: u8,
+    r: Rect,
+    pixels: &mut [u16],
+) {
+    let mut c = Canvas { area: r, pixels };
+    match view {
+        View::Boot => paint::boot(&mut c, board, cfg, current, lines),
+        View::Splash | View::Logo => paint::logo(&mut c, cfg, view == View::Splash, progress),
+        View::Live => paint::live(&mut c, board, cfg, current, seconds, highlighted),
     }
 }
 

@@ -23,6 +23,7 @@ pub(super) struct Lights {
     phase: u32,
     last_tick: Option<u32>,
     last_alert: Option<bool>,
+    match_until: Option<u32>,
 }
 
 fn wheel(step: u8) -> [u8; 3] {
@@ -54,7 +55,13 @@ impl Lights {
             phase: 0,
             last_tick: None,
             last_alert: None,
+            match_until: None,
         }
+    }
+
+    pub fn pulse_match(&mut self, now: u32) {
+        self.match_until = Some(now.wrapping_add(1200));
+        self.last_tick = None;
     }
 
     pub fn render(
@@ -82,8 +89,14 @@ impl Lights {
         let breath = (phase % 3200).abs_diff(1600);
         let breath = (6 + breath * 47 / 800) as u8;
         let hue = (phase / 25) as u8;
-        let brightness = if alert.is_some() {
-            view.brightness.max(24)
+        if let Some(until) = self.match_until {
+            if until.wrapping_sub(now) as i32 <= 0 {
+                self.match_until = None;
+            }
+        }
+        let match_badge = alert.is_none() && self.match_until.is_some();
+        let brightness = if alert.is_some() || match_badge {
+            view.brightness.max(36)
         } else {
             view.brightness
         };
@@ -95,6 +108,14 @@ impl Lights {
                 Some(false) => [0; 3],
                 Some(true) if sos => [255, 8, 2],
                 Some(true) => [255, 144, 12],
+                None if match_badge => {
+                    // 5x5 checkmark badge on confirmed face recognition match.
+                    if matches!(i, 9 | 13 | 15 | 17 | 21) {
+                        [16, 245, 160]
+                    } else {
+                        [0, 18, 12]
+                    }
+                }
                 None => match view.mode {
                     1 => [0, 202, 240],
                     2 => {

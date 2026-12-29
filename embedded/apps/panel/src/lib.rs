@@ -143,6 +143,12 @@ struct Status {
     beep_edges: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VisionIntent {
+    ToggleRun,
+    EnrollNext,
+}
+
 struct State {
     buttons: Buttons,
     status: Status,
@@ -151,6 +157,8 @@ struct State {
     last_drive: u32,
     phase_ms: u32,
     alarm_since: Option<u32>,
+    chime_since: Option<u32>,
+    vision_intent: Option<VisionIntent>,
     controls: gienah_service::tft::monitor::Controls,
     #[cfg(feature = "panel-link")]
     page_hold: Option<(u8, u32)>,
@@ -177,6 +185,8 @@ impl State {
             last_drive: 0,
             phase_ms: 0,
             alarm_since: None,
+            chime_since: None,
+            vision_intent: None,
             controls: gienah_service::tft::monitor::Controls::EMPTY,
             #[cfg(feature = "panel-link")]
             page_hold: None,
@@ -292,7 +302,15 @@ impl State {
                 return (pulse, pulse);
             }
         }
-        self.status.mode.output(self.phase_ms)
+        let (led, mut beep) = self.status.mode.output(self.phase_ms);
+        if let Some(start) = self.chime_since {
+            if self.status.mode == Mode::Off || now.wrapping_sub(start) >= 90 {
+                self.chime_since = None;
+            } else {
+                beep = true;
+            }
+        }
+        (led, beep)
     }
 
     fn record_output(&mut self, outputs: (bool, bool)) {
@@ -374,8 +392,27 @@ impl Panel {
     pub(crate) fn mute(&self) {
         self.with_state(|s| {
             s.alarm_since = None;
+            s.chime_since = None;
             s.select(Mode::Off);
         });
+    }
+
+    /// Trigger a single 90 ms active-buzzer chirp (e.g. on recognized face match).
+    /// Respects mute (`Mode::Off`) and yields seamlessly to SOS or daily alarms.
+    pub fn beep_short(&self, now_ms: u32) {
+        self.with_state(|s| {
+            if s.status.mode != Mode::Off && s.alarm_since.is_none() && s.status.mode != Mode::Sos {
+                s.chime_since = Some(now_ms);
+            }
+        });
+    }
+
+    pub fn record_vision_intent(&self, intent: VisionIntent) {
+        self.with_state(|s| s.vision_intent = Some(intent));
+    }
+
+    pub fn take_vision_intent(&self) -> Option<VisionIntent> {
+        self.with_state(|s| s.vision_intent.take())
     }
 
     /// One screen sample. This never performs device I/O, and in particular
@@ -394,6 +431,7 @@ impl Panel {
         let wd = watchdog::status();
         Snapshot {
             link: None,
+            vision: None,
             panel: self.with_state(|state| state.controls),
             mode: status.mode.name(),
             led0: status.outputs.0,

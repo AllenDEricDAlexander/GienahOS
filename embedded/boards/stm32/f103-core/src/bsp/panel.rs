@@ -3,6 +3,8 @@
 use super::{platform, FlashStatus, DISPLAY};
 #[cfg(feature = "panel-link")]
 pub(super) mod link;
+#[cfg(feature = "panel-link")]
+pub(super) mod vision;
 use cortex_m::singleton;
 use gienah_os::{prelude::*, shell, watchdog};
 use gienah_panel::{
@@ -21,6 +23,8 @@ pub struct Pins {
     pub signals: platform::Signals,
     #[cfg(feature = "panel-link")]
     pub link_uart: gienah_stm32f1_hal::PanelUart,
+    #[cfg(all(feature = "panel-link", not(feature = "qemu")))]
+    pub vision_uart: gienah_stm32f1_hal::VisionUart,
     #[cfg(feature = "panel-link")]
     pub link_boot: u32,
     #[cfg(feature = "panel-link")]
@@ -44,6 +48,7 @@ pub(super) fn live() -> Snapshot {
     #[cfg(feature = "panel-link")]
     let snapshot = Snapshot {
         link: Some(link::view()),
+        vision: Some(vision::view()),
         ..snapshot
     };
     snapshot
@@ -145,8 +150,19 @@ pub fn start(pins: Pins) -> Result<(), KernelError> {
         if !pins.link_boot_saved {
             kwarn!("Panel link boot counter backup write unavailable");
         }
-        link::start(pins.link_uart, pins.link_boot)?;
+        vision::init_storage();
+        link::start(
+            pins.link_uart,
+            #[cfg(not(feature = "qemu"))]
+            pins.vision_uart,
+            pins.link_boot,
+        )?;
         shell::register_command("link", "status | events", link::command)?;
+        shell::register_command(
+            "vision",
+            "status | mode idle/detect/recog | enroll 1..32 | clear 1..32",
+            vision::command,
+        )?;
     }
     shell::register_command(
         "io",

@@ -6,7 +6,7 @@ use crate::config::DEVICE_ID;
 use core::fmt::{self, Write};
 use gienah_service::{
     json::FixedStr,
-    panel_link::{GatewaySnapshot, HistoryStats, Sample},
+    panel_link::{write_base64_strip, GatewaySnapshot, GatewayVision, HistoryStats, Sample},
 };
 
 struct Checked<'a, const N: usize>(&'a mut FixedStr<N>);
@@ -264,4 +264,51 @@ pub(super) fn ack(out: &mut dyn Write, c: &Command) -> fmt::Result {
     )?;
     number(out, c.actual)?;
     write!(out, ",\"message\":\"{}\"}}", c.status.name())
+}
+
+#[inline(never)]
+pub(super) fn vision(
+    out: &mut dyn Write,
+    id: Identity,
+    now: u32,
+    v: &GatewayVision,
+    with_device: bool,
+) -> fmt::Result {
+    if with_device {
+        identity(out, id)?;
+    } else {
+        write!(
+            out,
+            "{{\"gatewayBoot\":{},\"panelBoot\":{},\"session\":{}",
+            id.gateway, id.panel, id.session
+        )?;
+    }
+    let Some(meta) = v.meta(now) else {
+        return out.write_str(",\"online\":false,\"mode\":\"OFFLINE\",\"status\":\"NO_FACE\",\"uid\":0,\"step\":0,\"db\":0,\"fps\":0,\"dist\":0,\"frame\":0,\"box\":null,\"strip\":null,\"b64\":null}");
+    };
+    write!(
+        out,
+        ",\"online\":true,\"frame\":{},\"mode\":\"{}\",\"status\":\"{}\",\"uid\":{},\"step\":{},\"db\":{},\"fps\":{},\"dist\":{},\"box\":",
+        meta.frame_id,
+        meta.mode.name(),
+        meta.status.name(),
+        meta.uid,
+        meta.enroll_step,
+        meta.db_count,
+        meta.fps_tenths,
+        meta.dist
+    )?;
+    if let Some([x, y, w, h]) = meta.box_rect {
+        write!(out, "[{},{},{},{}]", x, y, w, h)?;
+    } else {
+        out.write_str("null")?;
+    }
+    if let Some(strip) = v.ready_strip(now) {
+        write!(out, ",\"strip\":{},\"b64\":\"", strip.strip)?;
+        write_base64_strip(&strip.pixels, out)?;
+        out.write_char('"')?;
+    } else {
+        out.write_str(",\"strip\":null,\"b64\":null")?;
+    }
+    out.write_char('}')
 }

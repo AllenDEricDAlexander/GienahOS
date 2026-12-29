@@ -10,10 +10,19 @@ mod history;
 mod panel;
 #[path = "transport.rs"]
 mod transport;
+#[path = "vision.rs"]
+pub mod vision;
 pub use gateway::{GatewayEndpoint, GatewayEvent, GatewaySnapshot};
 pub use history::{HistoryStats, SampleHistory, HISTORY_CAPACITY};
 pub use panel::{PanelEndpoint, PanelEvent, PanelStatus};
 pub use transport::{GatewayStatus, PanelCounters, PanelIo, Traffic, UartStats};
+pub use vision::{
+    rgb332_to_rgb565, write_base64_strip, GatewayVision, PanelVisionSource, ReadyVisionStrip,
+    VisionAck, VisionCmdKind, VisionCommand, VisionMeta, VisionMode, VisionRow, VisionStatus,
+    VISION, VISION_ACK, VISION_CMD, VISION_FRAME_BYTES, VISION_HEIGHT, VISION_META, VISION_ROW,
+    VISION_ROW_PACE_MS, VISION_STALE_MS, VISION_STRIPS, VISION_STRIP_BYTES, VISION_STRIP_ROWS,
+    VISION_WIDTH,
+};
 
 pub const HELLO: u8 = 1;
 pub const HELLO_ACK: u8 = 2;

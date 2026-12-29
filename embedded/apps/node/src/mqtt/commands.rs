@@ -55,6 +55,18 @@ pub fn process_mqtt_command(
         );
     }
 
+    #[cfg(feature = "panel-link")]
+    if cmd_type == "PANEL_VISION" {
+        let blocked = with_iot_state(|st| st.ota_busy() || st.changing_network());
+        return crate::panel::mqtt::receive_vision(now_ms, command_id, json_s, blocked, ack_out)
+            .then_some(MqttCmdFlags {
+                publish_status: false,
+                publish_diagnostics: false,
+                has_event: false,
+                reboot_after: false,
+            });
+    }
+
     let station_connected = device::with_net(|n| Ok(n.station_status().connected)).unwrap_or(false);
 
     with_iot_state(|st| {

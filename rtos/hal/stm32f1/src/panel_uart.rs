@@ -116,11 +116,15 @@ impl<const N: usize> Receiver<N> {
 mod hardware;
 #[cfg(all(target_arch = "arm", feature = "qemu"))]
 mod simulated;
+#[cfg(all(target_arch = "arm", not(feature = "qemu")))]
+mod vision;
 
 #[cfg(all(target_arch = "arm", not(feature = "qemu")))]
 pub use hardware::PanelUart;
 #[cfg(all(target_arch = "arm", feature = "qemu"))]
 pub use simulated::PanelUart;
+#[cfg(all(target_arch = "arm", not(feature = "qemu")))]
+pub use vision::VisionUart;
 
 #[cfg(test)]
 mod tests {

@@ -299,7 +299,7 @@ Connect via `make qemu PROFILE=...` or a physical UART terminal (`115200 8N1` on
 | Real-Time Metrics | `sys periodic`, `sys timers`, `sys watchdog` | View periodic run/skip counts & max latency, timer coalescing/dispatch delay, and per-client watchdog heartbeat age vs. budget |
 | Device & Bus I/O | `dev`, `dev scan`, `dev detach disp0`, `gpio`, `pwm`, `adc`, `i2c scan` | Probe/detach devices (stale handles are invalidated) and exercise pins/buses respecting board reservation locks |
 | ZET6 Core Board | `board keys`, `board led1 on`, `board lcd`, `board eeprom 0`, `board sram` | Verify buttons, status LEDs, TFT scan/logo modes (`board lcd logo` / `monitor`), 24C02 EEPROM, and 1 MiB FSMC SRAM (`board sram check`) |
-| Gienah Panel | `panel status`, `panel next/prev/sos/off`, `stats`, `io`, `rtc` | Control DS0 LED modes & SOS buzzer, WS2812 matrix/8-ch LEDs (`io mode chase`, `io config save`), and local RTC clock/daily alarm |
+| Gienah Panel | `panel status`, `panel next/prev/sos/off`, `stats`, `io`, `rtc`, `vision` | Control DS0 LED modes & SOS buzzer, WS2812 matrix/8-ch LEDs (`io mode chase`, `io page vision`), OpenMV4 H7 vision scheduling (`vision recog/detect/idle/enroll/clear`), and local RTC clock/daily alarm |
 | Panel Sensors | `sensors`, `sensors raw`, `sensors cal`, `sensors zero/six/save`, `sensors auto/dark/light` | Compare raw vs. Kalman-filtered IMU frames, run gyro zeroing or 6-face calibration, persist to 24C02, and toggle ambient-light themes |
 | Storage & TF Card | `parts`, `fs info/ls/write/cat/rm/sync`, `board log`, `tf info/ls/read/log` | Manage dual-sector NOR micro-files, 64 KiB circular NOR event logs, and SDIO FAT16/32 root 8.3 files |
 | IoT & Bootloader | `iot status`, `iot wifi <ssid> <pwd>`, `iot mqtt <ip> [port]`, `iot selftest`, `boot` | Provision Wi-Fi/MQTT over UART (password echo masked), run node self-tests, and inspect bootloader slot/trial state |
@@ -323,7 +323,7 @@ make firmware BOARD=stm32f103-core PROFILE=panel-boot
 
 ### 3. STM32 + ESP8266 Paired System & IoT Console
 
-Connect `STM32F103ZET6` (`USART3`) and `ESP8266` (`UART0`) to combine hard real-time sensing/TFT UI on STM32 with Wi-Fi, HTTP, and MQTT transport on ESP8266. During Wi-Fi or server outages, STM32 buffers up to **120 recent samples** in SRAM and backfills them automatically once connectivity resumes without delaying live telemetry.
+Connect `STM32F103ZET6` (`USART3`) and `ESP8266` (`UART0`) to combine hard real-time sensing/TFT UI on STM32 with Wi-Fi, HTTP, and MQTT transport on ESP8266. An optional **OpenMV4 Cam H7 (`OV7725`)** coprocessor ([`openmv/main.py`](embedded/boards/stm32/f103-core/openmv/main.py)) attaches on STM32 `USART2` (`PA2/PA3`, `230400 8N1`) to stream `80×60 RGB332` color thumbnails and Haar+LBP face recognition across the 3.5" TFT `CAM` page, ESP8266 local Web canvas, and IoT Server console. During Wi-Fi or server outages, STM32 buffers up to **120 recent samples** in SRAM and backfills them automatically once connectivity resumes without delaying live telemetry.
 
 ```bash
 # Run the complete two-MCU + IoT Server + Web Console stack locally in QEMU

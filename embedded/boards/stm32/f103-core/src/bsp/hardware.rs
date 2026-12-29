@@ -92,6 +92,14 @@ fn USART1() {
 
 #[cfg(feature = "panel-link")]
 #[interrupt]
+fn USART2() {
+    if gienah_stm32f1_hal::VisionUart::service_interrupt() {
+        super::panel::link::vision_rx_ready();
+    }
+}
+
+#[cfg(feature = "panel-link")]
+#[interrupt]
 fn USART3() {
     if gienah_stm32f1_hal::PanelUart::service_interrupt() {
         super::panel::link::rx_ready();
@@ -248,6 +256,8 @@ pub(super) fn init() -> (Board, Controls) {
         link_boot_saved,
         #[cfg(feature = "panel-link")]
         link_uart: gienah_stm32f1_hal::PanelUart::init(dp.USART3, clock.pclk1_hz),
+        #[cfg(feature = "panel-link")]
+        vision_uart: gienah_stm32f1_hal::VisionUart::init(dp.USART2, clock.pclk1_hz),
         peripherals: gienah_panel::peripherals::Ports {
             clock: Rtc(gienah_stm32f1_hal::rtc::Stm32Rtc::new(
                 dp.RTC, dp.BKP, dp.PWR,

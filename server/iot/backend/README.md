@@ -12,7 +12,7 @@ Server 在收到 Ctrl+C 或 Unix SIGTERM 后停止接收新请求，通知 SSE �
 
 ## HTTP 数据
 
-在设备路径 `/api/devices/{deviceId}` 下，登录后可查询 `/panel`、`/panel/history`、`/panel/commands`、`/link` 和 `/link/events`。分钟聚合历史另由 `/panel/history/minute` 提供。
+在设备路径 `/api/devices/{deviceId}` 下，登录后可查询 `/panel`、`/panel/history`、`/panel/commands`、`/panel/vision`、`/link` 和 `/link/events`。分钟聚合历史另由 `/panel/history/minute` 提供。其中 `/panel/vision` 将网关经 MQTT `panel/vision` 上报的 10 个条带拼接为完整 `80×60 RGB332` Base64 帧并返回识别框、身份与模板人数；`POST /panel/vision` 可下发 `{"op":"recog"|"detect"|"idle"|"enroll"|"clear","arg":1}` 调度指令。
 
 通过 POST `/panel/brightness` 提交 `{"value":60}`。HTTP 202 返回命令记录，最终执行结果单独查询。页面可附上本次显示的身份 `{"value":60,"expectedIdentity":{"gatewayBoot":42,"panelBoot":76,"session":3}}`。Server 在创建命令前校验该身份是否仍对应当前可控制的面板会话；过期或无法确认时返回 HTTP 409，提示刷新确认，且不创建命令或发送 MQTT。若提供身份，三项均须为完整无符号 32 位整数，不能传 null、缺失或额外字段。省略该字段仍支持原调用方式。原 `/commands` 继续展示 ESP8266 管理命令。串口事件和配对命令按数据库 ID 从新到旧分页，支持 `limit` 和 `before`，每页最多 500 条。日志还支持 `source`、`direction`、`level`、`kind`、`commandId` 精确筛选。
 
@@ -20,7 +20,7 @@ Server 在收到 Ctrl+C 或 Unix SIGTERM 后停止接收新请求，通知 SSE �
 
 亮度、光照、双温、堆已用量、堆总量和任务数分别提供 `{count,min,max,avg}`，六轴分别为三个对应统计值的数组。单位沿用原始采样，温度为百分之一摄氏度、加速度为 mg、角速度为 mdps。无效/缺失数据不参与平均，平均值可为小数。分钟历史按 `bucketStart`、短历史按 `sampledAt` 倒序，时间相同时按行 ID 倒序。两者使用相同的 `limit` 和 `before` 规则，下一页直接传回 `nextBefore`。补传行的 ID 较大也可能排在旧时间点。图表可按 `bucketStart` 排序，相同分钟内的不同会话仍是独立记录。
 
-现有 SSE `iot-update` 新增 `panel`、`panel-history`、`link`、`link-events` 和 `panel-command` 通知。数据新旧依据真实采样时间和当前连接。通信告警包括面板不可达、低堆内存、看门狗、接收溢出、CRC 异常、日志丢失、近期 CRC 异常记录集中出现和连续命令未确认。
+现有 SSE `iot-update` 新增 `panel`、`panel-history`、`link`、`link-events`、`panel-command` 和 `vision` 通知。数据新旧依据真实采样时间和当前连接。通信告警包括面板不可达、低堆内存、看门狗、接收溢出、CRC 异常、日志丢失、近期 CRC 异常记录集中出现和连续命令未确认。
 
 `gatewayOnline` 表示 Broker 仍持有 MQTT 会话。`gatewayReportAgeMs` 是当前连接最新面板上报的单调时钟年龄，未收到报告时为 null。`uartOnline` 是这条报告中的原值。超过 4 秒没有新报告时，前端显示上报超时与 UART 状态未知。仅在 `online` 和面板身份都有效时允许控制。
 

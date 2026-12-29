@@ -299,7 +299,7 @@ make server-iot-run
 | 实时性指标 | `sys periodic`、`sys timers`、`sys watchdog` | 查看周期任务完成数/跳过数/最大启动延迟与耗时、定时器合并周期与派发延迟、各看门狗心跳年龄与预算 |
 | 设备与总线 | `dev`、`dev scan`、`dev detach disp0`、`gpio`、`pwm`、`adc`、`i2c scan` | 探测或卸载设备（旧句柄自动失效），按板级引脚与总线保留关系操作外设 |
 | ZET6 板级自检 | `board keys`、`board led1 on`、`board lcd`、`board eeprom 0`、`board sram` | 检查四键、LED、TFT 动画/状态页（`board lcd logo` / `monitor`）、24C02 与 1 MiB 外部 SRAM（`board sram check`） |
-| Gienah Panel | `panel status`、`panel next/prev/sos/off`、`stats`、`io`、`rtc` | 切换 DS0 灯效与循环 SOS 声光报警，控制点阵与八路灯（`io mode chase`、`io config save`）及本地时钟/每日闹钟 |
+| Gienah Panel | `panel status`、`panel next/prev/sos/off`、`stats`、`io`、`rtc`、`vision` | 切换 DS0 灯效与循环 SOS 声光报警，控制点阵与八路灯（`io mode chase`、`io page vision`）、OpenMV4 H7 视觉调度（`vision recog/detect/idle/enroll/clear`）及本地时钟/每日闹钟 |
 | 面板传感器 | `sensors`、`sensors raw`、`sensors cal`、`sensors zero/six/save`、`sensors auto/dark/light` | 对比原始与卡尔曼滤波数据、静止校零、六面采集标定并写入 24C02、切换环境光深浅主题 |
 | 存储与 TF 卡 | `parts`、`fs info/ls/write/cat/rm/sync`、`board log`、`tf info/ls/read/log` | 管理双扇区 Flash 小文件卷、64 KiB NOR 循环日志及 SDIO FAT16/32 根目录 `8.3` 短文件名读写 |
 | IoT 与引导器 | `iot status`、`iot wifi <ssid> <pwd>`、`iot mqtt <ip> [port]`、`iot selftest`、`boot` | 串口配网（回显遮蔽密码，串口线仍为明文）、节点自检、查看引导槽位与试启动状态 |
@@ -323,7 +323,7 @@ make firmware BOARD=stm32f103-core PROFILE=panel-boot
 
 ### 3. STM32 + ESP8266 双板联动与 IoT 后台
 
-双机方案通过 `USART3`（STM32）与 `UART0`（ESP8266）互联：STM32 负责硬实时采集、TFT 与点阵交互，ESP8266 负责 Wi-Fi、本地 Web 与 MQTT 传输。当 Wi-Fi 或 Server 中断时，STM32 在当前串口会话中保留最近 **120 条采样**，网络恢复后优先上报实时读数，再逐条异步补传并精确对齐采集时间戳。
+双机方案通过 `USART3`（STM32）与 `UART0`（ESP8266）互联：STM32 负责硬实时采集、TFT 与点阵交互，ESP8266 负责 Wi-Fi、本地 Web 与 MQTT 传输；还可通过 `USART2`（`PA2/PA3`，`230400 8N1`）接入可选的 **OpenMV4 Cam H7（`OV7725`）** 视觉协处理器（[`openmv/main.py`](embedded/boards/stm32/f103-core/openmv/main.py)），在 3.5 寸 TFT `摄像头` 页、ESP8266 局域网网页与 IoT Server 控制台同步呈现 `80×60 RGB332` 彩色画面与人脸识别结果，并支持三端双向模式/录入调度与本地蜂鸣器短鸣联动。当 Wi-Fi 或 Server 中断时，STM32 在当前串口会话中保留最近 **120 条采样**，网络恢复后优先上报实时读数，再逐条异步补传并精确对齐采集时间戳。
 
 ```bash
 # 本机一键体验双 MCU + IoT Server + Web 控制台完整链路（不访问实板）

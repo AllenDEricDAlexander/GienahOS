@@ -33,13 +33,28 @@ pub struct PublishPacket {
 #[derive(Debug, Clone)]
 pub enum MqttPacket {
     Connect(ConnectPacket),
-    ConnAck { return_code: u8 },
+    ConnAck {
+        return_code: u8,
+    },
     Publish(PublishPacket),
-    PubAck { pkid: u16 },
-    Subscribe { pkid: u16, filters: Vec<(String, u8)> },
-    SubAck { pkid: u16, return_codes: Vec<u8> },
-    Unsubscribe { pkid: u16, filters: Vec<String> },
-    UnsubAck { pkid: u16 },
+    PubAck {
+        pkid: u16,
+    },
+    Subscribe {
+        pkid: u16,
+        filters: Vec<(String, u8)>,
+    },
+    SubAck {
+        pkid: u16,
+        return_codes: Vec<u8>,
+    },
+    Unsubscribe {
+        pkid: u16,
+        filters: Vec<String>,
+    },
+    UnsubAck {
+        pkid: u16,
+    },
     PingReq,
     PingResp,
     Disconnect,
@@ -305,9 +320,18 @@ mod tests {
 
     #[test]
     fn mqtt_topic_wildcards_match_standard_filters() {
-        assert!(topic_matches("iot/devices/+/visits", "iot/devices/esp8266-001/visits"));
-        assert!(!topic_matches("iot/devices/+/visits", "iot/devices/esp8266-001/status"));
-        assert!(topic_matches("iot/devices/#", "iot/devices/esp8266-001/ota/progress"));
+        assert!(topic_matches(
+            "iot/devices/+/visits",
+            "iot/devices/esp8266-001/visits"
+        ));
+        assert!(!topic_matches(
+            "iot/devices/+/visits",
+            "iot/devices/esp8266-001/status"
+        ));
+        assert!(topic_matches(
+            "iot/devices/#",
+            "iot/devices/esp8266-001/ota/progress"
+        ));
         assert!(topic_matches("#", "iot/devices/esp8266-001/status"));
     }
 }

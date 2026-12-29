@@ -11,7 +11,9 @@ pub(crate) mod web;
 
 use command::{History, State};
 use gienah_os_core::cell::SyncCell;
-use gienah_service::panel_link::{GatewayEndpoint, GatewayEvent, GatewaySnapshot, GatewayStatus};
+use gienah_service::panel_link::{
+    GatewayEndpoint, GatewayEvent, GatewaySnapshot, GatewayStatus, GatewayVision,
+};
 pub use gienah_service::panel_link::{PanelIo, UartStats};
 use log::{Log, Path};
 
@@ -191,6 +193,7 @@ static GATEWAY: SyncCell<Gateway> = SyncCell::new(Gateway {
     endpoint: None,
     policy: Policy::new(),
 });
+pub(super) static VISION: SyncCell<GatewayVision> = SyncCell::new(GatewayVision::new());
 
 pub(crate) fn init(boot: u32) {
     GATEWAY
@@ -241,7 +244,14 @@ pub fn poll(now: u32, io: &mut impl PanelIo) {
         };
         let p = &mut g.policy;
         let before = endpoint.snapshot(now);
-        endpoint.poll(now, io, p.network, |e| p.event(now, e));
+        let polled = VISION
+            .try_with(|vision| {
+                endpoint.poll_with_vision(now, io, p.network, vision, |e| p.event(now, e));
+            })
+            .is_some();
+        if !polled {
+            endpoint.poll(now, io, p.network, |e| p.event(now, e));
+        }
         p.update_link(now, &before, &endpoint.snapshot(now));
         if let Some(c) = p.history.current().filter(|c| !c.started) {
             // A reset, OTA or link loss between submission and transmission

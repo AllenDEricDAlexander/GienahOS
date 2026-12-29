@@ -184,7 +184,10 @@ fn resolve_command(cmd: &str) -> Option<ShellCmdFn> {
 fn split_first_word(s: &str) -> (&str, &str) {
     let s = s.trim();
     match s.find(' ') {
-        Some(idx) => (&s[..idx], s[idx + 1..].trim()),
+        Some(idx) => (
+            s.get(..idx).unwrap_or(""),
+            s.get(idx + 1..).unwrap_or("").trim(),
+        ),
         None => (s, ""),
     }
 }

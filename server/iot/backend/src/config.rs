@@ -23,8 +23,7 @@ impl ServerConfig {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or_else(|| "0.0.0.0:1883".parse().expect("valid default mqtt addr"));
-        let admin_username =
-            env::var("GIENAH_ADMIN_USER").unwrap_or_else(|_| "admin".to_string());
+        let admin_username = env::var("GIENAH_ADMIN_USER").unwrap_or_else(|_| "admin".to_string());
         let default_password =
             env::var("GIENAH_DEFAULT_PASSWORD").unwrap_or_else(|_| "123456".to_string());
         let auth_store_path = match env::var("GIENAH_AUTH_STORE") {

@@ -196,3 +196,40 @@ export interface MinutePoint extends PanelIdentity {
   accelMg: [MetricSummary, MetricSummary, MetricSummary] | null;
   gyroMdps: [MetricSummary, MetricSummary, MetricSummary] | null;
 }
+
+export interface VisionRecognitionItem {
+  status: string;
+  uid: number;
+  dist: number;
+  frame: number;
+  at: string;
+}
+
+export interface VisionState {
+  deviceId: string;
+  supported: boolean;
+  online: boolean;
+  gatewayBoot: number | null;
+  panelBoot: number | null;
+  session: number | null;
+  frame: number;
+  mode: string;
+  status: string;
+  uid: number;
+  step: number;
+  db: number;
+  fpsTenths: number;
+  dist: number;
+  box: [number, number, number, number] | null;
+  stripMask: number;
+  frameB64: string | null;
+  receivedAt: string | null;
+  recent: VisionRecognitionItem[];
+}
+
+export interface VisionCommandReply {
+  ok: boolean;
+  commandId: string;
+  action: string;
+  uid: number;
+}

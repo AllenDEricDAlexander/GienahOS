@@ -7,10 +7,10 @@ use super::{
     controls::{
         self as layout, ALARM_H_MINUS, ALARM_H_PLUS, ALARM_M_MINUS, ALARM_M_PLUS, ALARM_TOGGLE,
         BRIGHT_MINUS, BRIGHT_PLUS, CALIBRATE, CLOCK_CANCEL, CLOCK_CARD, CLOCK_SAVE, CLOCK_SET,
-        EDIT_FIELDS, KNOB, MODES, RUN, THEMES,
+        EDIT_FIELDS, KNOB, MODES, RUN, THEMES, VISION_ENROLL, VISION_TOGGLE, VISION_VIEWPORT,
     },
     BoardInfo, BrightnessStore, Config, Controls, InputMode, LinkView, Page, Snapshot, Theme,
-    LINES,
+    VisionView, LINES,
 };
 use crate::tft::banner::effects;
 
@@ -552,9 +552,21 @@ fn status(c: &mut Canvas, p: Palette, b: &BoardInfo, cfg: Config, s: &Snapshot) 
 }
 
 fn button(c: &mut Canvas, p: Palette, r: Rect, label: &str, selected: bool) {
+    draw_button(
+        c,
+        r,
+        label,
+        (u8::from(p.bg == NIGHT.bg) << 1) | u8::from(selected),
+    );
+}
+
+#[inline(never)]
+fn draw_button(c: &mut Canvas, r: Rect, label: &str, flags: u8) {
     if !c.overlaps(r) {
         return;
     }
+    let p = if flags & 2 != 0 { &NIGHT } else { &DAY };
+    let selected = flags & 1 != 0;
     c.round(r, 6, if selected { p.accent } else { p.line });
     c.round(
         rect(r.x + 1, r.y + 1, r.w - 2, r.h - 2),
@@ -575,12 +587,19 @@ fn navigation(c: &mut Canvas, p: Palette, page: Page, link: bool) {
     c.fill(rect(0, 278, 480, 1), p.line);
     for &(r, target, text) in layout::navigation(link) {
         let editing = page == Page::EditClock && target == Page::Clock;
+        let cam = page == Page::Vision && target == Page::Communication;
         button(
             c,
             p,
             r,
-            if editing { "校时" } else { text },
-            page == target || editing,
+            if editing {
+                "校时"
+            } else if cam {
+                "CAM"
+            } else {
+                text
+            },
+            page == target || editing || cam,
         );
     }
 }
@@ -1059,6 +1078,203 @@ fn calibration(c: &mut Canvas, p: Palette, index: u8) {
     }
 }
 
+fn rgb332_to_565(px: u8) -> u16 {
+    let r3 = (px >> 5) & 0x07;
+    let g3 = (px >> 2) & 0x07;
+    let b2 = px & 0x03;
+    let r5 = (r3 << 2) | (r3 >> 1);
+    let g6 = (g3 << 3) | g3;
+    let b5 = (b2 << 3) | (b2 << 1) | (b2 >> 1);
+    (u16::from(r5) << 11) | (u16::from(g6) << 5) | u16::from(b5)
+}
+
+fn vision(c: &mut Canvas, p: Palette, v: &VisionView) {
+    let left_card = rect(12, 48, 244, 188);
+    if c.overlaps(left_card) {
+        c.round(left_card, 8, p.surface);
+        let vp = VISION_VIEWPORT;
+        if c.overlaps(vp) {
+            let mut drew_pixels = false;
+            if v.online {
+                if let Some(reader) = v.rows {
+                    let y0 = c.area.y.max(vp.y);
+                    let y1 = (c.area.y + c.area.h).min(vp.y + vp.h);
+                    let x0 = c.area.x.max(vp.x);
+                    let x1 = (c.area.x + c.area.w).min(vp.x + vp.w);
+                    if y1 > y0 && x1 > x0 {
+                        let mut cached_ry = u8::MAX;
+                        let mut row_buf = [0u8; 80];
+                        let mut row_ok = false;
+                        for py in y0..y1 {
+                            let ry = ((py - vp.y) / 3) as u8;
+                            if ry != cached_ry {
+                                cached_ry = ry;
+                                row_ok = reader.0(ry, &mut row_buf);
+                            }
+                            if !row_ok {
+                                break;
+                            }
+                            drew_pixels = true;
+                            let dst_row = ((py - c.area.y) * c.area.w) as usize;
+                            for px in x0..x1 {
+                                let rx = ((px - vp.x) / 3) as usize;
+                                c.pixels[dst_row + (px - c.area.x) as usize] =
+                                    rgb332_to_565(row_buf[rx]);
+                            }
+                        }
+                    }
+                }
+            }
+            if !drew_pixels {
+                c.fill(vp, NIGHT.bg);
+                c.fill(rect(vp.x, vp.y + 90, vp.w, 1), NIGHT.line);
+                c.fill(rect(vp.x + 120, vp.y, 1, vp.h), NIGHT.line);
+                c.center(
+                    vp.x + vp.w / 2,
+                    vp.y + vp.h / 2 - 4,
+                    Mono,
+                    NIGHT.secondary,
+                    "OV7725 80x60 RGB332",
+                );
+                c.center(
+                    vp.x + vp.w / 2,
+                    vp.y + vp.h / 2 + 18,
+                    Label,
+                    if v.online { NIGHT.accent } else { NIGHT.warn },
+                    if v.online {
+                        "等待接收帧"
+                    } else {
+                        "等待连接"
+                    },
+                );
+            } else if let Some([bx, by, bw, bh]) = v.box_rect {
+                let fx = vp.x + i16::from(bx) * 3;
+                let fy = vp.y + i16::from(by) * 3;
+                let fw = (i16::from(bw) * 3).max(6).min(vp.x + vp.w - fx);
+                let fh = (i16::from(bh) * 3).max(6).min(vp.y + vp.h - fy);
+                let box_color = match v.status {
+                    2 => p.accent,
+                    3 => p.alarm,
+                    4 | 5 => p.blue,
+                    _ => p.warn,
+                };
+                for edge in [
+                    rect(fx, fy, fw, 2),
+                    rect(fx, fy + fh - 2, fw, 2),
+                    rect(fx, fy, 2, fh),
+                    rect(fx + fw - 2, fy, 2, fh),
+                ] {
+                    c.fill(edge, box_color);
+                }
+            }
+        }
+    }
+
+    let right_card = rect(264, 48, 204, 188);
+    if c.overlaps(right_card) {
+        c.round(right_card, 8, p.surface);
+        c.text(274, 68, Label, p.text, "CAM 监测");
+        c.right(
+            458,
+            68,
+            Label,
+            if v.online { p.accent } else { p.warn },
+            if v.online { "在线" } else { "离线" },
+        );
+        c.fill(rect(274, 76, 184, 1), p.line);
+
+        let id_buf;
+        let (id_str, id_color) = if !v.online {
+            ("离线", p.secondary)
+        } else {
+            match v.status {
+                2 | 5 => {
+                    id_buf = line!("ID s{}", u32::from(v.uid));
+                    (id_buf.text(), p.accent)
+                }
+                3 => ("未知", p.alarm),
+                1 => ("正常", p.warn),
+                4 => {
+                    id_buf = line!("ENROLL {}/6", u32::from(v.enroll_step));
+                    (id_buf.text(), p.blue)
+                }
+                _ => ("未检测到", p.secondary),
+            }
+        };
+        c.text(274, 98, Label, p.secondary, "状态");
+        c.right(458, 98, Label, id_color, id_str);
+
+        let mode_str = ["IDLE", "DETECT", "RECOG", "ENROLL"]
+            .get(usize::from(v.mode))
+            .copied()
+            .unwrap_or("--");
+        c.text(274, 122, Label, p.secondary, "模式");
+        c.right(458, 122, Mono, p.text, mode_str);
+
+        if v.online && v.dist > 0 {
+            c.text(
+                274,
+                146,
+                Mono,
+                p.secondary,
+                line!("DIST {}", u32::from(v.dist)).text(),
+            );
+        } else {
+            c.text(274, 146, Mono, p.secondary, "DIST --");
+        }
+        c.right(
+            458,
+            146,
+            Mono,
+            p.text,
+            line!("DB {}", u32::from(v.db_count)).text(),
+        );
+
+        c.text(
+            274,
+            170,
+            Mono,
+            p.secondary,
+            line!(
+                "FPS {}.{}",
+                u32::from(v.fps_tenths / 10),
+                u32::from(v.fps_tenths % 10)
+            )
+            .text(),
+        );
+        c.right(
+            458,
+            170,
+            Mono,
+            p.text,
+            line!("#{}", u32::from(v.frame_id)).text(),
+        );
+
+        let paused = v.mode == 0;
+        button(
+            c,
+            p,
+            VISION_TOGGLE,
+            if paused { "继续" } else { "暂停" },
+            paused,
+        );
+        button(c, p, VISION_ENROLL, "ENROLL +", v.mode == 3);
+    }
+
+    let footer = rect(12, 240, 456, 32);
+    if c.overlaps(footer) {
+        c.round(footer, 6, p.surface);
+        c.text(24, 261, Mono, p.secondary, "USART2 230400 / RGB332 80x60");
+        c.right(
+            456,
+            261,
+            Label,
+            p.text,
+            line!("接收帧 {}", v.rx_frames).text(),
+        );
+    }
+}
+
 pub(super) fn live(
     c: &mut Canvas,
     b: &BoardInfo,
@@ -1097,6 +1313,7 @@ pub(super) fn live(
                 }
             }
             Page::Communication => communication(c, p, &s.link.unwrap_or_default(), b.simulated),
+            Page::Vision => vision(c, p, &s.vision.unwrap_or_default()),
             Page::Lights => lights(c, p, s),
             Page::Clock => clock(c, p, &s.panel),
             Page::EditClock => edit_clock(c, p, &s.panel),

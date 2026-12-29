@@ -10,6 +10,7 @@ pub enum Page {
     Clock,
     EditClock,
     Communication,
+    Vision,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,6 +154,8 @@ pub enum Action {
     AdjustClock(u8, i8),
     SaveClock,
     CancelClock,
+    VisionToggleRun,
+    VisionEnrollNext,
 }
 
 // A single source of geometry for drawing and hit testing.
@@ -203,6 +206,9 @@ pub(super) const CLOCK_CARD: Rect = rect(12, 48, 456, 88);
 pub(super) const CLOCK_SET: Rect = rect(182, 52, 116, 28);
 pub(super) const CLOCK_CANCEL: Rect = rect(12, 233, 222, 37);
 pub(super) const CLOCK_SAVE: Rect = rect(246, 233, 222, 37);
+pub(super) const VISION_VIEWPORT: Rect = rect(14, 52, 240, 180);
+pub(super) const VISION_TOGGLE: Rect = rect(272, 192, 90, 34);
+pub(super) const VISION_ENROLL: Rect = rect(370, 192, 90, 34);
 
 pub(super) struct EditField {
     pub card: Rect,
@@ -254,17 +260,36 @@ pub fn hit_test(page: Page, x: u16, y: u16) -> Option<Action> {
 }
 
 pub fn hit_test_with_link(page: Page, x: u16, y: u16, link: bool) -> Option<Action> {
+    hit_test_with_vision(page, x, y, link, false)
+}
+
+pub fn hit_test_with_vision(
+    page: Page,
+    x: u16,
+    y: u16,
+    link: bool,
+    vision: bool,
+) -> Option<Action> {
     if x >= 480 || y >= 320 {
         return None;
     }
     let (x, y) = (x as i16, y as i16);
-    for &(r, page, _) in navigation(link) {
+    for &(r, target, _) in navigation(link) {
         if contains(r, x, y) {
-            return Some(Action::Page(page));
+            if vision && target == Page::Communication && page == Page::Communication {
+                return Some(Action::Page(Page::Vision));
+            }
+            return Some(Action::Page(target));
         }
     }
     match page {
         Page::Overview | Page::Communication => None,
+        Page::Vision => [
+            (VISION_TOGGLE, Action::VisionToggleRun),
+            (VISION_ENROLL, Action::VisionEnrollNext),
+        ]
+        .into_iter()
+        .find_map(|(r, action)| contains(r, x, y).then_some(action)),
         Page::Lights => {
             for (i, (r, _)) in MODES.into_iter().enumerate() {
                 if contains(r, x, y) {

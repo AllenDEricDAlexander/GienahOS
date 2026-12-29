@@ -1,6 +1,6 @@
 //! The dedicated UART endpoint owns the transport and publishes observations
 //! to the display and console without holding protocol state across UI draws.
-use super::{sample, IO};
+use super::{sample, vision::VisionBridge, IO};
 use core::cell::RefCell;
 use cortex_m::interrupt::{free, Mutex};
 use gienah_kernel::{delay_ms, spawn, tick_count, KernelError};
@@ -37,6 +37,7 @@ impl PanelIo for Transport {
 struct LinkTask {
     port: Transport,
     endpoint: PanelEndpoint,
+    vision: VisionBridge,
     heartbeat: Option<watchdog::Client>,
     boot: u32,
 }
@@ -56,6 +57,8 @@ static STATUS: Mutex<RefCell<Option<Observation>>> = Mutex::new(RefCell::new(Non
 #[cfg(not(feature = "qemu"))]
 const RX_READY: u32 = 1;
 #[cfg(not(feature = "qemu"))]
+const VISION_RX_READY: u32 = 2;
+#[cfg(not(feature = "qemu"))]
 static READER: Mutex<core::cell::Cell<Option<gienah_kernel::TaskId>>> =
     Mutex::new(core::cell::Cell::new(None));
 
@@ -66,7 +69,18 @@ pub(in crate::bsp) fn rx_ready() {
     }
 }
 
-pub(super) fn start(port: PanelUart, boot: u32) -> Result<(), KernelError> {
+#[cfg(not(feature = "qemu"))]
+pub(in crate::bsp) fn vision_rx_ready() {
+    if let Some(task) = free(|cs| READER.borrow(cs).get()) {
+        let _ = gienah_os::notification::notify_from_isr(task, VISION_RX_READY);
+    }
+}
+
+pub(super) fn start(
+    port: PanelUart,
+    #[cfg(not(feature = "qemu"))] vision_uart: gienah_stm32f1_hal::VisionUart,
+    boot: u32,
+) -> Result<(), KernelError> {
     let heartbeat = if cfg!(feature = "watchdog") {
         Some(watchdog::subscribe_named("panel_link", 1000)?)
     } else {
@@ -79,6 +93,11 @@ pub(super) fn start(port: PanelUart, boot: u32) -> Result<(), KernelError> {
         *task = Some(LinkTask {
             port: Transport(port),
             endpoint: PanelEndpoint::new(boot, sample, |v| IO.set_brightness(v).ok()),
+            vision: VisionBridge::new(
+                boot,
+                #[cfg(not(feature = "qemu"))]
+                vision_uart,
+            ),
             heartbeat,
             boot,
         });
@@ -96,9 +115,10 @@ fn run(_: *mut ()) {
         let now = tick_count();
         TASK.try_with(|slot| {
             let Some(task) = slot else { return };
+            task.vision.poll(now);
             HISTORY.try_with(|history| {
                 task.endpoint
-                    .poll_with_history(now, &mut task.port, history);
+                    .poll_with_vision(now, &mut task.port, history, &mut task.vision);
             });
             if now.wrapping_sub(published) >= 50 {
                 published = now;
@@ -119,11 +139,17 @@ fn run(_: *mut ()) {
         #[cfg(feature = "qemu")]
         delay_ms(2);
         #[cfg(not(feature = "qemu"))]
-        if TASK.try_with(|slot| slot.as_ref().is_some_and(|t| t.port.0.rx_pending())) == Some(true)
+        if TASK.try_with(|slot| {
+            slot.as_ref()
+                .is_some_and(|t| t.port.0.rx_pending() || t.vision.rx_pending())
+        }) == Some(true)
         {
             delay_ms(1);
         } else {
-            let _ = gienah_os::notification::wait(RX_READY, gienah_kernel::Timeout::from_ms(20));
+            let _ = gienah_os::notification::wait(
+                RX_READY | VISION_RX_READY,
+                gienah_kernel::Timeout::from_ms(12),
+            );
         }
     }
 }

@@ -18,7 +18,7 @@ use gienah_os_core::{
     cell::SyncCell, device::DeviceHandle, hal::HalError, periodic::PeriodicTask, watchdog,
 };
 use gienah_service::tft::monitor::{
-    hit_test_with_link, Action, BrightnessStore, Controls, DateTime, InputMode, Page, Theme,
+    hit_test_with_vision, Action, BrightnessStore, Controls, DateTime, InputMode, Page, Theme,
 };
 use lights::Lights;
 use preferences::{BrightnessStorage, Preferences};
@@ -115,7 +115,10 @@ fn next(page: Page, forward: bool) -> Page {
     match (page, forward) {
         (Page::EditClock, _) => Page::Clock,
         (Page::Clock, true) if cfg!(feature = "panel-link") => Page::Communication,
-        (Page::Overview, false) if cfg!(feature = "panel-link") => Page::Communication,
+        (Page::Communication, true) if cfg!(feature = "panel-link") => Page::Vision,
+        (Page::Vision, true) => Page::Overview,
+        (Page::Overview, false) if cfg!(feature = "panel-link") => Page::Vision,
+        (Page::Vision, false) => Page::Communication,
         (Page::Clock, true) | (Page::Lights, false) | (Page::Communication, true) => Page::Overview,
         (Page::Overview, true) | (Page::Clock, false) => Page::Lights,
         (Page::Lights, true) | (Page::Overview, false) | (Page::Communication, false) => {
@@ -191,6 +194,14 @@ impl<B: ClockBackend, I: ExtraInputs, T: TouchScreen, L: LightOutputs> Periphera
                 });
             })
             .expect("peripherals already active");
+    }
+
+    pub fn pulse_vision_match(&self, now: u32) {
+        let _ = self.runtime.try_with(|slot| {
+            if let Some(rt) = slot.as_mut() {
+                rt.lights.pulse_match(now);
+            }
+        });
     }
 }
 
@@ -293,6 +304,12 @@ impl<B: ClockBackend, I: ExtraInputs, T: TouchScreen, L: LightOutputs> Runtime<B
                 }
                 self.refresh_clock();
             }
+            Action::VisionToggleRun => {
+                panel.record_vision_intent(crate::VisionIntent::ToggleRun);
+            }
+            Action::VisionEnrollNext => {
+                panel.record_vision_intent(crate::VisionIntent::EnrollNext);
+            }
         }
     }
 
@@ -362,7 +379,13 @@ impl<B: ClockBackend, I: ExtraInputs, T: TouchScreen, L: LightOutputs> Runtime<B
                 }
             }
         } else if let Some(action) = self.last_pixel.and_then(|(x, y)| {
-            hit_test_with_link(self.view.page, x, y, cfg!(feature = "panel-link"))
+            hit_test_with_vision(
+                self.view.page,
+                x,
+                y,
+                cfg!(feature = "panel-link"),
+                cfg!(feature = "panel-link"),
+            )
         }) {
             self.apply(action, now, panel, sensors);
         }

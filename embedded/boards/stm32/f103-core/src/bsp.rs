@@ -84,12 +84,15 @@ fn with_controls<T>(f: impl FnOnce(&mut Controls) -> Result<T, HalError>) -> Res
 fn header_pin(pin: u8) -> bool {
     let n = pin % 16;
     match pin / 16 {
-        0 => n <= 10, // PA11..15 USB, SWD, JTAG
+        0 => {
+            n <= 10
+                && !(cfg!(all(feature = "panel-link", not(feature = "qemu"))) && matches!(n, 2 | 3))
+        } // PA11..15 USB, SWD, JTAG; PA2/3 USART2 vision link on hardware
         1 => n >= 5 && !(cfg!(feature = "panel-link") && matches!(n, 10 | 11)), // USART3 link pins
-        2 => n < 8 || n == 13, // PC8..12 SDIO, PC14/15 LSE
-        3 => matches!(n, 3 | 6 | 7), // PD2 SDIO CMD
-        4 => (2..=6).contains(&n), // PE0/1 byte enables, PE7..15 data
-        5 => (6..=8).contains(&n), // PF9..11 touch
+        2 => n < 8 || n == 13,                  // PC8..12 SDIO, PC14/15 LSE
+        3 => matches!(n, 3 | 6 | 7),            // PD2 SDIO CMD
+        4 => (2..=6).contains(&n),              // PE0/1 byte enables, PE7..15 data
+        5 => (6..=8).contains(&n),              // PF9..11 touch
         6 => matches!(n, 6..=9 | 11 | 13..=15), // PG10 SRAM NE3, PG12 LCD NE4
         _ => false,
     }
@@ -133,6 +136,10 @@ pub fn init() -> Board {
         (B.pin(10), Owner::BOARD),
         #[cfg(feature = "panel-link")]
         (B.pin(11), Owner::BOARD),
+        #[cfg(all(feature = "panel-link", not(feature = "qemu")))]
+        (A.pin(2), Owner::BOARD),
+        #[cfg(all(feature = "panel-link", not(feature = "qemu")))]
+        (A.pin(3), Owner::BOARD),
         #[cfg(feature = "panel")]
         (F.pin(8), Owner::ADC),
         (B.pin(6), Owner::I2C),
@@ -277,7 +284,7 @@ fn command(args: &str, out: &mut dyn core::fmt::Write) {
             let count = if args == "log" {
                 Some(8)
             } else {
-                args[9..].trim().parse::<u32>().ok()
+                args.get(9..).unwrap_or("").trim().parse::<u32>().ok()
             };
             let Some(n @ 1..=512) = count else {
                 let _ = writeln!(out, "Usage: board log tail 1..512");
@@ -312,7 +319,7 @@ fn command(args: &str, out: &mut dyn core::fmt::Write) {
     }
     if args == "lcd" || args.starts_with("lcd ") {
         #[cfg(feature = "tft-display")]
-        DISPLAY.command(args[3..].trim(), out);
+        DISPLAY.command(args.get(3..).unwrap_or("").trim(), out);
         #[cfg(all(not(feature = "tft-display"), feature = "qemu"))]
         let _ = writeln!(out, "TFT unavailable in QEMU");
         #[cfg(all(not(feature = "tft-display"), not(feature = "qemu")))]
@@ -321,7 +328,7 @@ fn command(args: &str, out: &mut dyn core::fmt::Write) {
     }
     #[cfg(all(feature = "panel", not(feature = "qemu")))]
     if args == "sram" || args.starts_with("sram ") {
-        extmem::command(args[4..].trim(), out);
+        extmem::command(args.get(4..).unwrap_or("").trim(), out);
         return;
     }
     #[cfg(any(

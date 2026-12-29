@@ -321,9 +321,8 @@ impl Controller {
                 if let Some(target) = ascii_target {
                     if self.state == State::Balancing && !self.link.online(s.now_ms) {
                         if let Some(d) = self.direct.as_mut() {
-                            d.ascii_until_ms = (target != [0, 0]).then(|| {
-                                s.now_ms.wrapping_add(direct::ASCII_REMOTE_TIMEOUT_MS)
-                            });
+                            d.ascii_until_ms = (target != [0, 0])
+                                .then(|| s.now_ms.wrapping_add(direct::ASCII_REMOTE_TIMEOUT_MS));
                             d.set_motion(target != [0, 0], self.config.gains[2]);
                         }
                         self.loops.set_target(target);

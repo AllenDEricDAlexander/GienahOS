@@ -200,8 +200,11 @@ struct Runtime {
 impl Runtime {
     fn step(&mut self, now: u32) {
         let began = DWT::cycle_count();
-        let (packet, imu_ok) =
-            interrupt::free(|cs| FEED.borrow(cs).borrow_mut().take(now, began, self.cycles_per_ms));
+        let (packet, imu_ok) = interrupt::free(|cs| {
+            FEED.borrow(cs)
+                .borrow_mut()
+                .take(now, began, self.cycles_per_ms)
+        });
         // Schematic R10=10k / R11=3.3k on PA0, ADC12 with Vref=3.3V:
         // 4095 counts corresponds to 13.300 V at the battery terminals.
         // Take the median of 3 rapid conversions to reject 72 kHz TB6612

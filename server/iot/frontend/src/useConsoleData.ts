@@ -5,7 +5,7 @@ import type {
   FirmwareSummary, OtaJobView, StatsResponse, WifiProbeSnapshot,
 } from './types';
 import type {
-  CursorPage, LinkEventRecord, LinkState, PanelCommand, PanelHistoryPoint, PanelState,
+  CursorPage, LinkEventRecord, LinkState, PanelCommand, PanelHistoryPoint, PanelState, VisionState,
 } from './panel/types';
 
 interface ResourceValues {
@@ -23,6 +23,7 @@ interface ResourceValues {
   link: LinkState;
   linkEvents: CursorPage<LinkEventRecord>;
   panelCommands: CursorPage<PanelCommand>;
+  vision: VisionState;
 }
 
 export type ResourceKey = keyof ResourceValues;
@@ -55,6 +56,7 @@ function paths(device: string): Record<ResourceKey, string> {
     link: base + '/link',
     linkEvents: base + '/link/events?limit=100',
     panelCommands: base + '/panel/commands?limit=100',
+    vision: base + '/panel/vision',
   };
 }
 
@@ -66,12 +68,12 @@ function initialResources(): Resources {
     presence: entry, stats: entry, status: entry, commands: entry,
     events: entry, diagnostics: entry, firmwares: entry, otaJobs: entry,
     wifi: entry, panel: entry, history: entry, link: entry,
-    linkEvents: entry, panelCommands: entry,
+    linkEvents: entry, panelCommands: entry, vision: entry,
   };
 }
 
 const eventResources: Record<string, readonly ResourceKey[]> = {
-  presence: ['status', 'presence', 'panel', 'link'],
+  presence: ['status', 'presence', 'panel', 'link', 'vision'],
   status: ['status', 'presence', 'panel'],
   visits: ['stats'],
   command: ['commands'],
@@ -86,11 +88,13 @@ const eventResources: Record<string, readonly ResourceKey[]> = {
   link: ['link'],
   'link-events': ['linkEvents'],
   'panel-command': ['panelCommands', 'panel'],
+  vision: ['vision'],
 };
 
 function throttleMs(key: ResourceKey) {
   if (key === 'history') return 5000;
   if (key === 'linkEvents') return 1500;
+  if (key === 'vision') return 220;
   return 450;
 }
 

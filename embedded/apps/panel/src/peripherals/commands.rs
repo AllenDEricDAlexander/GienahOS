@@ -37,6 +37,7 @@ impl Report {
             Page::Clock => "clock",
             Page::EditClock => "edit",
             Page::Communication => "communication",
+            Page::Vision => "vision",
         };
         let mode = match v.mode {
             0 => "off",
@@ -157,6 +158,8 @@ impl<B: ClockBackend, I: ExtraInputs, T: TouchScreen, L: LightOutputs> Runtime<B
             "page clock" => Action::Page(Page::Clock),
             #[cfg(feature = "panel-link")]
             "page communication" => Action::Page(Page::Communication),
+            #[cfg(feature = "panel-link")]
+            "page vision" | "page cam" => Action::Page(Page::Vision),
             "mode off" => Action::SetMode(0),
             "mode on" => Action::SetMode(1),
             "mode chase" => Action::SetMode(2),
@@ -362,7 +365,7 @@ impl<B: ClockBackend, I: ExtraInputs, T: TouchScreen, L: LightOutputs> Periphera
     pub fn command(&self, args: &str, out: &mut dyn Write) {
         let args = args.trim();
         if args == "config" || args.starts_with("config ") {
-            self.config_command(args[6..].trim(), out);
+            self.config_command(args.get(6..).unwrap_or("").trim(), out);
             return;
         }
         if args == "touch save" {

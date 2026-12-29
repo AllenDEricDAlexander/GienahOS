@@ -558,3 +558,128 @@ fn first_handshake_after_a_reset_starts_at_a_frame_boundary() {
     assert!(tx.write(&mut io, &ping));
     assert_ne!(io.0[0], 0);
 }
+
+#[test]
+fn vision_rows_assemble_strips_and_commands_round_trip_without_starving_heartbeats() {
+    use crate::panel_link::{
+        rgb332_to_rgb565, write_base64_strip, GatewayVision, PanelVisionSource, VisionAck,
+        VisionCmdKind, VisionCommand, VisionMeta, VisionMode, VisionRow, VisionStatus,
+        VISION_STRIP_BYTES, VISION_STRIP_ROWS, VISION_WIDTH,
+    };
+
+    assert_eq!(rgb332_to_rgb565(0x00), 0x0000);
+    assert_eq!(rgb332_to_rgb565(0xff), 0xffff);
+    assert_eq!(rgb332_to_rgb565(0xe0), 0xf800);
+
+    struct MockVision {
+        meta: Option<VisionMeta>,
+        next_row: u8,
+        last_cmd: Option<VisionCommand>,
+    }
+    impl PanelVisionSource for MockVision {
+        fn take_meta(&mut self, _: u32) -> Option<VisionMeta> {
+            self.meta.take()
+        }
+        fn take_row(&mut self, _: u32) -> Option<VisionRow> {
+            if self.next_row >= VISION_STRIP_ROWS as u8 {
+                return None;
+            }
+            let row = self.next_row;
+            self.next_row += 1;
+            let mut pixels = [0u8; VISION_WIDTH];
+            for (i, p) in pixels.iter_mut().enumerate() {
+                *p = row.wrapping_mul(17).wrapping_add(i as u8);
+            }
+            Some(VisionRow {
+                frame_id: 9,
+                row,
+                flags: 1,
+                pixels,
+            })
+        }
+        fn take_ack(&mut self, _: u32) -> Option<VisionAck> {
+            None
+        }
+        fn handle_command(&mut self, _: u32, cmd: VisionCommand) -> Option<VisionAck> {
+            self.last_cmd = Some(cmd);
+            Some(VisionAck {
+                seq: cmd.seq,
+                result: 0,
+                active_mode: match cmd.kind {
+                    VisionCmdKind::Idle => VisionMode::Idle,
+                    VisionCmdKind::Detect => VisionMode::Detect,
+                    VisionCmdKind::Enroll => VisionMode::Enroll,
+                    _ => VisionMode::Recog,
+                },
+            })
+        }
+    }
+
+    let mut panel_ep = panel();
+    let mut gateway_ep = GatewayEndpoint::new(45);
+    let mut history = SampleHistory::new();
+    let mut gw_vision = GatewayVision::new();
+    let mut panel_vision = MockVision {
+        meta: Some(VisionMeta {
+            frame_id: 9,
+            mode: VisionMode::Recog,
+            status: VisionStatus::Match,
+            uid: 1,
+            enroll_step: 0,
+            db_count: 2,
+            fps_tenths: 185,
+            dist: 6420,
+            box_rect: Some([20, 10, 28, 34]),
+        }),
+        next_row: 0,
+        last_cmd: None,
+    };
+    let mut p_io = Io::default();
+    let mut g_io = Io::default();
+    let net = GatewayStatus {
+        wifi: true,
+        mqtt: true,
+        rssi: -52,
+        ..Default::default()
+    };
+
+    for t in (0..=150).step_by(5) {
+        gateway_ep.poll_with_vision(t, &mut g_io, net, &mut gw_vision, |_| {});
+        p_io.deliver(&mut g_io);
+        panel_ep.poll_with_vision(t, &mut p_io, &mut history, &mut panel_vision);
+        g_io.deliver(&mut p_io);
+    }
+
+    let meta = gw_vision.meta(150).expect("vision metadata received");
+    assert_eq!(meta.uid, 1);
+    assert_eq!(meta.status, VisionStatus::Match);
+    assert_eq!(meta.box_rect, Some([20, 10, 28, 34]));
+
+    let strip = gw_vision.ready_strip(150).expect("6-row strip assembled");
+    assert_eq!((strip.frame_id, strip.strip), (9, 0));
+    assert_eq!(strip.pixels.len(), VISION_STRIP_BYTES);
+    assert_eq!(strip.pixels[VISION_WIDTH + 3], 17 + 3);
+
+    let mut b64 = std::string::String::new();
+    write_base64_strip(&strip.pixels, &mut b64).unwrap();
+    assert_eq!(b64.len(), 640);
+
+    let cmd_seq = gw_vision.enqueue_command(VisionCmdKind::Enroll, 2).unwrap();
+    for t in (155..=175).step_by(5) {
+        gateway_ep.poll_with_vision(t, &mut g_io, net, &mut gw_vision, |_| {});
+        p_io.deliver(&mut g_io);
+        panel_ep.poll_with_vision(t, &mut p_io, &mut history, &mut panel_vision);
+        g_io.deliver(&mut p_io);
+    }
+    assert_eq!(
+        panel_vision.last_cmd,
+        Some(VisionCommand {
+            kind: VisionCmdKind::Enroll,
+            arg: 2,
+            seq: cmd_seq,
+        })
+    );
+    let (_, ack) = gw_vision.last_ack().expect("vision ack received");
+    assert_eq!(ack.seq, cmd_seq);
+    assert_eq!(ack.active_mode, VisionMode::Enroll);
+}

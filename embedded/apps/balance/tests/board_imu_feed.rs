@@ -65,7 +65,15 @@ fn an_unconsumed_stale_or_corrupt_packet_cannot_power_a_boot() {
         if failed {
             stream.fail();
         }
-        let (p, live) = stream.take(if failed { 6 } else { 5 + imu_feed::TIMEOUT_MS + 5 }, 6, 1);
+        let (p, live) = stream.take(
+            if failed {
+                6
+            } else {
+                5 + imu_feed::TIMEOUT_MS + 5
+            },
+            6,
+            1,
+        );
         assert!(p.is_none() && !live);
     }
 }
@@ -143,7 +151,11 @@ fn recoverable_stream_expires_at_35ms_and_recovers_on_subsequent_publish() {
         assert_eq!(stream.stale_count(), 2);
         assert_eq!(stream.recoveries(), 1);
 
-        stream.publish(t_rec.wrapping_add(40), c_rec.wrapping_add(40 * HZ), frame(99));
+        stream.publish(
+            t_rec.wrapping_add(40),
+            c_rec.wrapping_add(40 * HZ),
+            frame(99),
+        );
         assert_eq!(stream.recoveries(), 2);
         let (p, live) = stream.take(t_rec.wrapping_add(41), c_rec.wrapping_add(41 * HZ), HZ);
         assert!(live);

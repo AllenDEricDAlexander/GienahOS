@@ -51,6 +51,8 @@ mod panel_uart;
 mod rx;
 #[cfg(any(test, all(target_arch = "arm", not(feature = "qemu"))))]
 mod rx_queue;
+#[cfg(all(feature = "panel-uart", target_arch = "arm", not(feature = "qemu")))]
+pub use panel_uart::VisionUart;
 #[cfg(all(feature = "panel-uart", target_arch = "arm"))]
 pub use panel_uart::{PanelUart, PanelUartStats};
 #[cfg(all(

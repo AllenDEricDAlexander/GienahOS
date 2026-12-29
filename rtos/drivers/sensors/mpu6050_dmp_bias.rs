@@ -279,7 +279,7 @@ fn shift_passes(measured: f32, code: u8, base: f32, factor: f32, low: f32, high:
     for _ in 1..code {
         factory *= factor;
     }
-    (measured / factory - 1.0).abs() <= 0.14
+    f32::from_bits((measured / factory - 1.0).to_bits() & 0x7fff_ffff) <= 0.14
 }
 
 fn accel_self_test(regular: Biases, stimulated: Biases, trim: [u8; 4]) -> u8 {

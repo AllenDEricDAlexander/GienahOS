@@ -1,7 +1,11 @@
 //! Panel endpoint, including bounded event history and network-state display.
 use super::transport::{word, GatewayStatus, PanelCounters, PanelIo, Port};
 use super::{Event, Frame, Role, Sample, Session, Status, GATEWAY_STATUS, LINK_STATS, RESULT};
-use super::{SampleHistory, HISTORY, HISTORY_READ, HISTORY_REPLY, SAMPLE};
+use super::{
+    PanelVisionSource, SampleHistory, VisionAck, VisionCommand, VisionMeta, VisionRow, HISTORY,
+    HISTORY_READ, HISTORY_REPLY, SAMPLE, VISION, VISION_ACK, VISION_CMD, VISION_META, VISION_ROW,
+    VISION_ROW_PACE_MS,
+};
 use crate::panel_wire::MAX_PAYLOAD;
 
 const STATUS_STALE_MS: u32 = 3_000;
@@ -97,6 +101,8 @@ pub struct PanelEndpoint {
     event_id: u32,
     active_epoch: u32,
     last_heartbeat: Option<u32>,
+    vision_seq: u16,
+    last_vision_row_ms: Option<u32>,
 }
 
 impl PanelEndpoint {
@@ -110,6 +116,8 @@ impl PanelEndpoint {
             event_id: 0,
             active_epoch: 0,
             last_heartbeat: None,
+            vision_seq: 0,
+            last_vision_row_ms: None,
         }
     }
 
@@ -242,7 +250,7 @@ impl PanelEndpoint {
     }
 
     pub fn poll(&mut self, now: u32, io: &mut impl PanelIo) {
-        self.poll_inner(now, io, None);
+        self.poll_inner::<NoVision>(now, io, None, None);
     }
 
     /// Supply the same task-owned buffer on every poll. Only these panels
@@ -253,19 +261,39 @@ impl PanelEndpoint {
         io: &mut impl PanelIo,
         history: &mut SampleHistory,
     ) {
-        self.poll_inner(now, io, Some(history));
+        self.poll_inner::<NoVision>(now, io, Some(history), None);
     }
 
-    fn poll_inner(
+    /// Poll with both sample history and an OpenMV vision coprocessor bridge.
+    pub fn poll_with_vision<V: PanelVisionSource>(
+        &mut self,
+        now: u32,
+        io: &mut impl PanelIo,
+        history: &mut SampleHistory,
+        vision: &mut V,
+    ) {
+        self.poll_inner(now, io, Some(history), Some(vision));
+    }
+
+    fn next_vision_seq(&mut self) -> u16 {
+        self.vision_seq = self.vision_seq.wrapping_add(1).max(1);
+        self.vision_seq
+    }
+
+    fn poll_inner<V: PanelVisionSource>(
         &mut self,
         now: u32,
         io: &mut impl PanelIo,
         mut history: Option<&mut SampleHistory>,
+        mut vision: Option<&mut V>,
     ) {
-        self.session.offered = super::DIAGNOSTICS | if history.is_some() { HISTORY } else { 0 };
+        self.session.offered = super::DIAGNOSTICS
+            | if history.is_some() { HISTORY } else { 0 }
+            | if vision.is_some() { VISION } else { 0 };
         self.session.poll(now);
         self.on_link_change(now);
         let before = self.counters();
+        let mut sent_reply = false;
         let mut input = [0; 160];
         let len = self.port.read(io, &mut input);
         for &byte in &input[..len] {
@@ -288,11 +316,29 @@ impl PanelEndpoint {
                     continue;
                 };
                 self.session.send(HISTORY_REPLY, f.seq, &out[..len])
+            } else if f.kind == VISION_CMD && self.session.capabilities & VISION != 0 {
+                let Some(raw_cmd) = self.session.extra(now, &f) else {
+                    continue;
+                };
+                let Some(cmd) = VisionCommand::decode(raw_cmd) else {
+                    self.session.counters.invalid += 1;
+                    continue;
+                };
+                if let Some(ack) = vision
+                    .as_deref_mut()
+                    .and_then(|v| v.handle_command(now, cmd))
+                {
+                    let seq = self.next_vision_seq();
+                    self.session.send(VISION_ACK, seq, &ack.encode())
+                } else {
+                    Event::None
+                }
             } else {
                 self.session.receive(now, &f)
             };
             self.on_link_change(now);
             if let Event::Tx(tx) = reply {
+                sent_reply = true;
                 if tx.kind == SAMPLE && self.session.capabilities & HISTORY != 0 {
                     if let Some(h) = history.as_deref_mut() {
                         h.observe(self.session.epoch(), tx.payload());
@@ -313,6 +359,38 @@ impl PanelEndpoint {
                 }
             }
         }
+        // Only drip vision packets when no control/heartbeat reply used this
+        // poll turn, keeping PING/SAMPLE and SET/RESULT deterministic.
+        if !sent_reply && self.session.online(now) && self.session.capabilities & VISION != 0 {
+            if let Some(v) = vision.as_deref_mut() {
+                let mut vbuf = [0u8; VisionRow::SIZE];
+                let pkt = if let Some(ack) = v.take_ack(now) {
+                    vbuf[..VisionAck::SIZE].copy_from_slice(&ack.encode());
+                    Some((VISION_ACK, VisionAck::SIZE))
+                } else if let Some(meta) = v.take_meta(now) {
+                    vbuf[..VisionMeta::SIZE].copy_from_slice(&meta.encode());
+                    Some((VISION_META, VisionMeta::SIZE))
+                } else if self
+                    .last_vision_row_ms
+                    .map_or(true, |last| now.wrapping_sub(last) >= VISION_ROW_PACE_MS)
+                {
+                    v.take_row(now).map(|row| {
+                        vbuf.copy_from_slice(&row.encode());
+                        (VISION_ROW, VisionRow::SIZE)
+                    })
+                } else {
+                    None
+                };
+                if let Some((kind, len)) = pkt {
+                    let seq = self.next_vision_seq();
+                    if let Event::Tx(tx) = self.session.send(kind, seq, &vbuf[..len]) {
+                        if self.port.write(io, &tx) && kind == VISION_ROW {
+                            self.last_vision_row_ms = Some(now);
+                        }
+                    }
+                }
+            }
+        }
         self.last_heartbeat = self.session.last_rx.or(self.last_heartbeat);
         let after = self.counters();
         for (kind, prev, current) in [
@@ -325,5 +403,21 @@ impl PanelEndpoint {
                 self.record(now, kind, 0, current);
             }
         }
+    }
+}
+
+struct NoVision;
+impl PanelVisionSource for NoVision {
+    fn take_meta(&mut self, _: u32) -> Option<super::VisionMeta> {
+        None
+    }
+    fn take_row(&mut self, _: u32) -> Option<super::VisionRow> {
+        None
+    }
+    fn take_ack(&mut self, _: u32) -> Option<super::VisionAck> {
+        None
+    }
+    fn handle_command(&mut self, _: u32, _: VisionCommand) -> Option<super::VisionAck> {
+        None
     }
 }

@@ -22,6 +22,8 @@ pub const TOPIC_HISTORY: &str = topic!("panel/history");
 pub const TOPIC_LINK_METRICS: &str = topic!("link/metrics");
 #[cfg(feature = "panel-link")]
 pub const TOPIC_LINK_EVENTS: &str = topic!("link/events");
+#[cfg(feature = "panel-link")]
+pub const TOPIC_VISION: &str = topic!("panel/vision");
 
 pub const MQTT_RETRY_MS: u32 = 5_000;
 pub const MQTT_SYNC_MS: u32 = 30_000;

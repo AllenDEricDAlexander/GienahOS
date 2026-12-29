@@ -41,7 +41,11 @@ async fn full_end_to_end_rust_axum_mqtt_diagnostics_and_ota() {
         .unwrap();
 
     // 1. Unauthenticated request must return 401
-    let unauth = http.get(format!("{}/api/stats", base)).send().await.unwrap();
+    let unauth = http
+        .get(format!("{}/api/stats", base))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
 
     // 2. Login with default admin / 123456
@@ -57,7 +61,11 @@ async fn full_end_to_end_rust_axum_mqtt_diagnostics_and_ota() {
     assert_eq!(login_json["passwordChanged"], Value::Bool(false));
 
     // Before changing default password, protected routes return 403
-    let forbidden = http.get(format!("{}/api/stats", base)).send().await.unwrap();
+    let forbidden = http
+        .get(format!("{}/api/stats", base))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
 
     // Change default password with CSRF header
@@ -374,11 +382,10 @@ async fn full_end_to_end_rust_axum_mqtt_diagnostics_and_ota() {
     let gnse_fw: FirmwareSummary = http
         .post(format!("{}/api/ota/firmware", base))
         .header("X-CSRF-Token", &csrf)
-        .multipart(
-            Form::new()
-                .text("version", "2.1.0-gienah")
-                .part("file", Part::bytes(gnse_bin.clone()).file_name("sdk_update.bin")),
-        )
+        .multipart(Form::new().text("version", "2.1.0-gienah").part(
+            "file",
+            Part::bytes(gnse_bin.clone()).file_name("sdk_update.bin"),
+        ))
         .send()
         .await
         .unwrap()

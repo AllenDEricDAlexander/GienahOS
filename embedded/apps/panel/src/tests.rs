@@ -312,3 +312,25 @@ fn page_holds_are_once_only_and_cancel_on_emergency() {
     press(&panel, t(3040), KEY_UP);
     assert_eq!(status(&panel).mode, Mode::Off);
 }
+
+#[test]
+fn short_chime_pulses_buzzer_for_90ms_and_respects_mute() {
+    let p = Panel::new();
+    let mut out = (false, false);
+    p.drive(100, |a, b| out = (a, b));
+    assert!(!out.1);
+
+    p.beep_short(120);
+    p.drive(125, |a, b| out = (a, b));
+    assert!(out.1);
+    p.drive(209, |a, b| out = (a, b));
+    assert!(out.1);
+    p.drive(210, |a, b| out = (a, b));
+    assert!(!out.1);
+
+    // Muted panel ignores short recognition chimes.
+    p.mute();
+    p.beep_short(300);
+    p.drive(310, |a, b| out = (a, b));
+    assert_eq!(out, (false, false));
+}

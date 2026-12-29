@@ -8,6 +8,7 @@ use crate::panel::models::{
     EventQuery, HistoryPoint, Identity, LinkEventRecord, LinkView, MinutePoint, Page, PageQuery,
     PanelCommand, PanelView,
 };
+use crate::panel::vision::{VisionCommandReply, VisionView};
 use crate::services::{resolve_lan_base_url, ApiError, AppState};
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Extension, Multipart, Path, Query, Request, State};
@@ -89,6 +90,10 @@ pub fn build_router(
             "/api/devices/{device_id}/panel/brightness",
             post(panel_brightness),
         )
+        .route(
+            "/api/devices/{device_id}/panel/vision",
+            get(panel_vision).post(panel_vision_command),
+        )
         .route("/api/devices/{device_id}/link", get(panel_link))
         .route("/api/devices/{device_id}/link/events", get(panel_events))
         .route("/api/devices/{device_id}/self-test", post(self_test))
@@ -104,7 +109,10 @@ pub fn build_router(
             get(list_firmwares).post(upload_firmware),
         )
         .route("/api/ota/firmware/{firmware_id}", delete(delete_firmware))
-        .route("/api/ota/devices/{device_id}/upgrade", post(trigger_upgrade))
+        .route(
+            "/api/ota/devices/{device_id}/upgrade",
+            post(trigger_upgrade),
+        )
         .route("/api/ota/jobs", get(list_ota_jobs))
         .route("/api/ota/download/{job_id}", get(download_firmware))
         .route("/api/wifi/{device_id}", get(get_wifi_snapshot))
@@ -556,6 +564,41 @@ async fn panel_brightness(
     result.map(|cmd| (StatusCode::ACCEPTED, Json(cmd)))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct VisionCommandRequest {
+    action: String,
+    #[serde(default)]
+    uid: u8,
+    #[serde(default, deserialize_with = "deserialize_expected_identity")]
+    expected_identity: Option<Identity>,
+}
+
+async fn panel_vision(
+    State(state): State<Arc<AppState>>,
+    Path(device_id): Path<String>,
+) -> Result<Json<VisionView>, ApiError> {
+    state.panel.vision(&device_id).map(Json)
+}
+
+async fn panel_vision_command(
+    State(state): State<Arc<AppState>>,
+    Path(device_id): Path<String>,
+    Json(body): Json<VisionCommandRequest>,
+) -> Result<(StatusCode, Json<VisionCommandReply>), ApiError> {
+    let publisher = state.publisher()?;
+    let reply = state.panel.submit_vision(
+        publisher.as_ref(),
+        &device_id,
+        &body.action,
+        body.uid,
+        body.expected_identity,
+    )?;
+    state.notify("link-events", Some(device_id.clone()));
+    state.notify("vision", Some(device_id));
+    Ok((StatusCode::ACCEPTED, Json(reply)))
+}
+
 async fn self_test(
     State(state): State<Arc<AppState>>,
     Path(device_id): Path<String>,
@@ -693,11 +736,7 @@ async fn trigger_upgrade(
 ) -> Result<Json<OtaJobView>, ApiError> {
     let publisher = state.publisher()?;
     let req_host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
-    let base_url = resolve_lan_base_url(
-        body.download_host.as_deref(),
-        req_host,
-        state.http_port(),
-    );
+    let base_url = resolve_lan_base_url(body.download_host.as_deref(), req_host, state.http_port());
     let view = state.ota.trigger_upgrade(
         &state.presence,
         &state.diagnostics,
@@ -771,10 +810,9 @@ async fn trigger_wifi_scan(
     Path(device_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     let publisher = state.publisher()?;
-    let cmd_id =
-        state
-            .wifi_probe
-            .trigger_scan(&state.presence, publisher.as_ref(), &device_id)?;
+    let cmd_id = state
+        .wifi_probe
+        .trigger_scan(&state.presence, publisher.as_ref(), &device_id)?;
     Ok(Json(json!({ "ok": true, "commandId": cmd_id })))
 }
 

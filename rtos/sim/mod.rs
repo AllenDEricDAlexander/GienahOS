@@ -160,7 +160,10 @@ impl SerialRead for VirtualAtUart {
 fn cmd_plug(args: &str, out: &mut dyn Write) {
     let trimmed = args.trim();
     let (dev, state_s) = match trimmed.find(' ') {
-        Some(i) => (&trimmed[..i], trimmed[i + 1..].trim()),
+        Some(i) => (
+            trimmed.get(..i).unwrap_or(""),
+            trimmed.get(i + 1..).unwrap_or("").trim(),
+        ),
         None => (trimmed, ""),
     };
     let on = match state_s {

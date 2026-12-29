@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Cable, RefreshCw, Radio } from 'lucide-react';
 import type { Refresh, Resources } from '../useConsoleData';
 import { BrightnessControl } from './BrightnessControl';
+import { VisionCard } from './VisionCard';
 import { HistoryChart } from './HistoryChart';
 import { MinuteHistory } from './MinuteHistory';
 import { LinkDiagnostics, useLinkObservations } from './LinkDiagnostics';
@@ -77,6 +78,8 @@ export function PanelDashboard({ activeTab, deviceId, csrfToken, resources: r, c
     <ChainTopology panel={panel} status={r.status.value}
       link={metricsStale ? null : r.link.value?.metrics ?? null} connection={connection}/>
     {alerts}
+    <VisionCard deviceId={deviceId} csrfToken={csrfToken} panel={panel} vision={r.vision.value}
+      canSend={connected} unavailableReason={unavailableReason} refresh={refresh} onAuthError={onAuthError}/>
     <div className="panel-two-col panel-overview-grid">
       <div className="panel-stack">
         {chart}

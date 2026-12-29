@@ -74,6 +74,11 @@ const link = {
     ...identity, gatewayTick: 1000, rxBytes: 34, txBytes: 56, rxFrames: 7, txFrames: 8,
     historyPending: 12, historyCapacity: 180, historyReplayed: 7, historyDropped: 2,
 };
+const vision = {
+    ...identity, online: true, frame: 12, mode: 'RECOG', status: 'MATCH',
+    uid: 1, step: 0, db: 2, fps: 185, dist: 6420, box: [20, 12, 28, 34],
+    strip: 0, b64: 'A'.repeat(640),
+};
 const errors = [];
 let statusFail = false;
 const sandbox = {
@@ -87,6 +92,7 @@ const sandbox = {
             '/api/status': status,
             '/api/panel': panel,
             '/api/link': link,
+            '/api/vision': vision,
         }[path];
         assert(response, 'unexpected fetch ' + path);
         return { ok:true, status:200, json:async () => structuredClone(response) };
@@ -95,7 +101,7 @@ const sandbox = {
 sandbox.window = sandbox;
 
 // Insert the test driver into the IIFE without modifying the shipped asset.
-const script = fixture.scripts[0].replace(/\}\)\(\);\s*$/, 'globalThis.driver={render,pollPanel,pollMetrics};\n})();');
+const script = fixture.scripts[0].replace(/\}\)\(\);\s*$/, 'globalThis.driver={render,pollPanel,pollMetrics,pollVision};\n})();');
 assert.notEqual(script, fixture.scripts[0]);
 vm.runInNewContext(script, sandbox);
 vm.runInNewContext(fixture.scripts[1], sandbox);
@@ -110,7 +116,10 @@ const mqtt = elements.mqttPill;
 
     await sandbox.load();
     await sandbox.driver.pollPanel();
+    await sandbox.driver.pollVision();
     sandbox.driver.render();
+    assert.equal(value('panelVisionBadge'), '已识别 s1');
+    assert.equal(value('panelVisionSummary'), '熟人匹配 · s1');
     assert.equal(errors.length,0,errors.join('; '));
     assert.equal(value('wifiPill'), 'Wi-Fi 在线');
     assert.equal(value('panelWifi'), 'Wi-Fi 已连接');
@@ -185,7 +194,10 @@ const mqtt = elements.mqttPill;
     assert(apply.disabled);
     await sandbox.load();
     await sandbox.driver.pollPanel();
+    await sandbox.driver.pollVision();
     sandbox.driver.render();
+    assert.equal(value('panelVisionBadge'), '已识别 s1');
+    assert.equal(value('panelVisionSummary'), '熟人匹配 · s1');
     assert(!apply.disabled);
 
     // Even with an HTTP result outstanding, age-based rendering expires a

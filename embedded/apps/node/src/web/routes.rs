@@ -80,8 +80,10 @@ pub(super) fn handle_http_request_with_proof(
     let action = with_iot_state(|st| match (req.method, req.path) {
         (HttpMethod::Get, "/favicon.ico") => HttpAction::Empty204,
         #[cfg(feature = "panel-link")]
-        (HttpMethod::Get, "/api/panel" | "/api/link" | "/api/link/events")
-        | (HttpMethod::Post, "/api/panel/brightness") => panel_request(st, req, now_ms, body_out),
+        (HttpMethod::Get, "/api/panel" | "/api/link" | "/api/link/events" | "/api/vision")
+        | (HttpMethod::Post, "/api/panel/brightness" | "/api/vision/command") => {
+            panel_request(st, req, now_ms, body_out)
+        }
         #[cfg(feature = "panel-link")]
         (HttpMethod::Get, path)
             if path.starts_with("/api/link/events/")
@@ -456,7 +458,11 @@ pub(super) fn handle_http_request_with_proof(
             #[cfg(feature = "ota")]
             {
                 if !station.connected {
-                    return json_err_into(body_out, 409, "设备尚未连接上游 Wi-Fi，请改用本地文件直传");
+                    return json_err_into(
+                        body_out,
+                        409,
+                        "设备尚未连接上游 Wi-Fi，请改用本地文件直传",
+                    );
                 }
                 if st.changing_network() || st.ota_busy() {
                     return json_err_into(body_out, 409, "正在切换网络或执行升级，请稍后再试");
@@ -609,7 +615,7 @@ fn panel_request(
         if st.changing_network() || st.ota_busy() {
             return json_err_into(out, 409, "网关忙，请稍后重试");
         }
-        crate::panel::web::submit(now, req.body, out)
+        crate::panel::web::submit(now, req.path, req.body, out)
     } else {
         crate::panel::web::get(now, req.path, out)
     };

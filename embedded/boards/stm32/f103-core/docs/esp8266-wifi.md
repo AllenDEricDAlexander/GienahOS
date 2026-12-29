@@ -68,6 +68,14 @@ STM32 在业务层拥有联网能力。比如读取光照、通过网络上报�
 | 网关 → 面板 | PB11 / USART3_RX | GPIO15 / D8 / UART0_TX |
 | 参考地 | GND | GND |
 
+可选接入 **OpenMV4 Cam H7（`OV7725`）** 视觉协处理器时，烧录 [openmv/main.py](../openmv/main.py)，使用独立的 `USART2`（**230400、8N1、3.3 V**）连接，不影响 `USART1` Shell/升级与 `USART3` 网关链路：
+
+| 方向 | OpenMV4 H7 | STM32 |
+| --- | --- | --- |
+| 视觉帧 / 回执 → 面板 | P4 / UART3_TX | PA3 / USART2_RX（片内上拉，未接模块时静默） |
+| 调度指令 → OpenMV | P5 / UART3_RX | PA2 / USART2_TX |
+| 参考地 | GND | GND |
+
 - STM32 保留 USART1 PA9、PA10 供 USB_TTL、Shell 和引导恢复。USART3 按 PCLK1 计算波特率，独立预留引脚和 IRQ。PB13、PB14 已给 SPI2 Flash，禁用硬件 CTS/RTS。使用 [USART3 独立中断](../../../../../rtos/hal/stm32f1/src/panel_uart/hardware.rs)、1 KiB 接收环与 256 B 发送环，整帧入队，不占用点阵 DMA。[板级资源](../src/bsp.rs) · [ST 串口映射](https://www.st.com/resource/en/reference_manual/rm0008-stm32f103xx-advanced-armbased-32bit-mcus-stmicroelectronics.pdf#page=180)
 - ESP8266 ROM 下载仍用 GPIO1、GPIO3。应用初始化后切换 UART0 至 GPIO13、GPIO15，独占业务串口，停用同一串口的 Shell。常规诊断进入 RAM 日志，禁止把文本混到协议中。UART1 只有发送能力，GPIO2 还与 LED 共用。GPIO15 在复位采样时必须保持低，PB11 配置为无上拉高阻输入。自制板若要加隔离电路，先检查 GPIO5 与原 I²C 时钟的冲突。[乐鑫 UART 交换电路](https://documentation.espressif.com/esp8266_hardware_design_guidelines_en.pdf#page=16) · [启动电平](https://docs.espressif.com/projects/esptool/en/latest/esp8266/advanced-topics/boot-mode-selection.html) · [NodeMCU 引脚](https://github.com/esp8266/Arduino/blob/master/variants/nodemcu/pins_arduino.h)
 - [ESP 接收中断](../../../esp8266/onboard-wifi/csrc/panel_uart.c) 与 FIFO 搬运函数驻留 IRAM。1 KiB 接收环承接突发数据，SDK 每次回调先处理板间通信，再推进 HTTP 和 MQTT。发送只在 FIFO 可容纳整帧时进行。硬件错误、溢出及恢复会计数，遇到丢字节时重新寻找分帧边界。
@@ -104,8 +112,12 @@ COBS(version:u8 | kind:u8 | src_boot:u32 | dst_boot:u32 |
 | 0x22 HISTORY_READ | ESP → STM，起止面板 tick 各 4 B 和会话号 | 在开区间按时间读取第一条未确认的历史采样。读取操作不删除记录 |
 | 0x23 HISTORY_REPLY | STM → ESP，4 B 覆盖估计数，可选 52 B 采样和末尾会话号 | 回显查询序号，无采样表示该区间读完。历史帧不维持心跳，也不修改实时值 |
 | 0x11 RESULT | STM → ESP，状态、亮度、会话号 | 0 已应用，1 参数错误，2 忙，5 同序号内容冲突。值 255 表示未知。3 离线和 4 超时由网关本地判定 |
+| 0x30 VISION_META | OpenMV → STM → ESP，18 B 帧头/人脸框/身份/FPS 加会话号 | 协商能力位 `0x04` 后启用；在 STM32 触发 90 ms 短鸣（4 s 冷却，服从静音与 SOS 优先）及点阵绿勾 |
+| 0x31 VISION_ROW | OpenMV → STM → ESP，4 B 行头 + 80 B `RGB332` 像素加会话号 | 单行 88 B 载荷（线长 ≤ 106 B），面板至网关按 ≥ 12 ms 节流且优先级低于实时采样、控制回执与链路诊断 |
+| 0x32 VISION_CMD | ESP → STM → OpenMV，4 B 指令（`RECOG`/`DETECT`/`IDLE`/`ENROLL`/`CLEAR`）加会话号 | 支持 TFT 触控、STM32 `vision` 命令、ESP8266 本地网页与 Server 控制台双向调度 |
+| 0x33 VISION_ACK | OpenMV → STM → ESP，4 B 执行状态与模板人数加会话号 | 回传模式切换、人脸录入或清空结果 |
 
-基础协议测试的 HELLO 可使用空载荷，对应的 HELLO_ACK 只含会话号。产品按位协商诊断能力 `0x01` 和历史读取能力 `0x02`。一端未支持补传仍可沿用原有握手、实时通信和控制。STM32 使用芯片 UID 和备份域计数生成启动 ID。网关发出的会话号下限使面板失去备份电源、复用旧启动 ID 后仍须建立更高的新会话。只接受与当前网关启动关联的面板日志，跨会话补报时保留原始会话号。
+基础协议测试的 HELLO 可使用空载荷，对应的 HELLO_ACK 只含会话号。产品按位协商诊断能力 `0x01`、历史读取能力 `0x02` 和视觉流能力 `0x04`。一端未支持补传仍可沿用原有握手、实时通信和控制。STM32 使用芯片 UID 和备份域计数生成启动 ID。网关发出的会话号下限使面板失去备份电源、复用旧启动 ID 后仍须建立更高的新会话。只接受与当前网关启动关联的面板日志，跨会话补报时保留原始会话号。
 
 **命令可靠性。** 一次只允许一条未完成控制。350 ms 未获回执且请求仍有效时，沿用原序号重发，最多重试两次。接近过期的命令可能没有重试机会，已发出的请求仍可在原 1,050 ms 回执窗口内确认。相同请求只执行一次、重复返回缓存结果。对端重启、重连或序号用尽后重新建立会话，旧启动 ID、旧会话、迟到回执不得更改当前状态。上层用 `commandId` 关联设备、两个启动 ID、会话号与命令序号。跨会话禁止自动重发未确认操作。CRC 用于误码检测，不提供身份认证。
 
@@ -144,6 +156,7 @@ Server 默认监听 HTTP 8080 和 MQTT 1883，可用 [环境变量](../../../../
 | `POST /api/panel/brightness` | 表单 `value=57`，0–100 的整数。页面同时提交 `gatewayBoot`、`panelBoot` 与 `session`。成功受理返回 HTTP 202 与命令 ID |
 | `GET /api/panel/commands/{id}` | 查询网关命令状态、来源、序号与实际回执 |
 | `GET /api/link/events`、`GET /api/link/events/command/{id}` | 网关最近的全部事件或指定命令事件。每页最多 3 条，下一页在路径后追加 `/{nextBefore}` |
+| `GET /api/vision`、`POST /api/vision/command` | 拉取最近 6 行 `RGB332` Base64 条带与人脸识别元数据，或下发 `op=recog\|detect\|idle\|enroll\|clear`（可选 `arg=1..32`） |
 
 面板保留最近 4 条事件，通信页展示最近 3 条。网关保留 32 条结构化事件、8 条命令记录以及独立的短期拒绝记录。关联的命令 ID 与通信事件一起保存，独立于命令记录的淘汰。未上送事件被覆盖或面板事件序号有缺口时，丢失数量计入 `logDrops`。设备重启清空这些 RAM 记录。网关日志只保存类型、方向、来源、时序与计数等必要信息，不保存密码、Cookie 或完整控制报文。
 

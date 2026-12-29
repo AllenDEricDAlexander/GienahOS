@@ -95,6 +95,12 @@ body:has(#panelConsole):before,body:has(#panelConsole):after{content:none}
 #panelConsole .pc-lamps{display:inline-flex;gap:3px}
 #panelConsole .pc-lamps i{width:8px;height:8px;background:#38516b;border-radius:2px}
 #panelConsole .pc-lamps i[data-on="true"]{background:var(--green)}
+#panelConsole .pc-vision{display:grid;grid-template-columns:minmax(220px,320px) minmax(0,1fr);gap:14px;align-items:start}
+#panelConsole .pc-vframe{position:relative;background:#08121f;border:1px solid #2c435d;border-radius:8px;overflow:hidden;aspect-ratio:4/3;width:100%}
+#panelConsole .pc-vframe canvas{display:block;width:100%;height:100%;image-rendering:auto}
+#panelConsole .pc-vtools{display:flex;gap:7px;flex-wrap:wrap;margin-top:11px;align-items:center}
+#panelConsole .pc-vselect{background:#0f1d2e;border:1px solid #3b506b;border-radius:6px;height:35px;color:var(--ink);padding:4px 8px;font-size:12px}
+@media(max-width:760px){#panelConsole .pc-vision{grid-template-columns:1fr}}
 #panelConsole summary{cursor:pointer;color:var(--pc-blue);font-size:12px;padding:10px 0 0;margin-top:10px;border-top:1px solid var(--line)}
 #panelConsole table{border-collapse:collapse;width:100%;font-size:12px}
 #panelConsole th,#panelConsole td{padding:8px 6px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top;white-space:nowrap}
@@ -180,6 +186,29 @@ body:has(#panelConsole):before,body:has(#panelConsole):after{content:none}
 <div><span>UART 往返时间</span><strong id="panelRtt">—</strong><small id="panelErrors">等待诊断</small></div>
 </div>
 <p class="pc-warning" id="panelWarning" role="status" hidden></p>
+</section>
+<section class="pc-box" id="panelVisionSection">
+<div class="pc-cardhead"><div><h2>OpenMV 视觉协处理器 · 实时彩色画面</h2><small>OV7725 RGB332 80×60 · Haar + LBP 人脸识别调度</small></div><span class="pc-tone" id="panelVisionBadge">等待视觉流</span></div>
+<div class="pc-vision">
+<div class="pc-vframe"><canvas id="panelVisionCanvas" width="320" height="240" aria-label="OpenMV 实时彩色预览"></canvas></div>
+<div>
+<dl class="pc-pairs" style="margin-top:0">
+<div><dt>识别状态 / 身份</dt><dd id="panelVisionSummary">等待连接</dd></div>
+<div><dt>工作模式 / 帧序号</dt><dd id="panelVisionMode">—</dd></div>
+<div><dt>LBP 特征距离</dt><dd id="panelVisionDist">—</dd></div>
+<div><dt>协处理器帧率 / 底库人数</dt><dd><span id="panelVisionFps">—</span> · <span id="panelVisionDb">—</span></dd></div>
+</dl>
+<div class="pc-vtools">
+<button class="pc-btn primary" type="button" id="panelVisionRecog" disabled>人脸识别</button>
+<button class="pc-btn" type="button" id="panelVisionDetect" disabled>仅检测</button>
+<button class="pc-btn" type="button" id="panelVisionIdle" disabled>休眠</button>
+<select class="pc-vselect" id="panelVisionUid" aria-label="录入用户编号"><option value="1">用户 s1</option><option value="2">用户 s2</option><option value="3">用户 s3</option><option value="4">用户 s4</option><option value="5">用户 s5</option><option value="6">用户 s6</option></select>
+<button class="pc-btn" type="button" id="panelVisionEnroll" disabled>录入人脸</button>
+<button class="pc-btn" type="button" id="panelVisionClear" disabled>清除该用户</button>
+</div>
+<p class="pc-note" id="panelVisionHint" style="margin-top:8px">通过 STM32 USART2 (230400) 与 USART3 (panel-link) 渐进同步彩色条带</p>
+</div>
+</div>
 </section>
 <div class="pc-cols">
 <section class="pc-box">
@@ -270,7 +299,8 @@ const state = {
   tracked:null, queued:null, sending:false, draft:false, failure:'', cooldown:0,
   items:[], eventDrops:null, nextBefore:null, cursors:[null], eventsError:'',
   eventAt:null, eventsBusy:false, eventRequest:null, traceId:null,
-  due:{status:0,panel:0,link:0,events:0,command:0},
+  vision:null, visionAt:null, visionPixels:new Uint8Array(4800), visionSeenMask:0, visionCmd:null, visionMsg:'',
+  due:{status:0,panel:0,link:0,events:0,command:0,vision:200},
   working:false,timer:null,halted:false,started:false
 };
 const counterFields = [
@@ -448,7 +478,7 @@ function renderMetrics(isLive){
 }
 function render(){
   const live = fresh();
-  renderGateway(); renderSample(live); renderCommand(live); renderMetrics(live);
+  renderGateway(); renderSample(live); renderCommand(live); renderMetrics(live); renderVision(live);
   const warnings = [];
   if (otaActive() || transportBusy()) warnings.push('网关维护中，暂停额外通信请求');
   if (state.panelError) warnings.push('面板状态同步失败');
@@ -472,8 +502,93 @@ const eventLabels = {
   SET:'亮度下发',RESULT:'面板回执',RETRY:'命令重试',TIMEOUT:'回执超时',DUPLICATE:'重复命令',
   CRC:'校验错误',FORMAT:'格式错误',OVERFLOW:'接收溢出',STALE:'旧帧拒绝',TX_BUSY:'发送队列忙',
   ONLINE:'串口上线',OFFLINE:'串口失联',WIFI_UP:'网络已连接',WIFI_DOWN:'网络已断开',
-  MQTT_UP:'MQTT 已连接',MQTT_DOWN:'MQTT 已断开'
+  MQTT_UP:'MQTT 已连接',MQTT_DOWN:'MQTT 已断开',VISION_CMD:'视觉调度'
 };
+const B64_LUT = (() => {
+  const t = new Int8Array(128).fill(-1);
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  for (let i = 0; i < 64; i++) t[chars.charCodeAt(i)] = i;
+  return t;
+})();
+function decodeStripB64(b64, stripIdx, pixels) {
+  if (typeof b64 !== 'string' || b64.length !== 640 || stripIdx < 0 || stripIdx >= 10) return false;
+  let out = stripIdx * 480;
+  for (let i = 0; i < 640; i += 4) {
+    const a = B64_LUT[b64.charCodeAt(i) & 127], b = B64_LUT[b64.charCodeAt(i + 1) & 127];
+    const c = B64_LUT[b64.charCodeAt(i + 2) & 127], d = B64_LUT[b64.charCodeAt(i + 3) & 127];
+    if ((a | b | c | d) < 0) return false;
+    pixels[out++] = (a << 2) | (b >> 4);
+    pixels[out++] = ((b & 15) << 4) | (c >> 2);
+    pixels[out++] = ((c & 3) << 6) | d;
+  }
+  return true;
+}
+function paintVisionCanvas(v, hasPixels) {
+  const canvas = el('VisionCanvas');
+  const ctx = canvas && typeof canvas.getContext === 'function' ? canvas.getContext('2d') : null;
+  if (!ctx) return;
+  if (!v?.online || !hasPixels) {
+    ctx.fillStyle = '#08121f';
+    ctx.fillRect(0, 0, 320, 240);
+    ctx.strokeStyle = '#1f354d';
+    ctx.beginPath(); ctx.moveTo(160, 0); ctx.lineTo(160, 240); ctx.moveTo(0, 120); ctx.lineTo(320, 120); ctx.stroke();
+    ctx.fillStyle = '#95abc3';
+    ctx.font = '13px ui-monospace, monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText(v?.online ? '等待彩色条带传输…' : 'OpenMV4 H7 离线或休眠', 160, 124);
+    return;
+  }
+  const img = ctx.createImageData(320, 240);
+  const dst = img.data, src = state.visionPixels;
+  for (let y = 0; y < 60; y++) {
+    for (let x = 0; x < 80; x++) {
+      const px = src[y * 80 + x];
+      const r = Math.round(((px >> 5) & 7) * 255 / 7);
+      const g = Math.round(((px >> 2) & 7) * 255 / 7);
+      const b = Math.round((px & 3) * 255 / 3);
+      for (let dy = 0; dy < 4; dy++) {
+        let base = ((y * 4 + dy) * 320 + x * 4) * 4;
+        for (let dx = 0; dx < 4; dx++) {
+          dst[base] = r; dst[base + 1] = g; dst[base + 2] = b; dst[base + 3] = 255;
+          base += 4;
+        }
+      }
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  if (Array.isArray(v.box) && v.box.length === 4) {
+    const [bx, by, bw, bh] = v.box.map(n => n * 4);
+    const color = v.status === 'MATCH' ? '#76e1ca' : v.status === 'STRANGER' ? '#ff706e' : '#f3c477';
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2;
+    ctx.strokeRect(bx, by, bw, bh);
+    ctx.fillStyle = 'rgba(8,18,31,0.78)';
+    const tag = v.status === 'MATCH' ? 's' + v.uid + ' (' + v.dist + ')' : v.status === 'STRANGER' ? '陌生人 (' + v.dist + ')' : v.status;
+    ctx.fillRect(bx, Math.max(0, by - 20), Math.min(140, tag.length * 9 + 14), 18);
+    ctx.fillStyle = color;
+    ctx.font = '12px ui-monospace, monospace';
+    ctx.textAlign = 'left';
+    ctx.fillText(tag, bx + 5, Math.max(13, by - 7));
+  }
+}
+function renderVision(isLive) {
+  const v = state.vision;
+  const active = isLive && v?.online === true;
+  tone('VisionBadge', !isLive ? 'UART 离线' : active ? (v.status === 'MATCH' ? '已识别 s' + v.uid : v.mode + ' 在线') : '协处理器离线',
+    active ? (v.status === 'STRANGER' ? 'warn' : 'good') : 'warn');
+  const statusMap = {NO_FACE:'未检出人脸',DETECTED:'检测到人脸',MATCH:'熟人匹配 · s' + (v?.uid ?? 0),STRANGER:'陌生人拒识',ENROLL_STEP:'正在录入 ' + (v?.step ?? 0) + '/6',ENROLL_DONE:'录入完成 · s' + (v?.uid ?? 0)};
+  put('VisionSummary', active ? (statusMap[v.status] || v.status) : '等待 OpenMV 数据');
+  put('VisionMode', active ? v.mode + ' · #' + fmt(v.frame) : '—');
+  put('VisionDist', active && v.dist > 0 ? fmt(v.dist) : '—');
+  put('VisionFps', active ? (v.fps / 10).toFixed(1) + ' FPS' : '—');
+  put('VisionDb', active ? '底库 ' + fmt(v.db) + ' 人' : '—');
+  const ctrlOk = isLive && !state.visionCmd && !transportBusy() && !otaActive() && !state.halted;
+  for (const id of ['VisionRecog','VisionDetect','VisionIdle','VisionEnroll','VisionClear']) {
+    el(id).disabled = !ctrlOk;
+  }
+  put('VisionHint', state.visionMsg || (active ? '已同步条带掩码 0x' + state.visionSeenMask.toString(16).toUpperCase() : '等待 STM32 USART2 视觉帧'));
+  paintVisionCanvas(v, state.visionSeenMask !== 0);
+}
 const sourceName = value => ({gateway:'ESP8266',panel:'STM32'})[value] ?? value ?? '—';
 const directionName = value => ({tx:'发送',rx:'接收',local:'本地'})[value] ?? value ?? '—';
 function cell(row,value) {const td = row.insertCell(); text(td,value); return td;}
@@ -595,6 +710,32 @@ async function pollPanel(){
   }
   ingestCommand(data.lastCommand);
 }
+async function pollVision(){
+  const data = await request('/api/vision');
+  if (typeof data.online !== 'boolean') throw Error('视觉状态格式错误');
+  state.vision = data;
+  state.visionAt = now();
+  if (data.online && Number.isInteger(data.strip) && typeof data.b64 === 'string') {
+    if (decodeStripB64(data.b64, data.strip, state.visionPixels)) {
+      state.visionSeenMask |= (1 << data.strip);
+    }
+  }
+}
+async function sendVision(job){
+  if (!fresh() || transportBusy() || otaActive()) return;
+  try {
+    const token=(document.cookie.match(/(?:^|;\s*)GIENAH_CSRF=([^;]+)/)||[])[1]||'';
+    const {gatewayBoot,panelBoot,session}=state.panel;
+    const params={cmd:job.cmd,gatewayBoot,panelBoot,session};
+    if (job.uid) params.uid = job.uid;
+    const body=new URLSearchParams(params).toString();
+    const reply=await request('/api/vision/command',{method:'POST',headers:{'X-CSRF-Token':token,'Content-Type':'application/x-www-form-urlencoded;charset=UTF-8'},body});
+    state.visionMsg = '已下发视觉调度 ' + reply.cmd + (reply.uid ? ' (s' + reply.uid + ')' : '') + ' #' + reply.seq;
+    state.due.vision = 0; state.due.events = 0;
+  } catch (error) {
+    state.visionMsg = error.message || '视觉调度下发失败';
+  }
+}
 async function pollMetrics(){
   const data = await request('/api/link'), prior=state.metrics;
   if (!number(data.gatewayTick) || !number(data.rxBytes) || !number(data.txBytes)) throw Error('通信指标格式错误');
@@ -673,6 +814,8 @@ async function run(){
   try {
     if (state.queued && !otaActive()) {
       job='submit'; const command=state.queued; state.queued=null; await sendBrightness(command);
+    } else if (state.visionCmd && !otaActive()) {
+      job='vcmd'; const vjob=state.visionCmd; state.visionCmd=null; await sendVision(vjob);
     } else if (due.status<=t) {
       job='status'; await bounded(signal=>load(signal)); due.status=now()+5000;
     } else if (!otaActive() && state.tracked && due.command<=t) {
@@ -681,6 +824,8 @@ async function run(){
       job='panel'; await pollPanel(); due.panel=now()+(state.panel?.busy && !state.tracked?750:1800);
     } else if (!otaActive() && due.link<=t) {
       job='link'; await pollMetrics(); due.link=now()+4000;
+    } else if (!otaActive() && due.vision<=t) {
+      job='vision'; await pollVision(); due.vision=now()+(state.vision?.online ? 320 : 2400);
     } else if (!otaActive() && (state.eventRequest!==null || (state.cursors.length===1 && due.events<=t))) {
       job='events';
       const cursors=state.eventRequest ?? state.cursors; state.eventRequest=null;
@@ -690,6 +835,7 @@ async function run(){
     if (job==='status') due.status=now()+5000;
     if (job==='panel') {state.panelError=error.message; due.panel=now()+2200;}
     if (job==='link') {state.metricsError=error.message; due.link=now()+4500;}
+    if (job==='vision') {due.vision=now()+2500;}
     if (job==='events') {state.eventsError=error.message; due.events=now()+6000; renderEvents();}
   } finally {
     state.working=false;
@@ -715,9 +861,19 @@ function init(){
     render(); kick();
   });
   el('Refresh').addEventListener('click',() => {
-    state.due.status=state.due.panel=state.due.link=state.due.events=0;
+    state.due.status=state.due.panel=state.due.link=state.due.events=state.due.vision=0;
     kick();
   });
+  for (const [btnId, cmd, useUid] of [
+    ['VisionRecog','recog',false],['VisionDetect','detect',false],['VisionIdle','idle',false],
+    ['VisionEnroll','enroll',true],['VisionClear','clear',true]
+  ]) {
+    el(btnId).addEventListener('click', () => {
+      if (!fresh() || state.visionCmd) return;
+      state.visionCmd = {cmd, uid: useUid ? Number(el('VisionUid').value) || 1 : 0};
+      render(); kick();
+    });
+  }
   el('EventRefresh').addEventListener('click',() => requestEvents([null]));
   el('Prev').addEventListener('click',() => {
     if(state.cursors.length>1) requestEvents(state.cursors.slice(0,-1));

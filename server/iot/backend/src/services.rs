@@ -65,6 +65,15 @@ pub trait CommandPublisher: Send + Sync {
     ) -> Result<(), ApiError> {
         Err(ApiError::Internal("面板 MQTT 发布器未就绪".into()))
     }
+
+    fn publish_vision_command(
+        &self,
+        _device: &str,
+        _connection: u64,
+        _payload: Bytes,
+    ) -> Result<(), ApiError> {
+        Err(ApiError::Internal("视觉 MQTT 发布器未就绪".into()))
+    }
 }
 
 // ============================================================================
@@ -565,7 +574,9 @@ impl ControlService {
             ));
         }
 
-        let interval = interval_ms.filter(|&v| (100..=10_000).contains(&v)).unwrap_or(500);
+        let interval = interval_ms
+            .filter(|&v| (100..=10_000).contains(&v))
+            .unwrap_or(500);
         let command_id = short_id("cmd");
         let topic = format!("iot/devices/{}/commands", dev);
         let payload = serde_json::to_vec(&json!({
@@ -591,7 +602,10 @@ impl ControlService {
             acked_at: None,
         };
         self.record_command(dev, &record);
-        info!("[Control] Dispatched LED {} -> {} ({})", norm, dev, command_id);
+        info!(
+            "[Control] Dispatched LED {} -> {} ({})",
+            norm, dev, command_id
+        );
         Ok(record)
     }
 
@@ -906,7 +920,10 @@ impl OtaService {
         let job_id = short_id("ota");
         let command_id = short_id("cmd");
         let token = Uuid::new_v4().simple().to_string();
-        let download_url = format!("{}/api/ota/download/{}?token={}", server_base_url, job_id, token);
+        let download_url = format!(
+            "{}/api/ota/download/{}?token={}",
+            server_base_url, job_id, token
+        );
 
         let view = OtaJobView {
             job_id: job_id.clone(),
@@ -986,9 +1003,7 @@ impl OtaService {
             return;
         };
         let mut pct = msg.progress.unwrap_or(job.view.progress).clamp(0, 100);
-        let raw_status = msg
-            .status
-            .unwrap_or_else(|| job.view.status.clone());
+        let raw_status = msg.status.unwrap_or_else(|| job.view.status.clone());
         let (mapped_status, mapped_msg) = if raw_status.eq_ignore_ascii_case("REBOOTING")
             || raw_status.eq_ignore_ascii_case("REBOOT_PENDING")
             || raw_status.eq_ignore_ascii_case("SUCCESS")

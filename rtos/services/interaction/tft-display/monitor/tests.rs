@@ -41,6 +41,7 @@ const FIXTURE: Snapshot = Snapshot {
     watchdog: Some(true),
     panel: Controls::EMPTY,
     link: None,
+    vision: None,
 };
 static SOURCE: Mutex<Snapshot> = Mutex::new(FIXTURE);
 
@@ -1105,4 +1106,84 @@ fn paired_qemu_network_identity_and_footer_spacing() {
         let row = &pixels[y * 480..(y + 1) * 480];
         assert!(row[370..380].iter().all(|value| *value == row[0]));
     }
+}
+
+#[test]
+fn vision_page_renders_rgb332_viewport_face_box_and_touch_controls() {
+    static VISION_SOURCE: Mutex<Snapshot> = Mutex::new(FIXTURE);
+    fn synth_row(ry: u8, out: &mut [u8; 80]) -> bool {
+        for (rx, slot) in out.iter_mut().enumerate() {
+            *slot = ry.wrapping_mul(3).wrapping_add(rx as u8);
+        }
+        true
+    }
+
+    assert_eq!(
+        hit_test_with_vision(Page::Communication, 400, 296, true, true),
+        Some(Action::Page(Page::Vision))
+    );
+    assert_eq!(
+        hit_test_with_vision(Page::Vision, 400, 296, true, true),
+        Some(Action::Page(Page::Communication))
+    );
+    assert_eq!(
+        hit_test_with_vision(Page::Vision, 310, 208, true, true),
+        Some(Action::VisionToggleRun)
+    );
+    assert_eq!(
+        hit_test_with_vision(Page::Vision, 410, 208, true, true),
+        Some(Action::VisionEnrollNext)
+    );
+
+    let mut lcd = Mock {
+        pixels: vec![0; 480 * 320],
+        writes: 0,
+        calls: 0,
+        fail: false,
+    };
+    *VISION_SOURCE.lock().unwrap() = Snapshot {
+        panel: Controls {
+            page: Page::Vision,
+            ..Controls::EMPTY
+        },
+        link: Some(LinkView {
+            online: true,
+            ..Default::default()
+        }),
+        vision: Some(VisionView {
+            online: true,
+            revision: 1,
+            frame_id: 7,
+            mode: 2,
+            status: 2,
+            uid: 1,
+            enroll_step: 0,
+            db_count: 2,
+            fps_tenths: 185,
+            dist: 6420,
+            box_rect: Some([18, 12, 26, 32]),
+            rx_frames: 68,
+            rows: Some(VisionRowReader(synth_row)),
+        }),
+        ..FIXTURE
+    };
+    let mut m = Monitor::new(BOARD, || *VISION_SOURCE.lock().unwrap());
+    let mut anim = effects::Animation::default();
+    let ready = CONSOLE_MS + SPLASH_MS + 100;
+    m.view = View::Live;
+    m.refresh = true;
+    lcd.draw(&mut m, &mut anim, ready);
+    lcd.check_live(&m);
+
+    // Partial update when face box moves and revision increments.
+    {
+        let mut s = VISION_SOURCE.lock().unwrap();
+        let v = s.vision.as_mut().unwrap();
+        v.revision = 2;
+        v.status = 3;
+        v.uid = 0;
+        v.box_rect = Some([24, 14, 24, 30]);
+    }
+    lcd.draw(&mut m, &mut anim, ready + 100);
+    lcd.check_live(&m);
 }

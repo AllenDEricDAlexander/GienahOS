@@ -665,4 +665,31 @@ impl CommandPublisher for EmbeddedMqttBroker {
                     .map_err(|_| ApiError::Conflict("网关 MQTT 连接已断开或队列忙".into()))
             })
     }
+
+    fn publish_vision_command(
+        &self,
+        device: &str,
+        connection: u64,
+        payload: Bytes,
+    ) -> Result<(), ApiError> {
+        if *self.shutdown.borrow() {
+            return Err(ApiError::Conflict("MQTT 服务正在停止".into()));
+        }
+        let topic = format!("iot/devices/{device}/commands");
+        let sessions = self.sessions.read();
+        let session = sessions
+            .get(&connection)
+            .filter(|s| s.subscriptions.iter().any(|(filter, _)| filter == &topic))
+            .ok_or_else(|| ApiError::Conflict("网关 MQTT 指令订阅未就绪".into()))?;
+        session
+            .tx
+            .try_send(MqttPacket::Publish(PublishPacket {
+                topic,
+                payload,
+                pkid: None,
+                qos: 0,
+                retain: false,
+            }))
+            .map_err(|_| ApiError::Conflict("网关 MQTT 连接已断开或队列忙".into()))
+    }
 }

@@ -2107,7 +2107,10 @@ mod direct_0327 {
         s_lo.battery_mv = 10_400;
         let m_hi = high_v.step_dmp(s_hi, Some(packet(2.0, 0)), &[]).motors[0];
         let m_lo = low_v.step_dmp(s_lo, Some(packet(2.0, 0)), &[]).motors[0];
-        assert!(m_hi < m_lo, "expected voltage normalization: {m_hi} vs {m_lo}");
+        assert!(
+            m_hi < m_lo,
+            "expected voltage normalization: {m_hi} vs {m_lo}"
+        );
     }
 
     #[test]
@@ -2171,8 +2174,20 @@ mod direct_0327 {
             let asym_counts = if cycle % 2 == 0 { [-1, 4] } else { [-3, -4] };
             let sym_counts = if cycle % 2 == 0 { [4, 4] } else { [-4, -4] };
             for _ in 0..8 {
-                asym_osc.step(Pose::default(), asym_counts, Motion::default(), gains, 11_350);
-                sym_osc.step(Pose::default(), sym_counts, Motion::default(), gains, 11_350);
+                asym_osc.step(
+                    Pose::default(),
+                    asym_counts,
+                    Motion::default(),
+                    gains,
+                    11_350,
+                );
+                sym_osc.step(
+                    Pose::default(),
+                    sym_counts,
+                    Motion::default(),
+                    gains,
+                    11_350,
+                );
             }
         }
         let asym_now = asym_osc.step(Pose::default(), [0, 0], Motion::default(), gains, 11_350);
@@ -2211,7 +2226,10 @@ mod direct_0327 {
             zero: 0.0,
         };
 
-        // (c) Bumpless position decay on hold_here / joystick release: no abrupt torque step!
+        // (c) Bumpless velocity & position decay on hold_here / joystick release:
+        // on a stationary upright body, +speed commands forward lean initiation
+        // (negative initial wheel torque) and decays smoothly back to 0 without
+        // abrupt torque steps when hold_here is triggered.
         let mut loop_state = SmoothLoop::default();
         let mut last_drive = 0i16;
         for _ in 0..30 {
@@ -2227,21 +2245,21 @@ mod direct_0327 {
             );
             last_drive = out.duties[0];
         }
-        assert!(last_drive > 80);
+        assert!(last_drive < -400);
         loop_state.hold_here(gains.vp);
         let mut prev = last_drive;
-        for _ in 0..40 {
+        for _ in 0..45 {
             let out = loop_state.step(Pose::default(), [0, 0], Motion::default(), gains, 11_350);
             let step_diff = (out.duties[0] - prev).abs();
             assert!(
-                step_diff <= 12,
+                step_diff <= 22,
                 "expected smooth bumpless decay without torque jump, got {prev} -> {}",
                 out.duties[0]
             );
-            assert!(out.duties[0] <= prev);
+            assert!(out.duties[0] >= prev);
             prev = out.duties[0];
         }
-        assert!(prev < last_drive / 5);
+        assert!(prev.abs() < last_drive.abs() / 5);
 
         // (d) Steering command slew-rate limit (max 25.0 per 5 ms tick).
         let mut steer = SmoothLoop::default();
@@ -2276,7 +2294,11 @@ mod direct_0327 {
         r.sample.link_error = true;
         let s2 = step(&mut r, None, &[]);
         r.sample.link_error = false;
-        assert_eq!(s2, [-50, 50], "single noisy UART byte must not drop steering");
+        assert_eq!(
+            s2,
+            [-50, 50],
+            "single noisy UART byte must not drop steering"
+        );
         assert!(r.ctrl.link.online(r.sample.now_ms));
         assert_eq!(r.ctrl.link.rejected, 1);
 
@@ -2437,7 +2459,10 @@ mod direct_0327 {
         let mut plug_catch = Rig::new();
         plug_catch.ctrl = Controller::smooth_boot(true, true);
         plug_catch.sample.battery_mv = 11_140;
-        assert_eq!(step(&mut plug_catch, Some(packet(-6.0, -200)), &[]), [-1000, -1000]);
+        assert_eq!(
+            step(&mut plug_catch, Some(packet(-6.0, -200)), &[]),
+            [-1000, -1000]
+        );
         for i in 0..60 {
             plug_catch.sample.battery_mv = if i % 15 == 0 { 5_600 } else { 8_200 };
             let angle = if (i / 10) % 2 == 0 { -6.0 } else { 6.0 };
@@ -2498,7 +2523,10 @@ mod direct_0327 {
                 break;
             }
         }
-        assert!(entered_standby, "expected unloaded free-spin to enter pickup standby");
+        assert!(
+            entered_standby,
+            "expected unloaded free-spin to enter pickup standby"
+        );
         assert_eq!(r.ctrl.state, State::Fault);
         assert_eq!(r.ctrl.fault, Fault::Fallen);
         assert_eq!(r.ctrl.recovery_report().unwrap()[11], 5);
@@ -2537,7 +2565,10 @@ mod direct_0327 {
             } else if tick == 19 {
                 assert!((out[0] - full_2deg).abs() <= 2);
             }
-            assert!(out[0] > prev_duty, "expected monotonic 20-tick ramp at tick {tick}");
+            assert!(
+                out[0] > prev_duty,
+                "expected monotonic 20-tick ramp at tick {tick}"
+            );
             prev_duty = out[0];
         }
         assert_eq!(r.ctrl.recovery_report().unwrap()[11], 4);
@@ -2551,7 +2582,10 @@ mod direct_0327 {
             for i in 0..ticks {
                 let p = (i % 2 == 0).then(|| packet(tilt, 0));
                 let out = step(&mut held, p, &[]);
-                assert!(out[0] > 700 && out[0] == out[1], "tilt {tilt} stopped at tick {i}");
+                assert!(
+                    out[0] > 700 && out[0] == out[1],
+                    "tilt {tilt} stopped at tick {i}"
+                );
                 assert!(held.ctrl.balancing());
                 assert!(!held.ctrl.waiting_for_pickup());
             }
@@ -2592,7 +2626,10 @@ mod direct_0327 {
                 last_nonzero_sign = s;
             }
         }
-        assert_eq!(sign_flips, 0, "±2 permille noise must never flip wheel sign at 200 Hz");
+        assert_eq!(
+            sign_flips, 0,
+            "±2 permille noise must never flip wheel sign at 200 Hz"
+        );
 
         // Genuine leans (>= 0.05° -> >= 8 permille) pass cleanly in both directions,
         // and returning to 0° / 0 gyro reaches exact [0, 0].
@@ -2704,7 +2741,11 @@ mod direct_0327 {
                 11_350,
             );
         }
-        assert_eq!(held.cg_trim(), 0.0, "hand-held stationary tilt must not trim");
+        assert_eq!(
+            held.cg_trim(),
+            0.0,
+            "hand-held stationary tilt must not trim"
+        );
 
         let mut hover = SmoothLoop::default();
         // True planar inverted pendulum with CG equilibrium at +2.5°:
@@ -2830,7 +2871,11 @@ mod direct_0327 {
                     break;
                 }
             }
-            assert_eq!(r.ctrl.state, State::Balancing, "mode {mode} failed to auto-rearm");
+            assert_eq!(
+                r.ctrl.state,
+                State::Balancing,
+                "mode {mode} failed to auto-rearm"
+            );
             assert_eq!(r.ctrl.fault, Fault::None);
             assert!(rearmed_out[0] > 80 && rearmed_out[0] == rearmed_out[1]);
         }
@@ -2867,6 +2912,8 @@ mod direct_0327 {
 
     #[test]
     fn smooth_bluetooth_yahboom_ascii_and_mac_binary_drive_turn_and_stop_in_place() {
+        use crate::smooth::SmoothLoop;
+
         let mut r = Rig::new();
         r.ctrl = Controller::smooth_boot(true, true);
         r.sample.battery_mv = 11_350;
@@ -2875,74 +2922,130 @@ mod direct_0327 {
         assert_eq!(step(&mut r, Some(packet(0.0, 0)), &[]), [0, 0]);
         assert!(r.ctrl.balancing());
 
-        // Official Yahboom app Forward: "$1,0,0,0,0,0,0,0,0,0#"
-        let fwd_out = step(&mut r, None, b"$1,0,0,0,0,0,0,0,0,0#");
+        // Close a true planar inverted-pendulum loop to verify that "$1#"/Forward
+        // leans forward (+theta) and drives physically FORWARD (+x > +25 cm),
+        // "$0#"/Stop holds at the new position without snapping back, and
+        // "$2#"/Backward leans backward (-theta) and drives physically BACKWARD!
+        let mut x_m = 0.0f32;
+        let mut v_mps = 0.0f32;
+        let mut theta_deg = 0.0f32;
+        let mut omega_dps = 0.0f32;
+        let mut prev_counts = 0i32;
+
+        let mut drive_pendulum = |r: &mut Rig, ticks: usize, rx_first: &[u8]| -> (f32, f32) {
+            for i in 0..ticks {
+                let counts = (x_m * 6465.0) as i32;
+                let delta = (counts - prev_counts).clamp(-80, 80) as i16;
+                prev_counts = counts;
+                r.sample.encoders[0] = r.sample.encoders[0].wrapping_add(delta as u16);
+                r.sample.encoders[1] = r.sample.encoders[1].wrapping_sub(delta as u16);
+                let p = (i % 2 == 0).then(|| packet(theta_deg, (omega_dps * 16.4) as i16));
+                let rx = if i == 0 { rx_first } else { &[] };
+                let out = step(r, p, rx);
+                assert!(r.ctrl.balancing());
+                assert!(theta_deg.abs() < 12.0, "pendulum fell: {theta_deg}");
+                let u = f32::from(out[0] + out[1]) / 2000.0;
+                let dt = 0.005f32;
+                let acc = u * 3.2 - v_mps * 2.4;
+                v_mps += acc * dt;
+                x_m += v_mps * dt;
+                let alpha_rad = (9.81 * (theta_deg.to_radians()).sin() - acc) / 0.085;
+                omega_dps += alpha_rad.to_degrees() * dt;
+                theta_deg += omega_dps * dt;
+            }
+            (x_m, v_mps)
+        };
+
+        // 1. Forward ("$1,0,...#") for 2.0 s (400 ticks) -> moves forward > +25 cm!
+        let (fx, fv) = drive_pendulum(&mut r, 400, b"$1,0,0,0,0,0,0,0,0,0#");
         assert_eq!(r.ctrl.loops.target, [500, 0]);
         assert_eq!(r.ctrl.link.rejected, 0);
-        assert!(fwd_out[0] >= 0 && fwd_out[0] == fwd_out[1]);
-        for i in 0..8 {
-            let p = (i % 2 == 0).then(|| packet(0.0, 0));
-            let out = step(&mut r, p, &[]);
-            assert_eq!(out[0], out[1]);
-            if i >= 1 {
-                assert!(out[0] > 0);
-            }
-        }
+        assert!(
+            fx > 0.25 && fv > 0.15,
+            "expected forward travel > 25 cm, got x={fx:.3} m, v={fv:.3} m/s"
+        );
 
-        // Official Yahboom app Stop: "$0,0,0,0,0,0,0,0,0,0#" -> bumpless hold_here decay!
-        let stop_1 = step(&mut r, Some(packet(0.0, 0)), b"$0,0,0,0,0,0,0,0,0,0#");
+        // 2. Stop ("$0,0,...#") for 1.5 s (300 ticks) -> brakes smoothly & holds spot!
+        let (sx, sv) = drive_pendulum(&mut r, 300, b"$0,0,0,0,0,0,0,0,0,0#");
         assert_eq!(r.ctrl.loops.target, [0, 0]);
-        let mut last = stop_1[0];
-        for i in 0..45 {
-            let p = (i % 2 == 0).then(|| packet(0.0, 0));
-            let out = step(&mut r, p, &[]);
-            assert!(out[0] <= last);
-            last = out[0];
-        }
-        assert!(last <= 5);
+        assert!(
+            sv.abs() < 0.04 && sx > fx * 0.85,
+            "expected stop in place near {fx:.3} m, got x={sx:.3} m, v={sv:.3} m/s"
+        );
 
-        // Official Yahboom app Backward: "$2,0,0,0,0,0,0,0,0,0#"
-        step(&mut r, Some(packet(0.0, 0)), b"$2,0,0,0,0,0,0,0,0,0#");
+        // 3. Backward ("$2,0,...#") for 2.0 s (400 ticks) -> drives backward < sx - 25 cm!
+        let (bx, bv) = drive_pendulum(&mut r, 400, b"$2,0,0,0,0,0,0,0,0,0#");
         assert_eq!(r.ctrl.loops.target, [-500, 0]);
-        let mut rev_out = [0; 2];
-        for i in 0..10 {
-            let p = (i % 2 == 0).then(|| packet(0.0, 0));
-            rev_out = step(&mut r, p, &[]);
-        }
-        assert!(rev_out[0] < -15 && rev_out[0] == rev_out[1]);
-        step(&mut r, Some(packet(0.0, 0)), b"$0#");
-        for i in 0..50 {
-            let p = (i % 2 == 0).then(|| packet(0.0, 0));
-            step(&mut r, p, &[]);
-        }
+        assert!(
+            bx < sx - 0.25 && bv < -0.15,
+            "expected backward travel from {sx:.3} m, got x={bx:.3} m, v={bv:.3} m/s"
+        );
+        let (_, end_v) = drive_pendulum(&mut r, 300, b"$0#");
+        assert!(end_v.abs() < 0.04);
 
-        // Official Yahboom app Left "$3,...#" and Right "$4,...#" differential turning!
-        step(&mut r, Some(packet(0.0, 0)), b"$3,0,0,0,0,0,0,0,0,0#");
-        assert_eq!(r.ctrl.loops.target, [0, -750]);
+        // 4. Straight-line DMP gyro_z yaw heading lock: leftward veer (gyro_z > 0)
+        // boosts left wheel (duties[1]) over right wheel (duties[0]) to steer back straight!
+        let gains = Gains {
+            kp: 191.3,
+            kd: 0.185,
+            vp: 5.80,
+            vi: 0.095,
+            zero: 0.0,
+        };
+        let mut yaw_loop = SmoothLoop::default();
+        let mut straight_out = [0i16; 2];
+        for _ in 0..20 {
+            straight_out = yaw_loop
+                .step_with_yaw(
+                    Pose::default(),
+                    328, // +20 °/s CCW leftward veer
+                    [6, 6],
+                    Motion {
+                        speed: 400.0,
+                        ..Motion::default()
+                    },
+                    gains,
+                    11_350,
+                )
+                .duties;
+        }
+        assert!(
+            straight_out[1] > straight_out[0] + 25,
+            "expected left wheel M2 ({}) > right wheel M1 ({}) to correct left veer",
+            straight_out[1],
+            straight_out[0]
+        );
+
+        // 5. Official Yahboom app Left "$3,...#" and Right "$4,...#" differential turning!
+        let mut turn_rig = Rig::new();
+        turn_rig.ctrl = Controller::smooth_boot(true, true);
+        turn_rig.sample.battery_mv = 11_350;
+        step(&mut turn_rig, Some(packet(0.0, 0)), &[]);
+
+        step(&mut turn_rig, Some(packet(0.0, 0)), b"$3,0,0,0,0,0,0,0,0,0#");
+        assert_eq!(turn_rig.ctrl.loops.target, [0, -750]);
         let mut left_turn = [0; 2];
         for i in 0..8 {
             let p = (i % 2 == 0).then(|| packet(0.0, 0));
-            left_turn = step(&mut r, p, &[]);
+            left_turn = step(&mut turn_rig, p, &[]);
         }
-        // Connector order: M1 (right wheel) forward (+), M2 (left wheel) backward (-) => turn left!
         assert!(left_turn[0] > 150 && left_turn[1] < -150);
 
-        step(&mut r, Some(packet(0.0, 0)), b"$4,0,0,0,0,0,0,0,0,0#");
-        assert_eq!(r.ctrl.loops.target, [0, 750]);
+        step(&mut turn_rig, Some(packet(0.0, 0)), b"$4,0,0,0,0,0,0,0,0,0#");
+        assert_eq!(turn_rig.ctrl.loops.target, [0, 750]);
         let mut right_turn = [0; 2];
         for i in 0..18 {
             let p = (i % 2 == 0).then(|| packet(0.0, 0));
-            right_turn = step(&mut r, p, &[]);
+            right_turn = step(&mut turn_rig, p, &[]);
         }
-        // Connector order: M1 (right wheel) backward (-), M2 (left wheel) forward (+) => turn right!
         assert!(right_turn[0] < -150 && right_turn[1] > 150);
 
         // 4-second deadman timeout stops motion automatically if phone disconnects mid-turn!
         for i in 0..805 {
             let p = (i % 2 == 0).then(|| packet(0.0, 0));
-            step(&mut r, p, &[]);
+            step(&mut turn_rig, p, &[]);
         }
-        assert_eq!(r.ctrl.loops.target, [0, 0]);
-        assert!(r.ctrl.balancing());
+        assert_eq!(turn_rig.ctrl.loops.target, [0, 0]);
+        assert!(turn_rig.ctrl.balancing());
     }
 }

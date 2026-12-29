@@ -21,18 +21,21 @@ pub const SMOOTH_GAINS: [i16; 5] = [1913, 185, 580, 95, 0];
 const NOMINAL_BATTERY_MV: f32 = 11_350.0;
 const POSITION_LIMIT: f32 = 4_800.0;
 const DRIVE_POSITION_LIMIT: f32 = 2_800.0;
-const MAX_DRIVE_SPEED: f32 = 280.0;
+const MAX_DRIVE_VEL: f32 = 135.0;
 const MAX_DRIVE_DIR: f32 = 320.0;
+const MAX_ARC_DIR: f32 = 190.0;
 /// 200 Hz IIR alpha matching official `0.7` retention over 8 ticks (`(1 - 0.0436)^8 ≈ 0.70`).
 const SPEED_LPF_ALPHA_5MS: f32 = 0.0436;
 /// Per-5ms integration scale matching once-per-40ms integration (`1 / 8`).
 const INTEGRATOR_SCALE_5MS: f32 = 0.125;
 const PICKUP_SPIN_COUNTS: i32 = 180;
+const DRIVE_PICKUP_SPIN_COUNTS: i32 = 360;
 const PICKUP_CONFIRM_TICKS: u8 = 16;
 const PICKUP_SETTLE_TICKS: u8 = 30;
 const REENGAGE_RAMP_TICKS: u8 = 20;
 const MAX_DIR_STEP: f32 = 25.0;
-const MAX_SPEED_STEP: f32 = 35.0;
+const MAX_VEL_ACCEL: f32 = 3.5;
+const MAX_VEL_DECEL: f32 = 3.0;
 
 #[inline(never)]
 fn slew(current: f32, target: f32, max_step: f32) -> f32 {
@@ -83,6 +86,7 @@ pub struct SmoothLoop {
     sprint_cooldown: u16,
     speed_ramped: f32,
     dir_ramped: f32,
+    heading_int: f32,
     releasing_position: bool,
     pickup_spin: u8,
     pickup_settle: u8,
@@ -105,7 +109,6 @@ impl SmoothLoop {
 
     pub fn hold_here(&mut self, _vp: f32) {
         self.releasing_position = true;
-        self.speed_ramped = 0.0;
     }
 
     pub(crate) fn on_imu_dropout(&mut self) {
@@ -155,6 +158,7 @@ impl SmoothLoop {
         self.sprint_cooldown = 0;
         self.speed_ramped = 0.0;
         self.dir_ramped = 0.0;
+        self.heading_int = 0.0;
         self.releasing_position = false;
         self.pickup_spin = 0;
         self.prev_duties = [0; 2];
@@ -166,6 +170,21 @@ impl SmoothLoop {
     pub fn step(
         &mut self,
         pose: Pose,
+        wheel_forward: [i16; 2],
+        cmd: Command,
+        gains: Gains,
+        battery_mv: u16,
+    ) -> SmoothOutput {
+        self.step_with_yaw(pose, 0, wheel_forward, cmd, gains, battery_mv)
+    }
+
+    /// Execute one 5 ms (200 Hz) control step with DMP Z-axis yaw rate (`16.4 LSB/(°/s)`,
+    /// `+Z` pointing up so counter-clockwise / leftward veer gives `gyro_z > 0`).
+    #[inline(never)]
+    pub fn step_with_yaw(
+        &mut self,
+        pose: Pose,
+        gyro_z: i16,
         wheel_forward: [i16; 2],
         cmd: Command,
         gains: Gains,
@@ -209,18 +228,42 @@ impl SmoothLoop {
         self.win_buf[idx] = wheel_forward;
         self.win_idx = (self.win_idx + 1) & 7;
 
+        let target_vel = clamp_sym(cmd.speed * 0.35, MAX_DRIVE_VEL);
+        let dir_cap = if target_vel.abs() > 1.0 {
+            MAX_ARC_DIR
+        } else {
+            MAX_DRIVE_DIR
+        };
+        let target_dir = clamp_sym(cmd.direction, dir_cap);
+        if target_vel != 0.0 {
+            self.releasing_position = false;
+        }
+        let vel_step = if target_vel != 0.0 {
+            MAX_VEL_ACCEL
+        } else {
+            MAX_VEL_DECEL
+        };
+        self.speed_ramped = slew(self.speed_ramped, target_vel, vel_step);
+        self.dir_ramped = slew(self.dir_ramped, target_dir, MAX_DIR_STEP);
+        let active_drive = target_vel.abs() > 0.5 || self.speed_ramped.abs() > 1.0;
+
         let dominant_win = if self.win_r.abs() >= self.win_l.abs() {
             self.win_r
         } else {
             self.win_l
         };
         let max_abs = dominant_win.abs();
+        let spin_limit = if active_drive {
+            DRIVE_PICKUP_SPIN_COUNTS
+        } else {
+            PICKUP_SPIN_COUNTS
+        };
         let same_side_or_zero = angle.abs() < 0.25
             || (angle >= 1.5 && dominant_win > 0)
             || (angle <= -1.5 && dominant_win < 0);
         let not_pitching_back = dominant_win.signum() * i32::from(pose.gyro_x) > -100
             && pose.gyro_x.unsigned_abs() < 250;
-        if max_abs >= PICKUP_SPIN_COUNTS && same_side_or_zero && not_pitching_back {
+        if max_abs >= spin_limit && same_side_or_zero && not_pitching_back {
             self.pickup_spin = self.pickup_spin.saturating_add(1);
             if self.pickup_spin >= PICKUP_CONFIRM_TICKS {
                 self.pickup_standby = true;
@@ -230,14 +273,6 @@ impl SmoothLoop {
         } else {
             self.pickup_spin = 0;
         }
-
-        let target_speed = clamp_sym(cmd.speed, MAX_DRIVE_SPEED);
-        let target_dir = clamp_sym(cmd.direction, MAX_DRIVE_DIR);
-        if target_speed != 0.0 {
-            self.releasing_position = false;
-        }
-        self.speed_ramped = slew(self.speed_ramped, target_speed, MAX_SPEED_STEP);
-        self.dir_ramped = slew(self.dir_ramped, target_dir, MAX_DIR_STEP);
 
         // Track forward and reverse Hall pulse envelopes separately during
         // straight-line balance so a wheel that drops forward edges (+5/+84)
@@ -282,16 +317,15 @@ impl SmoothLoop {
             Some(1) => 2 * self.win_r + diff_est,
             _ => self.win_r + self.win_l,
         };
-        self.filtered = self.filtered * (1.0 - SPEED_LPF_ALPHA_5MS)
-            + (raw_sum as f32) * SPEED_LPF_ALPHA_5MS;
+        self.filtered =
+            self.filtered * (1.0 - SPEED_LPF_ALPHA_5MS) + (raw_sum as f32) * SPEED_LPF_ALPHA_5MS;
         if self.releasing_position {
-            self.position *= 0.94;
-            if self.position.abs() < 0.5 {
+            self.position *= 0.92;
+            if self.position.abs() < 0.5 && self.speed_ramped.abs() < 0.5 {
                 self.position = 0.0;
                 self.releasing_position = false;
             }
         }
-        let active_drive = target_speed.abs() > 0.5 || self.speed_ramped.abs() > 1.0;
         if !active_drive && self.dir_ramped.abs() >= 10.0 {
             self.position *= 0.99;
         }
@@ -300,8 +334,9 @@ impl SmoothLoop {
         } else {
             POSITION_LIMIT
         };
+        let speed_err = self.filtered - self.speed_ramped;
         self.position = clamp_sym(
-            self.position + (self.filtered + self.speed_ramped + cmd.sonar) * INTEGRATOR_SCALE_5MS,
+            self.position + (speed_err + cmd.sonar) * INTEGRATOR_SCALE_5MS,
             pos_limit,
         );
 
@@ -312,7 +347,8 @@ impl SmoothLoop {
         }
 
         let mut angle_out = angle * gains.kp + f32::from(pose.gyro_x) * gains.kd;
-        let speed_used = self.filtered * gains.vp + self.position * gains.vi;
+        let speed_used =
+            (self.filtered - 0.85 * self.speed_ramped) * gains.vp + self.position * gains.vi;
         let mut common = angle_out + speed_used;
         self.avg_common = self.avg_common * 0.90 + common * 0.10;
         self.avg_speed = self.avg_speed * 0.90 + self.filtered * 0.10;
@@ -360,8 +396,31 @@ impl SmoothLoop {
             common *= v_scale;
         }
 
-        let mut left = clamp_sym(common + self.dir_ramped, 1000.0) as i32;
-        let mut right = clamp_sym(common - self.dir_ramped, 1000.0) as i32;
+        // Straight-line yaw-rate & heading lock using DMP calibrated Z gyro:
+        // counteracts left/right motor friction asymmetry during forward/backward
+        // straight-line driving while staying zeroed during commanded turns.
+        let yaw_hold = if target_dir == 0.0 && self.dir_ramped.abs() < 2.0 {
+            let gz = if gyro_z.unsigned_abs() <= 10 {
+                0
+            } else {
+                gyro_z
+            };
+            if active_drive {
+                let d_deg = (f32::from(gz) / 16.4) * 0.005;
+                self.heading_int = clamp_sym(self.heading_int + d_deg, 25.0);
+                clamp_sym(f32::from(gz) * 0.075 + self.heading_int * 14.0, 120.0)
+            } else {
+                self.heading_int *= 0.90;
+                clamp_sym(f32::from(gz) * 0.045, 45.0)
+            }
+        } else {
+            self.heading_int = 0.0;
+            0.0
+        };
+        let dir_eff = self.dir_ramped + yaw_hold;
+
+        let mut left = clamp_sym(common + dir_eff, 1000.0) as i32;
+        let mut right = clamp_sym(common - dir_eff, 1000.0) as i32;
         if self.ramp_ticks > 0 {
             let num = 19 + 3 * i32::from(REENGAGE_RAMP_TICKS - self.ramp_ticks);
             left = left * num / 76;

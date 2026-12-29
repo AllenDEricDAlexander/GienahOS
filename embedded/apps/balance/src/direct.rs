@@ -71,10 +71,8 @@ impl Direct {
                 self.v_init = true;
             }
         } else {
-            self.v_fast_mv =
-                ((3 * u32::from(self.v_fast_mv) + u32::from(raw_mv) + 2) / 4) as u16;
-            self.v_norm_mv =
-                ((15 * u32::from(self.v_norm_mv) + u32::from(raw_mv) + 8) / 16) as u16;
+            self.v_fast_mv = ((3 * u32::from(self.v_fast_mv) + u32::from(raw_mv) + 2) / 4) as u16;
+            self.v_norm_mv = ((15 * u32::from(self.v_norm_mv) + u32::from(raw_mv) + 8) / 16) as u16;
         }
     }
 
@@ -419,8 +417,7 @@ impl Controller {
             && self.fault != Fault::Emergency
         {
             let zero = f32::from(self.config.gains[4]) / 100.0;
-            let quiet_wheels =
-                self.wheels.delta[0].abs() <= 3 && self.wheels.delta[1].abs() <= 3;
+            let quiet_wheels = self.wheels.delta[0].abs() <= 3 && self.wheels.delta[1].abs() <= 3;
             let rearmed = if let Some(d) = self.direct.as_mut() {
                 let trim = d.smooth.as_ref().map_or(0.0, SmoothLoop::current_trim);
                 let raw_rel = d.pose.roll - zero;
@@ -548,11 +545,20 @@ impl Controller {
         // Mac app's default 35% slider, capped at MAX_DRIVE_DIR = 320‰) to
         // pivot cleanly against gearbox and tire static friction.
         cmd.direction = f32::from(self.loops.target[1]) * 0.65 * self.config.sign(6) as f32;
+        let yaw_sign = self.config.sign(6) as i16;
         let Some((request, inhibited)) = self.direct.as_mut().and_then(|d| {
-            let out = d
-                .smooth
-                .as_mut()?
-                .step(d.pose, wheel_forward, cmd, gains, v_norm_mv);
+            let gyro_z = d
+                .last
+                .map(|(_, f)| f.gyro[2].saturating_mul(yaw_sign))
+                .unwrap_or(0);
+            let out = d.smooth.as_mut()?.step_with_yaw(
+                d.pose,
+                gyro_z,
+                wheel_forward,
+                cmd,
+                gains,
+                v_norm_mv,
+            );
             Some((out.duties, out.inhibited))
         }) else {
             return [0; 2];
@@ -606,9 +612,7 @@ impl Controller {
         } else {
             // Reconstruct the two timer arguments in the convention expected
             // by GetMotorPulse: C performs the TIM4 negation inside the loop.
-            let output = d
-                .control
-                .step(d.pose, [a, b.wrapping_neg()], cmd, gains);
+            let output = d.control.step(d.pose, [a, b.wrapping_neg()], cmd, gains);
             (output.duties(), output.inhibited)
         };
         self.apply_direct_output(request, inhibited)

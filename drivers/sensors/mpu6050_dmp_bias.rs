@@ -18,6 +18,19 @@ const HANDHELD_GYRO_BIAS_MAX_DPS: i32 = 4;
 const EXTRA_STILL_GYRO_DPS: i32 = 2;
 const REGULAR_SETTLE_MS: u32 = 20;
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum BiasMode {
+    Workbench,
+    HandheldGyroOnly,
+    HandheldUpright,
+}
+
+impl BiasMode {
+    fn handheld(self) -> bool {
+        !matches!(self, Self::Workbench)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Biases {
     gyro: [i32; 3],  // dps in Q16
@@ -29,13 +42,13 @@ fn gravity_norm_squared(accel: [i32; 3]) -> i64 {
     accel.into_iter().map(|n| i64::from(n).pow(2)).sum()
 }
 
-fn plausible_gravity(norm_squared: i64, counts_per_g: i64, handheld_gyro_only: bool) -> bool {
+fn plausible_gravity(norm_squared: i64, counts_per_g: i64, handheld: bool) -> bool {
     // Workbench mode accepts stationary MPU6050 Z-axis zero-g tolerances down
-    // to 0.886 g (1815 / 2048 counts at ±16 g). Handheld gyro-only mode widens
+    // to 0.886 g (1815 / 2048 counts at ±16 g). Handheld modes widen
     // the envelope to ~0.78..1.20 g (1600..2460 counts) so ±0.10 g vertical
-    // hand tremor around physical Z≈1859 does not abort gyro calibration,
+    // hand tremor around physical Z≈1859 does not abort startup calibration,
     // while still rejecting unsettled ±2 g scale outliers, drops, or throws.
-    let (min_counts, max_z_counts, max_xy_counts) = if handheld_gyro_only {
+    let (min_counts, max_z_counts, max_xy_counts) = if handheld {
         (1600, 2460, 0)
     } else {
         (1815, 2191, 102)
@@ -78,7 +91,7 @@ fn get_st_biases(
     bus: &mut dyn I2cBus,
     delay_ms: &mut impl FnMut(u32),
     hw_test: bool,
-    handheld_gyro_only: bool,
+    mode: BiasMode,
     diagnostics: &mut BiasDiagnostics,
 ) -> Result<Option<Biases>, HalError> {
     diagnostics.stage = if hw_test {
@@ -178,7 +191,7 @@ fn get_st_biases(
             // The sum of squares of three signed 16-bit readings fits u32.
             stats.gravity_min_sq = stats.gravity_min_sq.min(norm as u32);
             stats.gravity_max_sq = stats.gravity_max_sq.max(norm as u32);
-            if !plausible_gravity(norm, ACCEL_TEST_SENS, handheld_gyro_only) {
+            if !plausible_gravity(norm, ACCEL_TEST_SENS, mode.handheld()) {
                 stats.gravity_bad_count += 1;
                 stats.gravity_first_bad.get_or_insert(index as u8);
                 stats.gravity_last_bad = Some(index as u8);
@@ -210,7 +223,7 @@ fn get_st_biases(
     // Handheld mode tolerates gentle upright hand micro-tremor (~0.088 g,
     // ~2.1 dps p2p) while rejecting power-switch flip jolts so transient
     // hand rocking is never baked into D_EXT_GYRO_BIAS.
-    let (max_accel_span, max_gyro_span, max_gyro_dps) = if handheld_gyro_only {
+    let (max_accel_span, max_gyro_span, max_gyro_dps) = if mode.handheld() {
         (180, 280, HANDHELD_GYRO_BIAS_MAX_DPS)
     } else {
         (82, 196, GYRO_BIAS_MAX_DPS)
@@ -228,15 +241,28 @@ fn get_st_biases(
         diagnostics.reason = BiasReason::GyroRange;
         return Ok(None);
     }
-    // Z-axis gravity is required for accelerometer bias only. It is not
-    // required to estimate a stationary gyro's electrical zero offset.
-    let level = !handheld_gyro_only
-        && !hw_test
-        && magnitude(0) <= 102
-        && magnitude(1) <= 102
-        && min[2].abs().min(max[2].abs()) >= 1815
-        && magnitude(2) <= 2191
-        && min[2].signum() == max[2].signum();
+    // Z-axis gravity is required for accelerometer bias only. HandheldUpright
+    // matches official 0327 run_self_test() by writing dmp_set_accel_bias()
+    // when the car is held near vertical (~±12° Pitch, ~±14° Roll), while
+    // falling back to GyroOnly when resting on its -31.46° tail stand.
+    let level = !hw_test
+        && match mode {
+            BiasMode::Workbench => {
+                magnitude(0) <= 102
+                    && magnitude(1) <= 102
+                    && min[2].abs().min(max[2].abs()) >= 1815
+                    && magnitude(2) <= 2191
+                    && min[2].signum() == max[2].signum()
+            }
+            BiasMode::HandheldGyroOnly => false,
+            BiasMode::HandheldUpright => {
+                magnitude(0) <= 430
+                    && magnitude(1) <= 500
+                    && min[2].abs().min(max[2].abs()) >= 1600
+                    && magnitude(2) <= 2460
+                    && min[2].signum() == max[2].signum()
+            }
+        };
 
     let q16 =
         |i: usize, sens: i64| (i64::from(sum[i]) * i64::from(Q16) / sens / packets as i64) as i32;
@@ -290,15 +316,13 @@ fn gyro_self_test(regular: Biases, stimulated: Biases, trim: [u8; 4]) -> u8 {
 fn collect_self_test(
     bus: &mut dyn I2cBus,
     delay_ms: &mut impl FnMut(u32),
-    handheld_gyro_only: bool,
+    mode: BiasMode,
     diagnostics: &mut BiasDiagnostics,
 ) -> Result<Option<Biases>, HalError> {
-    let Some(regular) = get_st_biases(bus, delay_ms, false, handheld_gyro_only, diagnostics)?
-    else {
+    let Some(regular) = get_st_biases(bus, delay_ms, false, mode, diagnostics)? else {
         return Ok(None);
     };
-    let Some(stimulated) = get_st_biases(bus, delay_ms, true, handheld_gyro_only, diagnostics)?
-    else {
+    let Some(stimulated) = get_st_biases(bus, delay_ms, true, mode, diagnostics)? else {
         return Ok(None);
     };
     // Internal stimulus can legitimately change the sign of an accel axis.
@@ -316,7 +340,7 @@ fn collect_self_test(
 fn still_after_restore(
     bus: &mut dyn I2cBus,
     baseline: Biases,
-    handheld_gyro_only: bool,
+    mode: BiasMode,
     diagnostics: &mut BiasDiagnostics,
 ) -> Result<BiasCalibration, HalError> {
     diagnostics.stage = BiasStage::Restore;
@@ -328,10 +352,10 @@ fn still_after_restore(
     });
     diagnostics.restored = Some(raw);
     let accel: [i32; 3] = core::array::from_fn(|i| i32::from(raw[i]) * 4);
-    let mut level = baseline.level && !handheld_gyro_only;
+    let mut level = baseline.level;
     let mut gravity_change_squared = 0_i64;
     let mut extra_still = false;
-    let (max_gyro_dps, max_accel_delta, max_gyro_delta) = if handheld_gyro_only {
+    let (max_gyro_dps, max_accel_delta, max_gyro_delta) = if mode.handheld() {
         (HANDHELD_GYRO_BIAS_MAX_DPS, 5_500, 2 * Q16)
     } else {
         (GYRO_BIAS_MAX_DPS, 2_621, Q16)
@@ -350,23 +374,36 @@ fn still_after_restore(
         }
         gravity_change_squared += i64::from(accel_change).pow(2);
         extra_still |= gyro.abs().max(baseline.gyro[i].abs()) > EXTRA_STILL_GYRO_DPS * Q16;
-        level &= if i == 2 {
-            value.signum() == baseline.accel[2].signum()
-                && (-7456..=4587).contains(&(value.abs() - Q16))
-        } else {
-            value.abs() <= 3276
+        level &= match mode {
+            BiasMode::Workbench => {
+                if i == 2 {
+                    value.signum() == baseline.accel[2].signum()
+                        && (-7456..=4587).contains(&(value.abs() - Q16))
+                } else {
+                    value.abs() <= 3276
+                }
+            }
+            BiasMode::HandheldGyroOnly => false,
+            BiasMode::HandheldUpright => match i {
+                0 => value.abs() <= 14_000,
+                1 => value.abs() <= 16_500,
+                _ => {
+                    value.signum() == baseline.accel[2].signum()
+                        && (-14_500..=13_500).contains(&(value.abs() - Q16))
+                }
+            },
         };
     }
     // A larger constant gyro value can also represent slow physical
     // rotation. Require tighter gravity-vector agreement across both
     // captures for that case in workbench mode.
-    if !handheld_gyro_only && extra_still && gravity_change_squared > i64::from(Q16 / 40).pow(2) {
+    if !mode.handheld() && extra_still && gravity_change_squared > i64::from(Q16 / 40).pow(2) {
         diagnostics.reason = BiasReason::RestoreMotion;
         return Ok(BiasCalibration::None);
     }
     if level {
         Ok(BiasCalibration::Both)
-    } else if plausible_gravity(gravity_norm_squared(accel), i64::from(Q16), handheld_gyro_only) {
+    } else if plausible_gravity(gravity_norm_squared(accel), i64::from(Q16), mode.handheld()) {
         Ok(BiasCalibration::GyroOnly)
     } else {
         diagnostics.reason = BiasReason::RestoreGravity;
@@ -405,13 +442,13 @@ fn write_biases(bus: &mut dyn I2cBus, biases: Biases, write_accel: bool) -> Resu
 pub(super) fn run_self_test(
     bus: &mut dyn I2cBus,
     delay_ms: &mut impl FnMut(u32),
-    handheld_gyro_only: bool,
+    mode: BiasMode,
 ) -> Result<BiasDiagnostics, HalError> {
     let mut diagnostics = BiasDiagnostics::new();
     if !full_accel_sensitivity(bus, &mut diagnostics)? {
         return Ok(diagnostics);
     }
-    let captured = collect_self_test(bus, delay_ms, handheld_gyro_only, &mut diagnostics);
+    let captured = collect_self_test(bus, delay_ms, mode, &mut diagnostics);
     // Attempt restoration after every capture exit, including an I2C error.
     // Keep the first transport error; never enable DMP on a failed bus/restore.
     let restored = configure_sensor(bus, delay_ms);
@@ -420,7 +457,7 @@ pub(super) fn run_self_test(
     let Some(biases) = captured else {
         return Ok(diagnostics);
     };
-    let status = still_after_restore(bus, biases, handheld_gyro_only, &mut diagnostics)?;
+    let status = still_after_restore(bus, biases, mode, &mut diagnostics)?;
     if status != BiasCalibration::None {
         write_biases(bus, biases, status == BiasCalibration::Both)?;
         diagnostics.bias = status;

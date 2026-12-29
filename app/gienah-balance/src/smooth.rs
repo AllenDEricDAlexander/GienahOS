@@ -19,7 +19,10 @@ use crate::stock::{Command, Gains, Pose};
 pub const SMOOTH_GAINS: [i16; 5] = [1913, 185, 580, 95, 0];
 
 const NOMINAL_BATTERY_MV: f32 = 11_350.0;
-const POSITION_LIMIT: f32 = 6_800.0;
+const POSITION_LIMIT: f32 = 4_800.0;
+const DRIVE_POSITION_LIMIT: f32 = 2_800.0;
+const MAX_DRIVE_SPEED: f32 = 280.0;
+const MAX_DRIVE_DIR: f32 = 320.0;
 /// 200 Hz IIR alpha matching official `0.7` retention over 8 ticks (`(1 - 0.0436)^8 ≈ 0.70`).
 const SPEED_LPF_ALPHA_5MS: f32 = 0.0436;
 /// Per-5ms integration scale matching once-per-40ms integration (`1 / 8`).
@@ -29,7 +32,7 @@ const PICKUP_CONFIRM_TICKS: u8 = 16;
 const PICKUP_SETTLE_TICKS: u8 = 30;
 const REENGAGE_RAMP_TICKS: u8 = 20;
 const MAX_DIR_STEP: f32 = 25.0;
-const MAX_SPEED_STEP: f32 = 60.0;
+const MAX_SPEED_STEP: f32 = 35.0;
 
 #[inline(never)]
 fn slew(current: f32, target: f32, max_step: f32) -> f32 {
@@ -228,27 +231,29 @@ impl SmoothLoop {
             self.pickup_spin = 0;
         }
 
-        if cmd.speed != 0.0 {
+        let target_speed = clamp_sym(cmd.speed, MAX_DRIVE_SPEED);
+        let target_dir = clamp_sym(cmd.direction, MAX_DRIVE_DIR);
+        if target_speed != 0.0 {
             self.releasing_position = false;
         }
-        self.speed_ramped = slew(self.speed_ramped, cmd.speed, MAX_SPEED_STEP);
-        self.dir_ramped = slew(self.dir_ramped, cmd.direction, MAX_DIR_STEP);
+        self.speed_ramped = slew(self.speed_ramped, target_speed, MAX_SPEED_STEP);
+        self.dir_ramped = slew(self.dir_ramped, target_dir, MAX_DIR_STEP);
 
-        // Track forward and reverse Hall pulse envelopes separately so a wheel
-        // that drops forward edges (+5/+84) while retaining reverse edges
-        // (-72/-88) stays latched across reverse swings instead of rectifying
-        // back-and-forth balance micro-oscillations into continuous one-way drift.
-        if wheel_forward[0] > 0 || wheel_forward[1] > 0 {
-            self.fwd_r = self.fwd_r * 0.96 + f32::from(wheel_forward[0].max(0));
-            self.fwd_l = self.fwd_l * 0.96 + f32::from(wheel_forward[1].max(0));
-        }
-        if wheel_forward[0] < 0 || wheel_forward[1] < 0 {
-            let neg_r = (-i32::from(wheel_forward[0])).max(0) as u16;
-            let neg_l = (-i32::from(wheel_forward[1])).max(0) as u16;
-            self.rev_r = self.rev_r * 0.96 + f32::from(neg_r);
-            self.rev_l = self.rev_l * 0.96 + f32::from(neg_l);
-        }
-        if self.dir_ramped.abs() < 1.0 {
+        // Track forward and reverse Hall pulse envelopes separately during
+        // straight-line balance so a wheel that drops forward edges (+5/+84)
+        // while retaining reverse edges (-72/-88) stays latched across reverse
+        // swings instead of rectifying micro-oscillations into one-way drift.
+        if self.dir_ramped.abs() < 5.0 {
+            if wheel_forward[0] > 0 || wheel_forward[1] > 0 {
+                self.fwd_r = self.fwd_r * 0.96 + f32::from(wheel_forward[0].max(0));
+                self.fwd_l = self.fwd_l * 0.96 + f32::from(wheel_forward[1].max(0));
+            }
+            if wheel_forward[0] < 0 || wheel_forward[1] < 0 {
+                let neg_r = (-i32::from(wheel_forward[0])).max(0) as u16;
+                let neg_l = (-i32::from(wheel_forward[1])).max(0) as u16;
+                self.rev_r = self.rev_r * 0.96 + f32::from(neg_r);
+                self.rev_l = self.rev_l * 0.96 + f32::from(neg_l);
+            }
             let r_drop = (self.fwd_l >= 18.0 && self.fwd_r < self.fwd_l * 0.72)
                 || (self.rev_l >= 18.0 && self.rev_r < self.rev_l * 0.72);
             let l_drop = (self.fwd_r >= 18.0 && self.fwd_l < self.fwd_r * 0.72)
@@ -268,14 +273,14 @@ impl SmoothLoop {
             }
         }
 
-        let raw_sum = if self.dir_ramped.abs() < 1.0 {
-            match self.degraded_wheel {
-                Some(0) => 2 * self.win_l,
-                Some(1) => 2 * self.win_r,
-                _ => self.win_r + self.win_l,
-            }
-        } else {
-            self.win_r + self.win_l
+        // Reconstruct true center-of-axle longitudinal wheel sum even during
+        // differential steering: left = common + dir_ramped, right = common - dir_ramped,
+        // so (win_l - win_r_true) ≈ 0.36 * dir_ramped.
+        let diff_est = (0.36 * self.dir_ramped) as i32;
+        let raw_sum = match self.degraded_wheel {
+            Some(0) => 2 * self.win_l - diff_est,
+            Some(1) => 2 * self.win_r + diff_est,
+            _ => self.win_r + self.win_l,
         };
         self.filtered = self.filtered * (1.0 - SPEED_LPF_ALPHA_5MS)
             + (raw_sum as f32) * SPEED_LPF_ALPHA_5MS;
@@ -286,13 +291,22 @@ impl SmoothLoop {
                 self.releasing_position = false;
             }
         }
+        let active_drive = target_speed.abs() > 0.5 || self.speed_ramped.abs() > 1.0;
+        if !active_drive && self.dir_ramped.abs() >= 10.0 {
+            self.position *= 0.99;
+        }
+        let pos_limit = if active_drive {
+            DRIVE_POSITION_LIMIT
+        } else {
+            POSITION_LIMIT
+        };
         self.position = clamp_sym(
             self.position + (self.filtered + self.speed_ramped + cmd.sonar) * INTEGRATOR_SCALE_5MS,
-            POSITION_LIMIT,
+            pos_limit,
         );
 
-        if angle.abs() > 9.0 || self.filtered.abs() > 160.0 {
-            self.sprint_cooldown = 600;
+        if angle.abs() > 9.5 || (!active_drive && self.filtered.abs() > 235.0) {
+            self.sprint_cooldown = 500;
         } else if self.sprint_cooldown > 0 {
             self.sprint_cooldown -= 1;
         }
@@ -303,29 +317,30 @@ impl SmoothLoop {
         self.avg_common = self.avg_common * 0.90 + common * 0.10;
         self.avg_speed = self.avg_speed * 0.90 + self.filtered * 0.10;
 
-        // Learn static chassis/battery center-of-gravity lean only during free
-        // uncommanded hover (low net motor torque => no external hand hold,
-        // displaced from origin with opposite-sign angle vs position), allowing
-        // position*Vi to bring the vehicle back to its starting spot without
-        // winding position into POSITION_LIMIT saturation.
-        let free_hover = self.sprint_cooldown == 0
-            && cmd.speed == 0.0
+        // Active CG equilibrium & anti-walk auto-trim: whenever uncommanded
+        // and displaced from origin with angle opposing position, trim toward
+        // the true gravitational equilibrium both when hovering displaced AND
+        // when residual CG tilt (>3.4°) would otherwise cause steady walking.
+        let pos_sign = if self.position >= 0.0 { 1.0 } else { -1.0 };
+        let not_returning = pos_sign * self.avg_speed >= -8.0;
+        let not_hand_held = self.position.abs() >= 450.0 || self.avg_common.abs() <= 130.0;
+        let can_trim = self.sprint_cooldown == 0
+            && !active_drive
             && cmd.sonar == 0.0
-            && self.speed_ramped.abs() < 0.5
             && self.dir_ramped.abs() < 1.0
             && !self.releasing_position
-            && raw_angle.abs() <= 8.0
-            && self.avg_speed.abs() <= 32.0
-            && self.avg_common.abs() <= 130.0
-            && self.position.abs() >= 240.0
-            && angle * self.position < 0.0;
-        if free_hover {
+            && raw_angle.abs() <= 12.0
+            && self.position.abs() >= 220.0
+            && angle * self.position < 0.0
+            && not_returning
+            && not_hand_held;
+        if can_trim {
             if self.quiet_ticks < 40 {
                 self.quiet_ticks += 1;
             }
-            if self.quiet_ticks >= 10 {
-                let step_deg = clamp_sym(angle * 0.006, 0.006);
-                self.cg_trim = clamp_sym(self.cg_trim + step_deg, 6.5);
+            if self.quiet_ticks >= 8 {
+                let step_deg = clamp_sym(angle * 0.009, 0.012);
+                self.cg_trim = clamp_sym(self.cg_trim + step_deg, 9.5);
                 angle = raw_angle - self.cg_trim;
                 angle_out = angle * gains.kp + f32::from(pose.gyro_x) * gains.kd;
                 common = angle_out + speed_used;

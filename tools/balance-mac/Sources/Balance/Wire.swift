@@ -118,10 +118,10 @@ struct BalanceConfig: Equatable {
 
     static let official = BalanceConfig(angleKp: 1913, angleKd: 210, speedKp: 700, speedKi: 100,
                                        zeroAngle: 0, directions: 0x4b, angleKi: 0, isOfficial: true)
-    /// The direct-upright YB-BST01 target uses the DMP-synchronized anti-jitter
-    /// PID defaults (Kp 165.0, Kd 0.215, Vp 6.20, Vi 0.085), with the original
+    /// The direct-upright YB-BST01 target uses the 200 Hz SmoothLoop defaults
+    /// (Kp 191.3, Kd 0.185, Vp 5.80, Vi 0.095), with the original
     /// X-axis and wheel/encoder orientation (0x08).
-    static let direct0327 = BalanceConfig(angleKp: 1650, angleKd: 215, speedKp: 620, speedKi: 85,
+    static let direct0327 = BalanceConfig(angleKp: 1913, angleKd: 185, speedKp: 580, speedKi: 95,
                                           zeroAngle: 0, directions: 0x08, angleKi: 0, isOfficial: true)
     static let angleKiOptions: [Int16] = [0, 2, 4, 6, 8, 10, 12]
 

@@ -578,7 +578,7 @@ final class WireTests: XCTestCase {
     func testDirectAndRecoveryOfficialDefaultsRemainDistinct() {
         let direct = BalanceConfig.direct0327
         XCTAssertTrue(direct.isValidForDirect0327)
-        XCTAssertEqual(direct.values, [1650, 215, 620, 85, 0])
+        XCTAssertEqual(direct.values, [1913, 185, 580, 95, 0])
         XCTAssertEqual(direct.angleKi, 0)
         XCTAssertEqual(direct.directions, 0x08)
         XCTAssertEqual(BalanceConfig.official.directions, 0x4b)

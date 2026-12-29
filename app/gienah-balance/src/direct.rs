@@ -5,8 +5,13 @@ use super::{
     calibration::Calibration,
     smooth::{SmoothLoop, SMOOTH_GAINS},
     stock::{self, DmpPacket, Pose},
+    wire::AsciiRemote,
     Controller, Fault, Output, Sample, State,
 };
+
+/// Deadman timeout for state-latched `$...#` Bluetooth mobile app commands in
+/// case the phone disconnects while a direction button is held down.
+pub(super) const ASCII_REMOTE_TIMEOUT_MS: u32 = 4_000;
 
 /// Maximum age of the latest DMP packet before declaring an IMU stream fault.
 /// At 100 Hz (10 ms nominal), 40 ms tolerates 1–2 transient motor-EMI packet
@@ -39,6 +44,8 @@ pub(super) struct Direct {
     auto_rearm: bool,
     rearm_ticks: u8,
     drive_synced: bool,
+    pub(super) ascii_remote: AsciiRemote,
+    pub(super) ascii_until_ms: Option<u32>,
     v_init: bool,
     v_fast_mv: u16,
     v_norm_mv: u16,
@@ -111,6 +118,8 @@ impl Direct {
 
     pub(super) fn lose_link(&mut self, vp: i16) {
         self.drive_synced = false;
+        self.ascii_remote.reset();
+        self.ascii_until_ms = None;
         if !self.autonomous || core::mem::replace(&mut self.driving, false) {
             self.hold_here(vp);
         }
@@ -143,6 +152,8 @@ impl Direct {
         self.autonomous = false;
         self.rearm_ticks = 0;
         self.drive_synced = false;
+        self.ascii_remote.reset();
+        self.ascii_until_ms = None;
         self.control = stock::Loop::default();
         if let Some(smooth) = self.smooth.as_mut() {
             if self.auto_rearm {
@@ -531,7 +542,12 @@ impl Controller {
     }
 
     fn smooth_control(&mut self, v_norm_mv: u16) -> [i16; 2] {
-        let (gains, cmd, wheel_forward) = self.direct_inputs();
+        let (gains, mut cmd, wheel_forward) = self.direct_inputs();
+        // SmoothLoop omits the harsh ±85 step deadzone so upright hover stays
+        // silent; give steering enough differential PWM authority (~23% at the
+        // Mac app's default 35% slider, capped at MAX_DRIVE_DIR = 320‰) to
+        // pivot cleanly against gearbox and tire static friction.
+        cmd.direction = f32::from(self.loops.target[1]) * 0.65 * self.config.sign(6) as f32;
         let Some((request, inhibited)) = self.direct.as_mut().and_then(|d| {
             let out = d
                 .smooth

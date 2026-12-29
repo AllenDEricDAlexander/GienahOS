@@ -130,6 +130,16 @@ impl MockBus {
         })
     }
 
+    fn initialize_upright_with_diagnostics(
+        &mut self,
+        image: &[u8],
+    ) -> Result<dmp::BiasDiagnostics, HalError> {
+        let trace = self.trace.clone();
+        dmp::initialize_upright_with_diagnostics(self, image, |ms| {
+            trace.borrow_mut().push(Operation::Delay(ms));
+        })
+    }
+
     fn set_stationary_accel(&mut self, accel: [i16; 3]) {
         // The same constant 0.34 g factory-trim stimulus, independent of
         // the direction of the static 1 g reference. ±16 g test to ±2 g.
@@ -1314,4 +1324,21 @@ fn handheld_gyro_only_calibrates_under_upright_tremor_without_baking_tilt_into_a
         .unwrap();
     assert_eq!(spin_diag.bias, dmp::BiasCalibration::None);
     assert_eq!(spin_diag.reason, dmp::BiasReason::GyroRange);
+
+    // Upright handheld mode writes BOTH gyro & accel biases when held near
+    // vertical (~5.5° CG lean: Y = -196 counts at ±16 g), while falling back
+    // to GyroOnly when resting on the -31.46° tail stand (Y = 1069 counts).
+    let mut upright = MockBus::new();
+    upright.set_stationary_accel([20, -196, 2020]);
+    let up_diag = upright.initialize_upright_with_diagnostics(&image).unwrap();
+    assert_eq!(up_diag.bias, dmp::BiasCalibration::Both);
+    assert_ne!(&upright.memory[0x294..0x2a0], &image[0x294..0x2a0]);
+    assert_ne!(&upright.memory[0x3d0..0x3dc], &image[0x3d0..0x3dc]);
+
+    let mut tail = MockBus::new();
+    tail.set_stationary_accel([0, 1069, 1747]);
+    let tail_diag = tail.initialize_upright_with_diagnostics(&image).unwrap();
+    assert_eq!(tail_diag.bias, dmp::BiasCalibration::GyroOnly);
+    assert_eq!(&tail.memory[0x294..0x2a0], &image[0x294..0x2a0]);
+    assert_ne!(&tail.memory[0x3d0..0x3dc], &image[0x3d0..0x3dc]);
 }

@@ -67,7 +67,7 @@ impl Sensor {
             // baking switch-flip angular velocity into D_EXT_GYRO_BIAS.
             let mut attempt = 0u8;
             let diag = loop {
-                let d = dmp::initialize_gyro_bias_with_diagnostics(bus, DMP_IMAGE, delay).ok()?;
+                let d = dmp::initialize_upright_with_diagnostics(bus, DMP_IMAGE, delay).ok()?;
                 attempt += 1;
                 if attempt >= 4
                     || d.bias != dmp::BiasCalibration::None

@@ -205,6 +205,7 @@ impl Controller {
                         if !d.accept_drive(target, self.link.neutral(now)) {
                             return false;
                         }
+                        d.ascii_until_ms = None;
                         d.set_motion(target != [0; 2], self.config.gains[2]);
                     }
                     self.loops.set_target(target);
@@ -270,6 +271,9 @@ impl Controller {
     fn receive(&mut self, s: &Sample, bytes: &[u8]) {
         if s.link_error || bytes.len() > 32 {
             self.link.decoder = wire::Decoder::default();
+            if let Some(d) = self.direct.as_mut() {
+                d.ascii_remote.reset();
+            }
             self.link.rejected = self.link.rejected.saturating_add(1);
             let smooth_tolerate = bytes.len() <= 32
                 && self
@@ -299,10 +303,32 @@ impl Controller {
             // Parse fresh bytes after the gap so the next STOP isn't lost.
         }
         for &byte in bytes {
+            let in_binary = self.link.decoder.in_frame();
             match self.link.decoder.push(byte) {
                 Ok(None) => {}
-                Ok(Some(cmd)) if self.handle(cmd, s) => {}
-                _ => self.link.rejected = self.link.rejected.saturating_add(1),
+                Ok(Some(cmd)) if self.handle(cmd, s) => continue,
+                _ => {
+                    self.link.rejected = self.link.rejected.saturating_add(1);
+                    continue;
+                }
+            }
+            if !in_binary && !self.link.decoder.in_frame() {
+                let ascii_target = self
+                    .direct
+                    .as_mut()
+                    .filter(|d| d.smooth.is_some() && d.autonomous)
+                    .and_then(|d| d.ascii_remote.push(byte));
+                if let Some(target) = ascii_target {
+                    if self.state == State::Balancing && !self.link.online(s.now_ms) {
+                        if let Some(d) = self.direct.as_mut() {
+                            d.ascii_until_ms = (target != [0, 0]).then(|| {
+                                s.now_ms.wrapping_add(direct::ASCII_REMOTE_TIMEOUT_MS)
+                            });
+                            d.set_motion(target != [0, 0], self.config.gains[2]);
+                        }
+                        self.loops.set_target(target);
+                    }
+                }
             }
         }
     }
@@ -362,6 +388,21 @@ impl Controller {
                 }
             } else if self.state == State::Pulse || self.recovering() {
                 self.lock();
+            }
+        } else if !self.link.online(now) {
+            let expired_ascii = self.direct.as_mut().is_some_and(|d| {
+                if d.ascii_until_ms
+                    .is_some_and(|until| (now.wrapping_sub(until) as i32) >= 0)
+                {
+                    d.ascii_until_ms = None;
+                    d.set_motion(false, self.config.gains[2]);
+                    true
+                } else {
+                    false
+                }
+            });
+            if expired_ascii {
+                self.loops.stop_motion();
             }
         }
         self.wheels.update(s.encoders, self.config);

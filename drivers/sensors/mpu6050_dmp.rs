@@ -319,7 +319,7 @@ pub fn initialize_with_diagnostics(
     mut delay_ms: impl FnMut(u32),
 ) -> Result<BiasDiagnostics, HalError> {
     prepare(bus, image, &mut delay_ms)?;
-    let diagnostics = bias::run_self_test(bus, &mut delay_ms, false)?;
+    let diagnostics = bias::run_self_test(bus, &mut delay_ms, bias::BiasMode::Workbench)?;
     enable_dmp(bus, &mut delay_ms)?;
     Ok(diagnostics)
 }
@@ -337,7 +337,23 @@ pub fn initialize_gyro_bias_with_diagnostics(
     mut delay_ms: impl FnMut(u32),
 ) -> Result<BiasDiagnostics, HalError> {
     prepare(bus, image, &mut delay_ms)?;
-    let diagnostics = bias::run_self_test(bus, &mut delay_ms, true)?;
+    let diagnostics = bias::run_self_test(bus, &mut delay_ms, bias::BiasMode::HandheldGyroOnly)?;
+    enable_dmp(bus, &mut delay_ms)?;
+    Ok(diagnostics)
+}
+
+/// Upright-handheld DMP startup bias calibration matching official 0327
+/// `run_self_test()`: writes both gyro and accelerometer biases
+/// (`BiasCalibration::Both`) when the vehicle is powered on held near vertical
+/// (`~±14°` Roll, `~±12°` Pitch), while falling back safely to
+/// `BiasCalibration::GyroOnly` if powered on resting on its `-31.46°` tail stand.
+pub fn initialize_upright_with_diagnostics(
+    bus: &mut dyn I2cBus,
+    image: &[u8],
+    mut delay_ms: impl FnMut(u32),
+) -> Result<BiasDiagnostics, HalError> {
+    prepare(bus, image, &mut delay_ms)?;
+    let diagnostics = bias::run_self_test(bus, &mut delay_ms, bias::BiasMode::HandheldUpright)?;
     enable_dmp(bus, &mut delay_ms)?;
     Ok(diagnostics)
 }

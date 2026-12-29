@@ -2864,4 +2864,85 @@ mod direct_0327 {
         }
         assert_eq!(usb_first.ctrl.state, State::Fault);
     }
+
+    #[test]
+    fn smooth_bluetooth_yahboom_ascii_and_mac_binary_drive_turn_and_stop_in_place() {
+        let mut r = Rig::new();
+        r.ctrl = Controller::smooth_boot(true, true);
+        r.sample.battery_mv = 11_350;
+
+        // Boot upright at 0° -> [0, 0]
+        assert_eq!(step(&mut r, Some(packet(0.0, 0)), &[]), [0, 0]);
+        assert!(r.ctrl.balancing());
+
+        // Official Yahboom app Forward: "$1,0,0,0,0,0,0,0,0,0#"
+        let fwd_out = step(&mut r, None, b"$1,0,0,0,0,0,0,0,0,0#");
+        assert_eq!(r.ctrl.loops.target, [500, 0]);
+        assert_eq!(r.ctrl.link.rejected, 0);
+        assert!(fwd_out[0] >= 0 && fwd_out[0] == fwd_out[1]);
+        for i in 0..8 {
+            let p = (i % 2 == 0).then(|| packet(0.0, 0));
+            let out = step(&mut r, p, &[]);
+            assert_eq!(out[0], out[1]);
+            if i >= 1 {
+                assert!(out[0] > 0);
+            }
+        }
+
+        // Official Yahboom app Stop: "$0,0,0,0,0,0,0,0,0,0#" -> bumpless hold_here decay!
+        let stop_1 = step(&mut r, Some(packet(0.0, 0)), b"$0,0,0,0,0,0,0,0,0,0#");
+        assert_eq!(r.ctrl.loops.target, [0, 0]);
+        let mut last = stop_1[0];
+        for i in 0..45 {
+            let p = (i % 2 == 0).then(|| packet(0.0, 0));
+            let out = step(&mut r, p, &[]);
+            assert!(out[0] <= last);
+            last = out[0];
+        }
+        assert!(last <= 5);
+
+        // Official Yahboom app Backward: "$2,0,0,0,0,0,0,0,0,0#"
+        step(&mut r, Some(packet(0.0, 0)), b"$2,0,0,0,0,0,0,0,0,0#");
+        assert_eq!(r.ctrl.loops.target, [-500, 0]);
+        let mut rev_out = [0; 2];
+        for i in 0..10 {
+            let p = (i % 2 == 0).then(|| packet(0.0, 0));
+            rev_out = step(&mut r, p, &[]);
+        }
+        assert!(rev_out[0] < -15 && rev_out[0] == rev_out[1]);
+        step(&mut r, Some(packet(0.0, 0)), b"$0#");
+        for i in 0..50 {
+            let p = (i % 2 == 0).then(|| packet(0.0, 0));
+            step(&mut r, p, &[]);
+        }
+
+        // Official Yahboom app Left "$3,...#" and Right "$4,...#" differential turning!
+        step(&mut r, Some(packet(0.0, 0)), b"$3,0,0,0,0,0,0,0,0,0#");
+        assert_eq!(r.ctrl.loops.target, [0, -750]);
+        let mut left_turn = [0; 2];
+        for i in 0..8 {
+            let p = (i % 2 == 0).then(|| packet(0.0, 0));
+            left_turn = step(&mut r, p, &[]);
+        }
+        // Connector order: M1 (right wheel) forward (+), M2 (left wheel) backward (-) => turn left!
+        assert!(left_turn[0] > 150 && left_turn[1] < -150);
+
+        step(&mut r, Some(packet(0.0, 0)), b"$4,0,0,0,0,0,0,0,0,0#");
+        assert_eq!(r.ctrl.loops.target, [0, 750]);
+        let mut right_turn = [0; 2];
+        for i in 0..18 {
+            let p = (i % 2 == 0).then(|| packet(0.0, 0));
+            right_turn = step(&mut r, p, &[]);
+        }
+        // Connector order: M1 (right wheel) backward (-), M2 (left wheel) forward (+) => turn right!
+        assert!(right_turn[0] < -150 && right_turn[1] > 150);
+
+        // 4-second deadman timeout stops motion automatically if phone disconnects mid-turn!
+        for i in 0..805 {
+            let p = (i % 2 == 0).then(|| packet(0.0, 0));
+            step(&mut r, p, &[]);
+        }
+        assert_eq!(r.ctrl.loops.target, [0, 0]);
+        assert!(r.ctrl.balancing());
+    }
 }

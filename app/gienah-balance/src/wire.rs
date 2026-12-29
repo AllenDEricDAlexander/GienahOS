@@ -175,6 +175,10 @@ pub(crate) struct Decoder {
 }
 
 impl Decoder {
+    pub fn in_frame(&self) -> bool {
+        self.len != 0
+    }
+
     // Retain any prefix of a later frame even after an insertion/deletion
     // inside a packet. Every iteration consumes at least one byte.
     fn sync(&mut self) {
@@ -285,5 +289,81 @@ impl Session {
         data[6..8].copy_from_slice(&self.token.to_le_bytes());
         data[36..38].copy_from_slice(&self.rejected.to_le_bytes());
         data
+    }
+}
+
+/// Official Yahboom YB-BST01 `$...#` Bluetooth ASCII remote parser
+/// (`$1,0,...#` forward, `$2,0,...#` backward, `$3,0,...#` left, `$4,0,...#`
+/// right, `$0,1,...#` spin left, `$0,2,...#` spin right, `$0,0,...#` stop).
+pub(crate) struct AsciiRemote {
+    buf: [u8; 64],
+    len: u8,
+}
+
+impl Default for AsciiRemote {
+    fn default() -> Self {
+        Self {
+            buf: [0; 64],
+            len: 0,
+        }
+    }
+}
+
+impl AsciiRemote {
+    pub fn reset(&mut self) {
+        self.len = 0;
+    }
+
+    pub fn push(&mut self, byte: u8) -> Option<[i16; 2]> {
+        if byte == b'$' {
+            self.buf[0] = b'$';
+            self.len = 1;
+            return None;
+        }
+        if self.len == 0 {
+            return None;
+        }
+        if byte == b'#' {
+            let n = usize::from(self.len);
+            self.len = 0;
+            return Self::parse(&self.buf[..n]);
+        }
+        if !(0x20..=0x7e).contains(&byte) || usize::from(self.len) >= self.buf.len() {
+            self.len = 0;
+            return None;
+        }
+        self.buf[usize::from(self.len)] = byte;
+        self.len += 1;
+        None
+    }
+
+    fn parse(frame: &[u8]) -> Option<[i16; 2]> {
+        if frame.len() < 2 || frame[0] != b'$' {
+            return None;
+        }
+        let mut forward: i16 = match frame[1] {
+            b'1' | b'F' | b'f' => 500,
+            b'2' | b'B' | b'b' => -500,
+            b'3' | b'L' | b'l' | b'4' | b'R' | b'r' | b'0' | b'S' | b's' => 0,
+            _ => return None,
+        };
+        let mut turn: i16 = match frame[1] {
+            b'3' | b'L' | b'l' => -750,
+            b'4' | b'R' | b'r' => 750,
+            _ => 0,
+        };
+        if frame.len() >= 4 && frame[2] == b',' {
+            match frame[3] {
+                b'1' => turn = if forward == 0 { -900 } else { -650 },
+                b'2' => turn = if forward == 0 { 900 } else { 650 },
+                _ => {}
+            }
+            // Official "$0,0,0,0,1,..." PID/telemetry setting packets keep motion stopped.
+            if frame[1] == b'0' && !matches!(frame[3], b'1' | b'2') {
+                forward = 0;
+                turn = 0;
+            }
+        }
+        Some([forward, turn])
     }
 }

@@ -1,0 +1,14 @@
+[package]
+name = "gienah-panel"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Gienah panel button and synchronized light/sound application"
+
+[features]
+panel-link = []
+
+[dependencies]
+gienah-drivers = { path = "../../../rtos/drivers" }
+gienah-os-core = { path = "../../../rtos/os/core", features = ["large-resource-table"] }
+gienah-service = { path = "../../../rtos/services", features = ["led-effect","tft-monitor"] }

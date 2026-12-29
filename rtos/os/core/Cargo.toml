@@ -1,0 +1,24 @@
+[package]
+name = "gienah-os-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Device, I/O, storage and lifecycle management for GienahOS"
+
+[features]
+default = []
+large-resource-table = []
+sdk-hosted = ["gienah-kernel/sdk-hosted"]
+alloc = ["gienah-kernel/alloc"]
+fs = ["dep:gienah-bootloader"]
+large-files = ["fs"]
+flash-fs = ["fs"]
+test-hooks = ["gienah-kernel/std-mock"]
+
+[dependencies]
+gienah-kernel = { path = "../../kernel", default-features = false }
+gienah-hal = { path = "../../hal/core" }
+gienah-bootloader = { path = "../../bootloader/common", optional = true }
+
+[dev-dependencies]
+gienah-kernel = { path = "../../kernel", features = ["std-mock"] }

@@ -1,5 +1,5 @@
 [target.thumbv7m-none-eabi]
-runner = "./tools/run_stm32.py"
+runner = "./tools/flash/run_stm32.py"
 rustflags = [
     "-C", "link-arg=-Tlink.x",
 ]

@@ -1,0 +1,25 @@
+[package]
+name = "gienah-iot-node"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Gienah Node firmware and RTOS / SDK startup"
+
+[features]
+default = []
+shell = ["gienah-node/shell"]
+web = ["gienah-node/web"]
+mqtt = ["gienah-node/mqtt"]
+panel-link = ["gienah-node/panel-link"]
+ota = ["gienah-node/ota"]
+sdk-hosted = ["gienah-node/sdk-hosted"]
+
+[dependencies]
+gienah-node = { path = "../../apps/node" }
+gienah-kernel = { path = "../../../rtos/kernel", features = ["alloc"] }
+gienah-hal = { path = "../../../rtos/hal/core" }
+gienah-os-core = { path = "../../../rtos/os/core", features = ["alloc"] }
+gienah-service = { path = "../../../rtos/services" }
+
+[dev-dependencies]
+gienah-kernel = { path = "../../../rtos/kernel", features = ["std-mock"] }

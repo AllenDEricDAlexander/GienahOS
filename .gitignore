@@ -1,7 +1,7 @@
 /target
-/boards/esp8266-nodemcu/target
-/boards/esp8266-onboard-wifi/target
-/hal/esp8266-hal/target
+/embedded/boards/esp8266/nodemcu/target
+/embedded/boards/esp8266/onboard-wifi/target
+/rtos/hal/esp8266/target
 .idea/
 .DS_Store
 .env
@@ -10,11 +10,12 @@
 *.elf
 
 __pycache__/
-/bootloader/stm32/target/
-/bootloader/esp8266/target/
-/server/backend/target/
-/server/backend/data/
-/server/frontend/node_modules/
-/server/frontend/dist/
-/server/data/
+/rtos/bootloader/stm32/target/
+/rtos/bootloader/esp8266/target/
+/server/iot/backend/target/
+/server/iot/backend/data/
+/server/iot/frontend/node_modules/
+/server/iot/frontend/dist/
 *.tsbuildinfo
+
+**/node_modules/

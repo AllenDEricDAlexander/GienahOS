@@ -1,0 +1,35 @@
+[package]
+name = "gienah-service"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Optional RTOS services and protocol codecs"
+
+[lib]
+path = "lib.rs"
+
+[features]
+default = []
+panel-link = []
+alloc = ["gienah-kernel?/alloc"]
+fs = ["gienah-os-core?/fs"]
+shell = ["dep:gienah-hal", "dep:gienah-kernel", "dep:gienah-os-core"]
+http-server = ["json", "dep:gienah-hal", "dep:gienah-os-core"]
+mqtt-client = ["dep:gienah-hal", "dep:gienah-os-core"]
+ota = ["crypto", "json", "dep:gienah-hal", "dep:gienah-os-core"]
+tft-monitor = ["tft-display"]
+tft-display = ["dep:gienah-hal", "dep:gienah-os-core"]
+led-effect = ["dep:gienah-os-core"]
+wifi-scan = ["dep:gienah-hal", "dep:gienah-kernel", "dep:gienah-os-core"]
+crypto = ["dep:gienah-kernel"]
+json = []
+sdk-hosted = ["gienah-os-core?/sdk-hosted", "gienah-kernel?/sdk-hosted"]
+test-hooks = ["gienah-os-core?/test-hooks"]
+
+[dependencies]
+gienah-os-core = { path = "../os/core", optional = true }
+gienah-hal = { path = "../hal/core", optional = true }
+gienah-kernel = { path = "../kernel", default-features = false, optional = true }
+
+[dev-dependencies]
+gienah-kernel = { path = "../kernel", features = ["std-mock"] }

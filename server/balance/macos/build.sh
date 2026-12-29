@@ -3,11 +3,17 @@ set -euo pipefail
 app_source="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$app_source/../../.." && pwd)"
 build_dir="$repo/target/balance-mac-swift"
-output="$repo/target/Gienah Balance.app"
+if [ -w /Applications ]; then
+    output="/Applications/Gienah Balance.app"
+else
+    mkdir -p "$HOME/Applications"
+    output="$HOME/Applications/Gienah Balance.app"
+fi
 mkdir -p "$build_dir"
+touch "$repo/target/.metadata_never_index"
 swift build --configuration release --package-path "$app_source" --scratch-path "$build_dir"
 binary_dir=$(swift build --show-bin-path --configuration release --package-path "$app_source" --scratch-path "$build_dir")
-stage="$(mktemp -d "$repo/target/balance-app.XXXXXX")"
+stage="$(mktemp -d "${TMPDIR:-/tmp}/gienah-balance-app.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
 bundle="$stage/Gienah Balance.app"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources" "$stage/AppIcon.iconset"
@@ -21,6 +27,7 @@ done
 iconutil -c icns "$stage/AppIcon.iconset" -o "$bundle/Contents/Resources/AppIcon.icns"
 codesign --force --sign - "$bundle"
 codesign --verify --strict "$bundle"
-rm -rf "$output"
-mv "$bundle" "$output"
+rm -rf "$output" "$repo/target/Gienah Balance.app"
+ditto "$bundle" "$output"
+codesign --verify --strict "$output"
 printf '%s\n' "$output"

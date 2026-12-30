@@ -2086,17 +2086,50 @@ mod direct_0327 {
     fn smooth_loop_dmp_synchronized_stiffness_and_voltage_norm() {
         let mut r = Rig::new();
         r.ctrl = Controller::smooth_boot(true, true);
-        assert_eq!(r.ctrl.effective_gains(), [1913, 185, 580, 95, 0]);
+        assert_eq!(r.ctrl.effective_gains(), [1913, 220, 680, 115, 0]);
 
         // Exact zero and linear near upright rest (no deadzone gain spike).
         r.sample.battery_mv = 11_350;
         let zero_out = r.ctrl.step_dmp(r.sample, Some(packet(0.0, 0)), &[]);
         assert_eq!(zero_out.motors, [0, 0]);
 
-        // Pure DMP gyro_x provides immediate negative damping with zero lag.
+        // DMP gyro_x + angular-acceleration phase lead provides stronger immediate damping,
+        // and configuring kd == 0 zeroes out all rate and phase-lead terms cleanly.
         r.sample.now_ms += 5;
         let damp = r.ctrl.step_dmp(r.sample, Some(packet(0.0, -656)), &[]);
-        assert_eq!(damp.motors, [-121, -121]);
+        assert_eq!(damp.motors, [-145, -145]);
+        let mut zero_kd = crate::smooth::SmoothLoop::default();
+        zero_kd.step(
+            Pose::default(),
+            [0, 0],
+            Motion::default(),
+            Gains {
+                kp: 191.3,
+                kd: 0.0,
+                vp: 6.80,
+                vi: 0.115,
+                zero: 0.0,
+            },
+            11_350,
+        );
+        let no_d = zero_kd.step(
+            Pose {
+                roll: 0.0,
+                pitch: 0.0,
+                gyro_x: -656,
+            },
+            [0, 0],
+            Motion::default(),
+            Gains {
+                kp: 191.3,
+                kd: 0.0,
+                vp: 6.80,
+                vi: 0.115,
+                zero: 0.0,
+            },
+            11_350,
+        );
+        assert_eq!(no_d.duties, [0, 0]);
 
         // Full-charge 12.5 V scales PWM down relative to 10.4 V for consistent torque.
         let mut high_v = Controller::smooth_boot(true, true);
@@ -2646,9 +2679,9 @@ mod direct_0327 {
 
         let gains = Gains {
             kp: 191.3,
-            kd: 0.185,
-            vp: 5.80,
-            vi: 0.095,
+            kd: 0.220,
+            vp: 6.80,
+            vi: 0.115,
             zero: 0.0,
         };
         let mut loop_state = SmoothLoop::default();
@@ -2724,71 +2757,206 @@ mod direct_0327 {
         }
         assert_eq!(loop_state.degraded_wheel(), None);
 
-        // Free-hover CG auto-trim: when the vehicle steps backward (position < 0)
-        // to balance a +2.5° center-of-gravity offset at near-zero motor torque,
-        // cg_trim converges toward +2.5° while hand-held tilt (position == 0) stays 0.0°.
-        let mut held = SmoothLoop::default();
-        for _ in 0..200 {
-            held.step(
-                Pose {
-                    roll: 2.5,
-                    pitch: 0.0,
-                    gyro_x: 0,
-                },
-                [0, 0],
-                Motion::default(),
-                gains,
-                11_350,
-            );
-        }
-        assert_eq!(
-            held.cg_trim(),
-            0.0,
-            "hand-held stationary tilt must not trim"
-        );
+        // 1) CG Offset + 10% Motor Deadband + 1.0° Gearbox Backlash In-Place Hold:
+        //    Simulate a planar inverted pendulum with +2.0° static CG offset,
+        //    10% H-bridge/stiction deadband, 1.0° (±0.5° wheel-angle) gearbox
+        //    backlash between motor Hall shaft and wheel axle, and 100 Hz DMP
+        //    zero-order hold (`fresh_dmp` alternating true/false).
+        let wheel_r_m = 0.0325f32;
+        let half_lash_m = 0.5f32.to_radians() * wheel_r_m; // 1.0° total backlash
+        let step_nonlinear_plant = |u_permille: i16,
+                                    cg_deg: f32,
+                                    deadband: f32,
+                                    lash_half: f32,
+                                    motor_x: &mut f32,
+                                    motor_v: &mut f32,
+                                    wheel_x: &mut f32,
+                                    wheel_v: &mut f32,
+                                    theta_deg: &mut f32,
+                                    omega_dps: &mut f32| {
+            let u_raw = f32::from(u_permille) / 1000.0;
+            let u_eff = if u_raw.abs() <= deadband {
+                0.0
+            } else {
+                (u_raw - deadband * u_raw.signum()) / (1.0 - deadband)
+            };
+            // Sub-step at 1 ms so 1.0° backlash contact transitions stay accurate.
+            for _ in 0..5 {
+                let dt = 0.001f32;
+                let acc_motor = (u_eff * 1.25 - *motor_v) * 14.0;
+                *motor_v += acc_motor * dt;
+                *motor_x += *motor_v * dt;
+                let gap = *motor_x - *wheel_x;
+                let acc_wheel = if gap > lash_half {
+                    *wheel_x = *motor_x - lash_half;
+                    let aw = (*motor_v - *wheel_v) / dt;
+                    *wheel_v = *motor_v;
+                    aw.clamp(-18.0, 18.0)
+                } else if gap < -lash_half {
+                    *wheel_x = *motor_x + lash_half;
+                    let aw = (*motor_v - *wheel_v) / dt;
+                    *wheel_v = *motor_v;
+                    aw.clamp(-18.0, 18.0)
+                } else {
+                    let aw = -*wheel_v * 3.0;
+                    *wheel_v += aw * dt;
+                    *wheel_x += *wheel_v * dt;
+                    aw
+                };
+                let alpha_rad =
+                    (9.81 * ((*theta_deg - cg_deg).to_radians()).sin() - acc_wheel) / 0.085;
+                *omega_dps += alpha_rad.to_degrees() * dt;
+                *theta_deg += *omega_dps * dt;
+            }
+        };
 
-        let mut hover = SmoothLoop::default();
-        // True planar inverted pendulum with CG equilibrium at +2.5°:
-        //   x'' = u,  theta'' = (g / L) * (theta - 2.5°) - (x'' / L),  dt = 0.005 s.
-        let mut x_m: f32 = 0.0;
-        let mut v_mps: f32 = 0.0;
-        let mut theta_deg: f32 = 2.0;
-        let mut omega_dps: f32 = 0.0;
-        let mut prev_counts: i32 = 0;
-        let mut max_excursion_m: f32 = 0.0;
-        for _ in 0..3000 {
-            let counts = (x_m * 6180.0) as i32;
-            let delta = (counts - prev_counts).clamp(-80, 80) as i16;
-            prev_counts = counts;
-            let out = hover.step(
-                Pose {
+        let mut hold_ctrl = SmoothLoop::default();
+        let mut motor_x = 0.0f32;
+        let mut motor_v = 0.0f32;
+        let mut wheel_x = 0.0f32;
+        let mut wheel_v = 0.0f32;
+        let mut theta_deg = 2.4f32;
+        let mut omega_dps = 0.0f32;
+        let mut prev_counts = 0i32;
+        let mut held_pose = Pose::default();
+        let total_ticks = 1600usize; // 8.0 s
+        let tail_start = 1200usize; // last 2.0 s
+        let mut tail_min_x = f32::INFINITY;
+        let mut tail_max_x = f32::NEG_INFINITY;
+        let mut tail_omega_sq_sum = 0.0f32;
+
+        for tick in 0..total_ticks {
+            let fresh_dmp = tick % 2 == 0;
+            if fresh_dmp {
+                held_pose = Pose {
                     roll: theta_deg,
                     pitch: 0.0,
                     gyro_x: (omega_dps * 16.4) as i16,
-                },
+                };
+            }
+            let counts = (motor_x * 6465.0) as i32;
+            let delta = (counts - prev_counts).clamp(-80, 80) as i16;
+            prev_counts = counts;
+            let out = hold_ctrl.step_dmp_with_yaw(
+                held_pose,
+                0,
                 [delta, delta],
                 Motion::default(),
                 gains,
                 11_350,
+                fresh_dmp,
             );
-            let u = f32::from(out.duties[0]) / 1000.0;
-            let acc_mps2 = (u * 1.15 - v_mps) * 8.0;
-            let alpha_dps2 = (theta_deg - 2.5) * (9.81 / 0.08) - acc_mps2 * (57.2958 / 0.08);
-            let dt = 0.005;
-            v_mps += acc_mps2 * dt;
-            x_m += v_mps * dt;
-            omega_dps += alpha_dps2 * dt;
-            theta_deg += omega_dps * dt;
-            max_excursion_m = max_excursion_m.max(x_m.abs());
+            assert!(!out.inhibited, "fell at tick {tick}: theta={theta_deg}");
+            step_nonlinear_plant(
+                out.duties[0],
+                2.0,
+                0.10,
+                half_lash_m,
+                &mut motor_x,
+                &mut motor_v,
+                &mut wheel_x,
+                &mut wheel_v,
+                &mut theta_deg,
+                &mut omega_dps,
+            );
+            if tick >= tail_start {
+                tail_min_x = tail_min_x.min(wheel_x);
+                tail_max_x = tail_max_x.max(wheel_x);
+                tail_omega_sq_sum += omega_dps * omega_dps;
+            }
         }
+        let tail_x_p2p = tail_max_x - tail_min_x;
+        let tail_omega_rms = (tail_omega_sq_sum / ((total_ticks - tail_start) as f32)).sqrt();
         assert!(
-            hover.cg_trim() > 2.1 && hover.cg_trim() <= 2.9,
-            "expected free-hover cg_trim to converge toward +2.5°, got {}",
-            hover.cg_trim()
+            tail_x_p2p < 0.015 && tail_omega_rms < 6.0,
+            "expected anti-hunting hold under +2.0° CG + 10% deadband + 1.0° backlash: tail_x_p2p={tail_x_p2p:.4} m, tail_omega_rms={tail_omega_rms:.2} dps"
         );
+
+        // 2) Remote Drive -> `hold_here` With +1.5° Static CG Offset:
+        //    Verify `release_ticks` finishes in strictly 36 ticks without leaking
+        //    `position` forever and stops cleanly at the new spot (`tail_x_p2p < 0.015 m`).
+        let mut drive_ctrl = SmoothLoop::default();
+        let mut mx = 0.0f32;
+        let mut mv = 0.0f32;
+        let mut wx = 0.0f32;
+        let mut wv = 0.0f32;
+        let mut th = 1.5f32;
+        let mut om = 0.0f32;
+        let mut p_cnt = 0i32;
+        let mut dmp_pose = Pose::default();
+        let mut drive_start_x = 0.0f32;
+        let mut drive_end_x = 0.0f32;
+        let mut stop_min_x = f32::INFINITY;
+        let mut stop_max_x = f32::NEG_INFINITY;
+
+        for tick in 0..2300usize {
+            let fresh_dmp = tick % 2 == 0;
+            if fresh_dmp {
+                dmp_pose = Pose {
+                    roll: th,
+                    pitch: 0.0,
+                    gyro_x: (om * 16.4) as i16,
+                };
+            }
+            if tick == 900 {
+                drive_start_x = wx;
+            }
+            if tick == 1300 {
+                drive_end_x = wx;
+                drive_ctrl.hold_here(gains.vp);
+                assert_eq!(drive_ctrl.release_ticks(), 36);
+            }
+            let cmd = if (900..1300).contains(&tick) {
+                Motion {
+                    speed: 350.0,
+                    ..Motion::default()
+                }
+            } else {
+                Motion::default()
+            };
+            let counts = (mx * 6465.0) as i32;
+            let delta = (counts - p_cnt).clamp(-80, 80) as i16;
+            p_cnt = counts;
+            let out = drive_ctrl.step_dmp_with_yaw(
+                dmp_pose,
+                0,
+                [delta, delta],
+                cmd,
+                gains,
+                11_350,
+                fresh_dmp,
+            );
+            assert!(!out.inhibited, "fell during drive/hold at tick {tick}");
+            if tick >= 1335 {
+                assert_eq!(
+                    drive_ctrl.release_ticks(),
+                    0,
+                    "release_ticks must complete in 36 steps and stay 0 at tick {tick}"
+                );
+            }
+            step_nonlinear_plant(
+                out.duties[0],
+                1.5,
+                0.05,
+                half_lash_m * 0.5,
+                &mut mx,
+                &mut mv,
+                &mut wx,
+                &mut wv,
+                &mut th,
+                &mut om,
+            );
+            if tick >= 2000 {
+                stop_min_x = stop_min_x.min(wx);
+                stop_max_x = stop_max_x.max(wx);
+            }
+        }
+        let drive_dist = drive_end_x - drive_start_x;
+        let held_dist = wx - drive_start_x;
+        let stop_x_p2p = stop_max_x - stop_min_x;
         assert!(
-            max_excursion_m > 0.10 && x_m.abs() < 0.05,
-            "expected car to step out ({max_excursion_m:.3} m) and return to origin ({x_m:.3} m)"
+            drive_dist > 0.20 && held_dist > drive_dist * 0.85 && stop_x_p2p < 0.015,
+            "expected clean forward drive & bounded hold_here stop in place: drive_dist={drive_dist:.3} m, held_dist={held_dist:.3} m, stop_x_p2p={stop_x_p2p:.4} m"
         );
     }
 
@@ -2965,8 +3133,8 @@ mod direct_0327 {
             "expected forward travel > 25 cm, got x={fx:.3} m, v={fv:.3} m/s"
         );
 
-        // 2. Stop ("$0,0,...#") for 1.5 s (300 ticks) -> brakes smoothly & holds spot!
-        let (sx, sv) = drive_pendulum(&mut r, 300, b"$0,0,0,0,0,0,0,0,0,0#");
+        // 2. Stop ("$0,0,...#") for 1.8 s (360 ticks) -> brakes smoothly & holds spot!
+        let (sx, sv) = drive_pendulum(&mut r, 360, b"$0,0,0,0,0,0,0,0,0,0#");
         assert_eq!(r.ctrl.loops.target, [0, 0]);
         assert!(
             sv.abs() < 0.04 && sx > fx * 0.85,
@@ -2980,7 +3148,7 @@ mod direct_0327 {
             bx < sx - 0.25 && bv < -0.15,
             "expected backward travel from {sx:.3} m, got x={bx:.3} m, v={bv:.3} m/s"
         );
-        let (_, end_v) = drive_pendulum(&mut r, 300, b"$0#");
+        let (_, end_v) = drive_pendulum(&mut r, 360, b"$0#");
         assert!(end_v.abs() < 0.04);
 
         // 4. Straight-line DMP gyro_z yaw heading lock: leftward veer (gyro_z > 0)

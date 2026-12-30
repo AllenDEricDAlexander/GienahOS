@@ -221,8 +221,8 @@ impl Controller {
         Self::boot_with(bias_written, power_on, None, None)
     }
 
-    /// 200 Hz inner PD + anti-drift outer PI balance controller used on the
-    /// physical YB-BST01 vehicle (`Kp=191.3`, `Kd=0.185`, `Vp=5.80`, `Vi=0.095`).
+    /// 200 Hz phase-lead attitude + anti-drift outer PI balance controller used on the
+    /// physical YB-BST01 vehicle (`Kp=191.3`, `Kd=0.220`, `Vp=6.80`, `Vi=0.115`).
     pub fn smooth_boot(bias_written: bool, power_on: bool) -> Self {
         Self::boot_with(
             bias_written,
@@ -469,7 +469,7 @@ impl Controller {
         } else if self.state == State::Pulse {
             self.jog_output(sample)
         } else if self.state.balancing() || self.waiting_for_pickup() {
-            self.smooth_control(v_norm_mv)
+            self.smooth_control(sample.now_ms, v_norm_mv)
         } else {
             [0; 2]
         };
@@ -538,7 +538,7 @@ impl Controller {
         }
     }
 
-    fn smooth_control(&mut self, v_norm_mv: u16) -> [i16; 2] {
+    fn smooth_control(&mut self, now_ms: u32, v_norm_mv: u16) -> [i16; 2] {
         let (gains, mut cmd, wheel_forward) = self.direct_inputs();
         // SmoothLoop omits the harsh ±85 step deadzone so upright hover stays
         // silent; give steering enough differential PWM authority (~23% at the
@@ -547,17 +547,19 @@ impl Controller {
         cmd.direction = f32::from(self.loops.target[1]) * 0.65 * self.config.sign(6) as f32;
         let yaw_sign = self.config.sign(6) as i16;
         let Some((request, inhibited)) = self.direct.as_mut().and_then(|d| {
+            let fresh_dmp = d.last.is_some_and(|(at, _)| at == now_ms);
             let gyro_z = d
                 .last
                 .map(|(_, f)| f.gyro[2].saturating_mul(yaw_sign))
                 .unwrap_or(0);
-            let out = d.smooth.as_mut()?.step_with_yaw(
+            let out = d.smooth.as_mut()?.step_dmp_with_yaw(
                 d.pose,
                 gyro_z,
                 wheel_forward,
                 cmd,
                 gains,
                 v_norm_mv,
+                fresh_dmp,
             );
             Some((out.duties, out.inhibited))
         }) else {

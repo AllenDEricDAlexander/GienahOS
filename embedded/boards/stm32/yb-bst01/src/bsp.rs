@@ -387,10 +387,11 @@ fn imu_task(arg: *mut ()) {
     // statically allocated I2C master and DMP stream after scheduler start.
     let sensor = unsafe { &mut *arg.cast::<Sensor>() };
     // Sensor::start published a fresh 100 Hz packet right before scheduler
-    // startup. Sleep 8 ms between 10 ms packets, allow at most 4 short
-    // sub-tick polls (~0.65 ms) across the nominal arrival edge, and yield
-    // via delay_ticks(1) whenever MPU6050 clock drift shifts the FIFO phase
-    // so Priority-0 Idle always runs every millisecond to feed the IWDG.
+    // startup. Adaptively phase-lock wakeup just ahead of the 10 ms FIFO edge:
+    // step 1 ms earlier (`sleep_ms = 7`) whenever a packet was already queued
+    // on wakeup (`window_polls == 0`), hold `sleep_ms = 8` once locked across
+    // up to 12 short sub-tick polls (~1.7 ms), and yield via delay_ticks(1)
+    // beyond the capture window so Priority-0 Idle always feeds the IWDG.
     let mut window_polls: u8 = 0;
     delay_ticks(2);
     loop {
@@ -399,12 +400,13 @@ fn imu_task(arg: *mut ()) {
         match sensor.sample() {
             SamplePoll::Packet(frame) => {
                 interrupt::free(|cs| FEED.borrow(cs).borrow_mut().publish(tick, began, frame));
+                let sleep_ms = if window_polls == 0 { 7 } else { 8 };
                 window_polls = 0;
-                delay_ticks(8);
+                delay_ticks(sleep_ms);
                 continue;
             }
             SamplePoll::Recovered => {
-                window_polls = 4;
+                window_polls = 12;
                 delay_ticks(2);
                 continue;
             }
@@ -417,7 +419,7 @@ fn imu_task(arg: *mut ()) {
             }
         }
         window_polls = window_polls.saturating_add(1);
-        if window_polls <= 4 {
+        if window_polls <= 12 {
             let wait_start = DWT::cycle_count();
             while DWT::cycle_count().wrapping_sub(wait_start) < 3_600 {}
         } else {

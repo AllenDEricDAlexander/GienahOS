@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "project": "yb-bst01.kicad_pro",
+  "current": "2026-12-31_1149",
+  "runs": {
+    "2026-12-31_1149": {
+      "source_hashes": {
+        "yb-bst01.kicad_sch": "sha256:55e33ad7ef627215029aa716a97ef7fa74be91464ef1e2c2402d93888933938e",
+        "yb-bst01.kicad_pcb": "sha256:f1d69d9e76dae5a2cc136cd4e42e728ea7c80d842f5bf619534b91186ba164b3",
+        "schematic.json": "sha256:bb8b4f0915125dc23cb04e0497b1a83442bb6b73341c14a083c414d6ecc027ba",
+        "pcb.json": "sha256:f5d5183e30ec587e63a0acdd1af0d7cd17bda8d10fb31b49d551e15f553a1818"
+      },
+      "outputs": {
+        "schematic": "schematic.json",
+        "pcb": "pcb.json",
+        "cross_analysis": "cross_analysis.json",
+        "emc": "emc.json",
+        "thermal": "thermal.json",
+        "gerber": "gerber.json"
+      },
+      "scripts": {
+        "schematic": "analyze_schematic.py yb-bst01.kicad_sch"
+      },
+      "generated": "2026-12-31T11:51:08+09:00",
+      "pinned": false
+    }
+  }
+}

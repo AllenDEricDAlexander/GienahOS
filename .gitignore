@@ -20,4 +20,5 @@ __pycache__/
 
 **/node_modules/
 /.sogf/
-
+/.agents/
+*.kicad_prl

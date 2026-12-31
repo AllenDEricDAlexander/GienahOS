@@ -1,0 +1,4 @@
+(fp_lib_table
+  (version 7)
+  (lib (name "yb-bst01") (type "KiCad") (uri "${KIPRJMOD}/footprints.pretty") (options "") (descr "YB-BST01 VER:3.0 self-contained footprints"))
+)

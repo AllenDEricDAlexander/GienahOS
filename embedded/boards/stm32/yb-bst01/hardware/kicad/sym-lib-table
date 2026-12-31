@@ -1,0 +1,4 @@
+(sym_lib_table
+  (version 7)
+  (lib (name "yb-bst01") (type "KiCad") (uri "${KIPRJMOD}/yb-bst01.kicad_sym") (options "") (descr "YB-BST01 VER:3.0 project symbols"))
+)

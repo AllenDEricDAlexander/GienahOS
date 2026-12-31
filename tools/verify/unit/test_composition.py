@@ -15,6 +15,8 @@ from tools.build.firmware_profile import (
     BOARDS,
     ESP,
     GIENAH_NODE,
+    PROFILES,
+    RISCV64,
     ROOT,
     SDK,
     SERVICES,
@@ -65,15 +67,20 @@ class Composition(unittest.TestCase):
                     with self.subTest(board=board, profile="balance", qemu=qemu):
                         self.check_plan(load("balance", board, qemu))
                 continue
-            profiles = ["core"] if board == SDK else ["core", "diagnostics"]
-            if board not in STM32:
-                profiles += ["device-only", "shell-ota", "web-only", "mqtt-only", "headless", "full"]
-            if board == ESP:
-                profiles.append("lab")
-            if board == STM32_CORE:
-                profiles += ["files", "panel", "panel-boot", "panel-paired"]
-            if board == SDK:
-                profiles.append("node-gateway")
+            if board in RISCV64:
+                profiles = ["core", "diagnostics"]
+                if "huashan-amp" in PROFILES:
+                    profiles.append("huashan-amp")
+            else:
+                profiles = ["core"] if board == SDK else ["core", "diagnostics"]
+                if board not in STM32:
+                    profiles += ["device-only", "shell-ota", "web-only", "mqtt-only", "headless", "full"]
+                if board == ESP:
+                    profiles.append("lab")
+                if board == STM32_CORE:
+                    profiles += ["files", "panel", "panel-boot", "panel-paired"]
+                if board == SDK:
+                    profiles.append("node-gateway")
             for profile in profiles:
                 with self.subTest(board=board, profile=profile):
                     self.check_plan(load(profile, board))

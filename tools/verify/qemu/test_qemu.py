@@ -11,6 +11,7 @@ import argparse
 import os
 import re
 import select
+import shutil
 import subprocess
 import sys
 import time
@@ -22,7 +23,7 @@ for _p in (str(ROOT), str(Path(__file__).resolve().parent)):
         sys.path.insert(0, _p)
 
 from tools.build.firmware import OUTPUT, build, qemu_command, run_balance_test, startup_file, verify
-from tools.build.firmware_profile import ARM, ESP, STM32_CORE, YB_BST01, load
+from tools.build.firmware_profile import ARM, ESP, HUASHAN_PI, RISCV64, STM32_CORE, YB_BST01, load
 
 MATRIX = {
     "xtensa": (
@@ -44,6 +45,7 @@ MATRIX = {
     "arm": (ARM, ("core", "diagnostics", "dual-slot")),
     "stm32-core": (STM32_CORE, ("core", "diagnostics", "files", "panel", "panel-boot")),
     "balance": (YB_BST01, ("balance",)),
+    "riscv64": (HUASHAN_PI, ("core", "diagnostics")),
 }
 
 
@@ -164,11 +166,12 @@ def exercise_files(s, persistent):
     s.cmd("fs cat /state", "NotFound")
 
 
-def exercise_devices(s, esp, oled):
+def exercise_devices(s, esp, oled, devices=""):
     reserved = 4 if esp else 23
     free = 13 if esp else 4
     pwm = 15 if esp else 2
     zet6 = s.plan.board == STM32_CORE
+    riscv = s.plan.board in RISCV64
     s.cmd("i2c scan", "0x3C", "0x50" if zet6 else "0x76")
     s.cmd(f"gpio set {reserved} 1", "resource busy")
     s.cmd(f"gpio mode {free} out", "OutputPushPull")
@@ -198,8 +201,10 @@ def exercise_devices(s, esp, oled):
         s.cmd(f"gpio set {pwm} 0", f"GPIO {pwm} <= 0")
     else:
         s.cmd("adc 0", "mV")
-        s.cmd("wifi connect LabNet pass123", "192.168.4.2", "*******", absent=("pass123",))
-        s.cmd("ble adv GienahNode", "BLE advertising started as 'GienahNode'")
+        if not riscv or "wifi0" in devices:
+            s.cmd("wifi connect LabNet pass123", "192.168.4.2", "*******", absent=("pass123",))
+        if not riscv or "ble0" in devices:
+            s.cmd("ble adv GienahNode", "BLE advertising started as 'GienahNode'")
     if oled:
         s.cmd("disp text 1 HelloQEMU", 'Display row 1 <= "HelloQEMU"')
         s.cmd("plug oled off", "disp0=OFFLINE")
@@ -683,8 +688,19 @@ def test_plan(plan, image):
             exercise_core_board(s, banner, devices, demo)
         else:
             s.cmd("parts", "NOR unavailable")
+        if plan.board in RISCV64:
+            s.cmd("mbox status", absent=("Unknown command", "Usage:"))
+            mbox_reply = s.cmd(
+                "mbox sim-linux 1 2 305419896",
+                absent=("Unknown command", "Usage:"),
+            )
+            mbox_status = s.cmd("mbox status", absent=("Unknown command", "Usage:"))
+            check(
+                re.search(r"1234_?5678|305419896", mbox_reply + mbox_status, re.IGNORECASE),
+                f"Expected AMP mailbox param 0x12345678 / 305419896 in {mbox_reply!r} / {mbox_status!r}",
+            )
         if demo:
-            exercise_devices(s, esp, "ssd1306" in plan.drivers)
+            exercise_devices(s, esp, "ssd1306" in plan.drivers, devices)
             s.until("stats", r"heartbeats=[1-9]\d*s, packets=[1-9]\d*, led_toggles=[1-9]")
         elif plan.panel:
             s.cmd("stats", "mode=SLOW", "beep=off", "fx=on", "frames=")
@@ -741,13 +757,24 @@ def test_plan(plan, image):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "targets", nargs="*", help="xtensa, arm (BluePill), stm32-core, balance or all by default"
+        "targets",
+        nargs="*",
+        help="xtensa, arm (BluePill), stm32-core, balance, riscv64 or all by default",
     )
     parser.add_argument(
         "--reuse", action="store_true", help="Verify and run previous profile builds"
     )
     args = parser.parse_args()
-    targets = args.targets or list(MATRIX)
+    if args.targets:
+        targets = args.targets
+    else:
+        targets = [
+            target
+            for target in MATRIX
+            if target != "riscv64" or shutil.which("qemu-system-riscv64") is not None
+        ]
+        if "riscv64" not in targets:
+            print("[QEMU] SKIP riscv64: qemu-system-riscv64 not found in PATH", flush=True)
     if any(target not in MATRIX for target in targets):
         parser.error("Expected targets: " + ", ".join(MATRIX))
     total = count = 0

@@ -14,6 +14,10 @@ BOARD ?=
 VERSION ?=
 BOARD_OPT = $(if $(BOARD),--board "$(BOARD)")
 VERSION_OPT = $(if $(VERSION),--version "$(VERSION)")
+FIPTOOL ?=
+BASE_FIP ?=
+OUT_FIP ?= target/firmware/cv1812h-huashan-pi/$(PROFILE)/hardware/fip-blcp2nd/fip.bin
+STAGE_DIR ?=
 PYTHON ?= python3
 FIRMWARE = $(PYTHON) tools/build/firmware.py
 SELECT = --profile "$(PROFILE)" $(BOARD_OPT) $(VERSION_OPT)
@@ -22,6 +26,7 @@ SELECT = --profile "$(PROFILE)" $(BOARD_OPT) $(VERSION_OPT)
 .PHONY: all test build-esp8266 image-esp8266 image-esp8266-wifi probe-esp8266 \
         flash-esp8266 flash-esp8266-wifi flash-monitor-esp8266 flash-monitor-esp8266-wifi \
         monitor-esp8266 sync-env build-stm32 build-qemu-esp8266 build-qemu-stm32 \
+        build-huashan build-qemu-huashan qemu-huashan pack-huashan-fip \
         qemu-esp8266 qemu-stm32 test-qemu test-runtime test-stress test-bootloader test-images check \
         profiles plan firmware flash qemu test-profile \
         server-iot-test server-iot-build server-iot-run server-balance-test server-balance-build \
@@ -131,6 +136,28 @@ qemu-esp8266:
 
 qemu-stm32:
 	$(FIRMWARE) run --board stm32-bluepill --profile diagnostics
+
+build-huashan:
+	$(FIRMWARE) build --board cv1812h-huashan-pi --profile "$(PROFILE)" $(VERSION_OPT)
+
+build-qemu-huashan:
+	$(FIRMWARE) build --board cv1812h-huashan-pi --profile "$(PROFILE)" --qemu $(VERSION_OPT)
+
+qemu-huashan:
+	$(FIRMWARE) run --board cv1812h-huashan-pi --profile "$(PROFILE)" $(VERSION_OPT)
+
+pack-huashan-fip: build-huashan
+	@set -euo pipefail; \
+	CVIRTOS="$$(ls target/firmware/cv1812h-huashan-pi/$(PROFILE)/hardware/*/cvirtos.bin | head -n 1)"; \
+	if [ -n "$(FIPTOOL)" ] && [ -n "$(BASE_FIP)" ]; then \
+		$(PYTHON) tools/flash/pack_cv1812h_fip.py --cvirtos "$$CVIRTOS" \
+			--fiptool "$(FIPTOOL)" --base-fip "$(BASE_FIP)" --out "$(OUT_FIP)" \
+			$(if $(STAGE_DIR),--stage-dir "$(STAGE_DIR)"); \
+	elif [ -n "$(STAGE_DIR)" ]; then \
+		$(PYTHON) tools/flash/pack_cv1812h_fip.py --cvirtos "$$CVIRTOS" --stage-dir "$(STAGE_DIR)"; \
+	else \
+		$(PYTHON) tools/flash/pack_cv1812h_fip.py --cvirtos "$$CVIRTOS" --print-commands; \
+	fi
 
 test-runtime:
 	$(PYTHON) tools/verify/qemu/test_qemu.py

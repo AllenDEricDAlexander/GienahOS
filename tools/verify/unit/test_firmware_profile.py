@@ -22,13 +22,17 @@ from tools.build.firmware_profile import (
     GIENAH_BALANCE,
     GIENAH_NODE,
     GIENAH_PANEL,
+    HUASHAN_PI,
     PROFILES,
+    RISCV64,
+    RISCV64_PACKAGES,
     SDK,
     STM32_CORE,
     YB_BST01,
     load,
     resolve,
 )
+from tools.image import cv1812h_rtos_image
 
 
 class Profiles(unittest.TestCase):
@@ -655,6 +659,283 @@ class Profiles(unittest.TestCase):
                         ValueError, "do not match"
                     ):
                         firmware.verify(plan, elf)
+
+    def test_huashan_pi_amp_profiles_64bit_stacks_and_iot_rejection(self):
+        self.assertEqual(RISCV64[HUASHAN_PI], "cv1812h")
+        self.assertEqual(RISCV64_PACKAGES[HUASHAN_PI], "gienah-board-huashan-pi")
+        self.assertEqual(
+            BOARD_RELPATHS[HUASHAN_PI], Path("embedded/boards/riscv64/huashan-pi")
+        )
+
+        core_hw = load("core", HUASHAN_PI, qemu=False)
+        self.assertEqual(core_hw.boot, "fip-blcp2nd")
+        self.assertEqual(core_hw.runtime, "rtos")
+        self.assertEqual(core_hw.heap_bytes, 32768)
+        self.assertEqual(core_hw.task_stacks, {"IDLE": 2048, "os_shell": 4608})
+        self.assertEqual(
+            core_hw.drivers,
+            ("c906-clint", "cvi-mailbox", "dw-apb-gpio", "dw-apb-uart", "dw-apb-wdt1"),
+        )
+        self.assertEqual(core_hw.features, ("shell", "watchdog"))
+        self.assertEqual(
+            firmware.expected_artifacts(core_hw),
+            {"firmware.elf", "factory.bin", "cvirtos.bin"},
+        )
+        self.assertEqual(firmware.startup_file(core_hw), "factory.bin")
+        with self.assertRaises(ValueError):
+            firmware.qemu_command(core_hw, "factory.bin")
+
+        core_qemu = load("core", HUASHAN_PI, qemu=True)
+        self.assertEqual(core_qemu.boot, "qemu-elf")
+        self.assertEqual(core_qemu.heap_bytes, 32768)
+        self.assertEqual(core_qemu.task_stacks, {"IDLE": 2048, "os_shell": 4608})
+        self.assertEqual(
+            core_qemu.drivers, ("ns16550", "qemu-virt-clint", "sim-cvi-mailbox")
+        )
+        self.assertEqual(core_qemu.features, ("qemu", "shell", "watchdog"))
+        self.assertEqual(firmware.expected_artifacts(core_qemu), {"firmware.elf"})
+        self.assertEqual(firmware.startup_file(core_qemu), "firmware.elf")
+        self.assertEqual(
+            firmware.qemu_command(core_qemu, "firmware.elf"),
+            [
+                "qemu-system-riscv64",
+                "-M",
+                "virt",
+                "-cpu",
+                "rv64",
+                "-smp",
+                "1",
+                "-bios",
+                "none",
+                "-nographic",
+                "-monitor",
+                "none",
+                "-kernel",
+                "firmware.elf",
+            ],
+        )
+
+        diag_hw = load("diagnostics", HUASHAN_PI, qemu=False)
+        diag_qemu = load("diagnostics", HUASHAN_PI, qemu=True)
+        self.assertEqual(diag_hw.boot, "direct")
+        self.assertEqual(diag_qemu.boot, "qemu-elf")
+        expected_diag_stacks = {
+            "IDLE": 2048,
+            "os_shell": 4608,
+            "worker_rx": 2560,
+            "sensor_tx": 1536,
+            "led_blinky": 1536,
+        }
+        self.assertEqual(diag_hw.task_stacks, expected_diag_stacks)
+        self.assertEqual(diag_qemu.task_stacks, expected_diag_stacks)
+        self.assertEqual(diag_hw.heap_min_bytes, 12000)
+        self.assertLessEqual(diag_hw.heap_min_bytes, diag_hw.heap_bytes)
+
+        for iot_profile in (
+            "device-only",
+            "shell-ota",
+            "web-only",
+            "mqtt-only",
+            "headless",
+            "full",
+            "node-gateway",
+        ):
+            for qemu in (False, True):
+                with self.subTest(profile=iot_profile, qemu=qemu), self.assertRaisesRegex(
+                    ValueError, "AMP RTOS on C906L"
+                ):
+                    load(iot_profile, HUASHAN_PI, qemu)
+
+        for unsupported in (
+            "lab",
+            "files",
+            "panel",
+            "panel-boot",
+            "panel-paired",
+            "balance",
+            "dual-slot",
+        ):
+            for qemu in (False, True):
+                with self.subTest(profile=unsupported, qemu=qemu), self.assertRaises(ValueError):
+                    load(unsupported, HUASHAN_PI, qemu)
+
+    def test_huashan_pi_verify_elf64_map_and_flash_cli(self):
+        def rv64_elf_at(base: int):
+            code = b"\x13\x00\x00\x00" * 8  # 32 B .text
+            rodata = b"HUASHAN\x00" * 2  # 16 B .rodata
+            data = b"\x01" * 24  # 24 B .data
+            bss_len = 64
+            payload = code + rodata + data
+            shstr = b"\x00.shstrtab\x00.text\x00.rodata\x00.data\x00.bss\x00"
+            phoff = 64
+            data_off = phoff + 56
+            shstr_off = data_off + len(payload)
+            shoff = (shstr_off + len(shstr) + 7) & ~7
+            pad = b"\x00" * (shoff - (shstr_off + len(shstr)))
+
+            def shdr(name_idx, sh_type, flags, addr, offset, size):
+                return struct.pack(
+                    "<IIQQQQIIQQ",
+                    name_idx,
+                    sh_type,
+                    flags,
+                    addr,
+                    offset,
+                    size,
+                    0,
+                    0,
+                    8,
+                    0,
+                )
+
+            sections = b"".join(
+                [
+                    shdr(0, 0, 0, 0, 0, 0),
+                    shdr(shstr.index(b".text\x00"), 1, 0x6, base, data_off, len(code)),
+                    shdr(
+                        shstr.index(b".rodata\x00"),
+                        1,
+                        0x2,
+                        base + len(code),
+                        data_off + len(code),
+                        len(rodata),
+                    ),
+                    shdr(
+                        shstr.index(b".data\x00"),
+                        1,
+                        0x3,
+                        base + len(code) + len(rodata),
+                        data_off + len(code) + len(rodata),
+                        len(data),
+                    ),
+                    shdr(
+                        shstr.index(b".bss\x00"),
+                        8,
+                        0x3,
+                        base + len(payload),
+                        data_off + len(payload),
+                        bss_len,
+                    ),
+                    shdr(shstr.index(b".shstrtab\x00"), 3, 0, 0, shstr_off, len(shstr)),
+                ]
+            )
+            phdr = struct.pack(
+                "<IIQQQQQQ",
+                1,
+                7,
+                data_off,
+                base,
+                base,
+                len(payload),
+                len(payload) + bss_len,
+                8,
+            )
+            header = struct.pack(
+                "<16sHHIQQQIHHHHHH",
+                b"\x7fELF\x02\x01\x01" + b"\x00" * 9,
+                2,
+                cv1812h_rtos_image.EM_RISCV,
+                1,
+                base,
+                phoff,
+                shoff,
+                0x5,
+                64,
+                56,
+                1,
+                64,
+                6,
+                5,
+            )
+            return header + phdr + payload + shstr + pad + sections, payload
+
+        physical = load("core", HUASHAN_PI, qemu=False)
+        simulated = load("core", HUASHAN_PI, qemu=True)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            hw_dir = root / "hw"
+            qemu_dir = root / "qemu"
+            hw_dir.mkdir()
+            qemu_dir.mkdir()
+
+            hw_elf_bytes, hw_payload = rv64_elf_at(cv1812h_rtos_image.BLCP_2ND_DEFAULT_BASE)
+            qemu_elf_bytes, _ = rv64_elf_at(cv1812h_rtos_image.QEMU_VIRT_BASE)
+
+            (hw_dir / "firmware.elf").write_bytes(hw_elf_bytes)
+            (hw_dir / "factory.bin").write_bytes(hw_payload)
+            (hw_dir / "cvirtos.bin").write_bytes(hw_payload)
+            (qemu_dir / "firmware.elf").write_bytes(qemu_elf_bytes)
+
+            self.assertEqual(
+                firmware.elf_map(hw_dir / "firmware.elf"),
+                {
+                    "sections": {".text": 32, ".rodata": 16, ".data": 24, ".bss": 64},
+                    "static_ram_bytes": 88,
+                },
+            )
+
+            def write_manifest(plan, image):
+                files = {
+                    name: {
+                        "bytes": (image.parent / name).stat().st_size,
+                        "sha256": firmware.digest(image.parent / name),
+                    }
+                    for name in firmware.expected_artifacts(plan)
+                }
+                (image.parent / "manifest.json").write_text(
+                    json.dumps(dict(plan.manifest(), image=image.name, files=files))
+                )
+
+            hw_image = hw_dir / "factory.bin"
+            qemu_image = qemu_dir / "firmware.elf"
+            write_manifest(physical, hw_image)
+            write_manifest(simulated, qemu_image)
+            firmware.verify(physical, hw_image)
+            firmware.verify(simulated, qemu_image)
+
+            # Swapping QEMU ELF into hardware directory or vice versa must fail verify()
+            (qemu_dir / "firmware.elf").write_bytes(hw_elf_bytes)
+            write_manifest(simulated, qemu_image)
+            with self.assertRaises(ValueError):
+                firmware.verify(simulated, qemu_image)
+
+            (qemu_dir / "firmware.elf").write_bytes(qemu_elf_bytes)
+            (qemu_dir / "cvirtos.bin").write_bytes(hw_payload)
+            write_manifest(simulated, qemu_image)
+            with self.assertRaisesRegex(ValueError, "Unexpected hardware artifact"):
+                firmware.verify(simulated, qemu_image)
+            (qemu_dir / "cvirtos.bin").unlink()
+
+            # Tampering cvirtos.bin even with updated manifest hash fails ELF cross-check
+            (hw_dir / "cvirtos.bin").write_bytes(b"\x00" * len(hw_payload))
+            write_manifest(physical, hw_image)
+            with self.assertRaisesRegex(ValueError, "BLCP_2ND image does not match"):
+                firmware.verify(physical, hw_image)
+
+        out_factory = Path("target/firmware/cv1812h-huashan-pi/core/hardware/fip-blcp2nd/factory.bin")
+        with (
+            patch.object(
+                sys,
+                "argv",
+                ["firmware.py", "flash", "--board", HUASHAN_PI, "--profile", "core"],
+            ),
+            patch.object(firmware, "build", return_value=out_factory) as build_mock,
+            patch.object(firmware, "verify") as verify_mock,
+            patch.object(firmware.subprocess, "run") as run_mock,
+        ):
+            firmware.main()
+            build_mock.assert_called_once_with(physical, None)
+            verify_mock.assert_called_once_with(physical, out_factory)
+            run_mock.assert_called_once_with(
+                [
+                    sys.executable,
+                    firmware.ROOT / "tools/flash/pack_cv1812h_fip.py",
+                    "--cvirtos",
+                    out_factory.parent / "cvirtos.bin",
+                    "--print-commands",
+                ],
+                check=True,
+            )
 
 
 if __name__ == "__main__":

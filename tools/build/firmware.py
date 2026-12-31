@@ -23,7 +23,10 @@ from tools.build.firmware_profile import (
     BOARD_DIRS,
     BOARDS,
     ESP,
+    HUASHAN_PI,
     PROFILES,
+    RISCV64,
+    RISCV64_PACKAGES,
     ROOT,
     SDK,
     STM32,
@@ -34,7 +37,7 @@ from tools.build.firmware_profile import (
     load,
 )
 from tools.build.xtensa_release import build_release
-from tools.image import esp8266_ab_image, stm32_boot_image
+from tools.image import cv1812h_rtos_image, esp8266_ab_image, stm32_boot_image
 from tools.image.esp8266_elf2bin import verify_container_footer
 
 OUTPUT = ROOT / "target" / "firmware"
@@ -45,6 +48,7 @@ ARTIFACTS = (
     "bootloader.elf",
     "factory.bin",
     "factory.hex",
+    "cvirtos.bin",
     "update.bin",
     "slot-a.bin",
     "slot-b.bin",
@@ -61,6 +65,7 @@ def startup_file(plan):
 
 
 THUMB = "thumbv7m-none-eabi"
+RISCV64_TARGET = "riscv64gc-unknown-none-elf"
 # The F103C8 shares 64 KiB between the loader, application and metadata.
 STM32_RELEASE_ENV = {"CARGO_PROFILE_RELEASE_OPT_LEVEL": "z"}
 XTENSA = "xtensa-esp8266-none-elf"
@@ -89,7 +94,7 @@ def environment(plan, version: str | None = None):
         env.pop("GIENAH_FIRMWARE_VERSION", None)
     if plan.board in STM32:
         env.update(STM32_RELEASE_ENV)
-    else:
+    elif plan.board not in RISCV64:
         candidates = [
             p
             for root in (Path.home() / "Library/Arduino15", Path.home() / ".arduino15")
@@ -101,25 +106,47 @@ def environment(plan, version: str | None = None):
 
 
 def elf_map(elf):
-    """Recover allocatable section sizes from a linked little-endian ELF32."""
+    """Recover allocatable section sizes from a linked little-endian ELF32 or ELF64."""
     image = elf.read_bytes()
-    if image[:6] != b"\x7fELF\x01\x01":
-        raise ValueError("Expected a little-endian ELF32 image")
-    (base,) = struct.unpack_from("<I", image, 32)
-    step, count, strings = struct.unpack_from("<HHH", image, 46)
-    if step != 40 or strings >= count or base + step * count > len(image):
-        raise ValueError("Invalid ELF sections")
-    names = struct.unpack_from("<I", image, base + step * strings + 16)[0]
-    sizes = {}
-    ram = 0
-    for index in range(count):
-        name, _, flags, addr, _, size = struct.unpack_from("<6I", image, base + step * index)
-        if flags & 2 and size:
-            label = image[names + name : image.index(b"\0", names + name)].decode("ascii")
-            sizes[label] = size
-            if 0x20000000 <= addr < 0x20010000 or 0x3FFE8000 <= addr < 0x3FFFC000:
-                ram += size
-    return {"sections": sizes, "static_ram_bytes": ram}
+    if image[:6] == b"\x7fELF\x01\x01":
+        if len(image) < 52:
+            raise ValueError("Truncated ELF32 header")
+        (base,) = struct.unpack_from("<I", image, 32)
+        step, count, strings = struct.unpack_from("<HHH", image, 46)
+        if step != 40 or strings >= count or base + step * count > len(image):
+            raise ValueError("Invalid ELF sections")
+        names = struct.unpack_from("<I", image, base + step * strings + 16)[0]
+        sizes = {}
+        ram = 0
+        for index in range(count):
+            name, _, flags, addr, _, size = struct.unpack_from("<6I", image, base + step * index)
+            if flags & 2 and size:
+                label = image[names + name : image.index(b"\0", names + name)].decode("ascii")
+                sizes[label] = size
+                if 0x20000000 <= addr < 0x20010000 or 0x3FFE8000 <= addr < 0x3FFFC000:
+                    ram += size
+        return {"sections": sizes, "static_ram_bytes": ram}
+    if image[:6] == b"\x7fELF\x02\x01":
+        if len(image) < 64:
+            raise ValueError("Truncated ELF64 header")
+        (base,) = struct.unpack_from("<Q", image, 40)
+        step, count, strings = struct.unpack_from("<HHH", image, 58)
+        if step != 64 or strings >= count or base + step * count > len(image):
+            raise ValueError("Invalid ELF sections")
+        names = struct.unpack_from("<Q", image, base + step * strings + 24)[0]
+        sizes = {}
+        ram = 0
+        for index in range(count):
+            name, _, flags, _addr, _, size, *_ = struct.unpack_from(
+                "<IIQQQQIIQQ", image, base + step * index
+            )
+            if (flags & 2) and size:
+                label = image[names + name : image.index(b"\0", names + name)].decode("ascii")
+                sizes[label] = size
+                if flags & 1:
+                    ram += size
+        return {"sections": sizes, "static_ram_bytes": ram}
+    raise ValueError("Expected a little-endian ELF32 or ELF64 image")
 
 
 def run(cmd, env, cwd=ROOT):
@@ -331,12 +358,46 @@ def build_arm(plan, env, cache, out):
     return binary
 
 
+def build_riscv64(plan, env, cache, out):
+    package = RISCV64_PACKAGES[plan.board]
+    remap = source_paths(RISCV64_TARGET, env)
+    cmd = [
+        "cargo",
+        "build",
+        "--release",
+        "--locked",
+        "--target",
+        RISCV64_TARGET,
+        "--target-dir",
+        cache,
+        "-p",
+        package,
+        "--no-default-features",
+    ]
+    if plan.features:
+        cmd.extend(["--features", ",".join(plan.features)])
+    cmd.extend(remap)
+    run(cmd, env)
+    primary = out / "firmware.elf"
+    shutil.copyfile(cache / RISCV64_TARGET / "release" / package, primary)
+    if plan.qemu:
+        cv1812h_rtos_image.extract_blcp_2nd_binary(primary, cv1812h_rtos_image.QEMU_VIRT_BASE)
+        return primary
+    payload = cv1812h_rtos_image.extract_blcp_2nd_binary(primary)
+    binary = out / "factory.bin"
+    binary.write_bytes(payload)
+    (out / "cvirtos.bin").write_bytes(payload)
+    return binary
+
+
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def expected_artifacts(plan: Plan) -> set[str]:
     files = {"firmware.elf", startup_file(plan)}
+    if plan.board in RISCV64 and not plan.qemu:
+        files.add("cvirtos.bin")
     if plan.board in (STM32_CORE, YB_BST01) and not plan.qemu:
         files.add("factory.hex")
         if plan.boot == "stm32-loader":
@@ -368,7 +429,13 @@ def build(plan: Plan, version: str | None = None):
         fcntl.flock(lock, fcntl.LOCK_EX)
         work = Path(temp)
         env = environment(plan, checked_version)
-        builder = build_arm if plan.board in STM32 else build_esp
+        builder = (
+            build_arm
+            if plan.board in STM32
+            else build_riscv64
+            if plan.board in RISCV64
+            else build_esp
+        )
         image = builder(plan, env, cache, work)
         stats = elf_map(work / "firmware.elf")
         if not image.stat().st_size:
@@ -378,6 +445,10 @@ def build(plan: Plan, version: str | None = None):
             if plan.iot
             else {}
         )
+        if plan.board in RISCV64 and not plan.qemu:
+            extra_meta.update(
+                cv1812h_rtos_image.fip_metadata((work / "cvirtos.bin").read_bytes())
+            )
         if plan.board in STM32 and not plan.qemu:
             platform = STM32[plan.board]
             layout = stm32_boot_image.LAYOUTS[platform]
@@ -455,6 +526,22 @@ def verify(plan, image):
         verify_container_footer(image.read_bytes(), sdk=plan.board == SDK)
         if plan.ota and meta["files"]["update.bin"] != meta["files"]["factory.bin"]:
             raise ValueError("eboot OTA package differs from the factory image")
+    if plan.board in RISCV64:
+        if plan.qemu:
+            if any(
+                (image.parent / name).exists() or (image.parent / name).is_symlink()
+                for name in ARTIFACTS
+                if name != "firmware.elf"
+            ):
+                raise ValueError("Unexpected hardware artifact beside CV1812H QEMU ELF")
+            cv1812h_rtos_image.extract_blcp_2nd_binary(image, cv1812h_rtos_image.QEMU_VIRT_BASE)
+        else:
+            payload = cv1812h_rtos_image.extract_blcp_2nd_binary(image.parent / "firmware.elf")
+            if (
+                image.read_bytes() != payload
+                or (image.parent / "cvirtos.bin").read_bytes() != payload
+            ):
+                raise ValueError("CV1812H BLCP_2ND image does not match the hardware ELF")
     if plan.board == YB_BST01:
         if plan.qemu:
             if any(
@@ -497,8 +584,25 @@ def verify(plan, image):
 
 
 def qemu_command(plan, image):
-    if not plan.qemu or plan.board not in (ESP, *STM32):
+    if not plan.qemu or plan.board not in (ESP, *STM32, *RISCV64):
         raise ValueError("Use a native QEMU profile")
+    if plan.board in RISCV64:
+        return [
+            "qemu-system-riscv64",
+            "-M",
+            "virt",
+            "-cpu",
+            "rv64",
+            "-smp",
+            "1",
+            "-bios",
+            "none",
+            "-nographic",
+            "-monitor",
+            "none",
+            "-kernel",
+            str(image),
+        ]
     if plan.boot == "xtensa-loader":
         slots = [
             image.parent / name for name in ("slot-a.bin", "slot-b.bin", "factory-journal.bin")
@@ -572,10 +676,29 @@ def main():
 
             test_plan(plan, image)
     elif args.action == "flash":
-        subprocess.run(
-            [sys.executable, ROOT / "tools/flash/flash_esp8266.py", "flash", image, "--port", args.port],
-            check=True,
-        )
+        if plan.board in RISCV64:
+            subprocess.run(
+                [
+                    sys.executable,
+                    ROOT / "tools/flash/pack_cv1812h_fip.py",
+                    "--cvirtos",
+                    image.parent / "cvirtos.bin",
+                    "--print-commands",
+                ],
+                check=True,
+            )
+        else:
+            subprocess.run(
+                [
+                    sys.executable,
+                    ROOT / "tools/flash/flash_esp8266.py",
+                    "flash",
+                    image,
+                    "--port",
+                    args.port,
+                ],
+                check=True,
+            )
 
 
 if __name__ == "__main__":

@@ -13,12 +13,14 @@ SDK = "esp8266-onboard-wifi"
 ARM = "stm32-bluepill"
 STM32_CORE = "stm32f103-core"
 YB_BST01 = "stm32-yb-bst01"
+HUASHAN_PI = "cv1812h-huashan-pi"
 BOARD_RELPATHS = {
     ESP: Path("embedded/boards/esp8266/nodemcu"),
     SDK: Path("embedded/boards/esp8266/onboard-wifi"),
     ARM: Path("embedded/boards/stm32/bluepill"),
     STM32_CORE: Path("embedded/boards/stm32/f103-core"),
     YB_BST01: Path("embedded/boards/stm32/yb-bst01"),
+    HUASHAN_PI: Path("embedded/boards/riscv64/huashan-pi"),
 }
 BOARD_DIRS = {k: ROOT / v for k, v in BOARD_RELPATHS.items()}
 
@@ -31,7 +33,9 @@ STM32_PACKAGES = {
     STM32_CORE: "gienah-board-stm32f103-core",
     YB_BST01: "gienah-board-stm32-yb-bst01",
 }
-BOARDS = (ESP, SDK, *STM32)
+RISCV64 = {HUASHAN_PI: "cv1812h"}
+RISCV64_PACKAGES = {HUASHAN_PI: "gienah-board-huashan-pi"}
+BOARDS = (ESP, SDK, *STM32, *RISCV64)
 GIENAH_NODE = "gienah-node"
 GIENAH_PANEL = "gienah-panel"
 GIENAH_BALANCE = "gienah-balance"
@@ -173,7 +177,7 @@ def resolve(data, board, name, qemu=False):
     board = board or declared or (SDK if gateway and not qemu else ESP)
     if board not in BOARDS:
         raise ValueError(f"Unsupported board {board!r}")
-    native, sdk, arm = board == ESP, board == SDK, board in STM32
+    native, sdk, arm, riscv = board == ESP, board == SDK, board in STM32, board in RISCV64
     if sdk and qemu:
         raise ValueError("QEMU LX106 does not emulate the NONOS Wi-Fi SDK. Use esp8266-nodemcu.")
 
@@ -193,6 +197,8 @@ def resolve(data, board, name, qemu=False):
     net = app == GIENAH_NODE
     panel = app == GIENAH_PANEL
     balance = app == GIENAH_BALANCE
+    if riscv and net:
+        raise ValueError(f"{board} runs AMP RTOS on C906L; network services run on the Linux core")
     if balance != (board == YB_BST01):
         raise ValueError("Gienah Balance and the YB-BST01 board must be selected together")
     if panel and board != STM32_CORE:
@@ -241,6 +247,12 @@ def resolve(data, board, name, qemu=False):
         raise ValueError(f"{board} has no file storage partition")
     if "tft-display" in services and board != STM32_CORE:
         raise ValueError("tft-display requires the 480x320 board adapter")
+    if board == HUASHAN_PI:
+        drivers.update(
+            ("ns16550", "qemu-virt-clint", "sim-cvi-mailbox")
+            if qemu
+            else ("dw-apb-uart", "c906-clint", "cvi-mailbox", "dw-apb-wdt1", "dw-apb-gpio")
+        )
     if board == STM32_CORE:
         drivers.update(("24c02", "w25q128", "gd25q128"))
         if panel:
@@ -311,15 +323,18 @@ def resolve(data, board, name, qemu=False):
     # the kernel heap. Idle, trial check and the panel workers use static stacks.
     task_stacks = {}
     if not sdk:
-        task_stacks["IDLE"] = 1024
+        task_stacks["IDLE"] = 2048 if riscv else 1024
         if balance:
             task_stacks["balance"] = 4096
             if not qemu:
                 task_stacks["balance_imu"] = 2048
         if shell:
-            task_stacks["os_shell"] = 5120 if panel else 2304 if arm else 3328
+            task_stacks["os_shell"] = 5120 if panel else 4608 if riscv else 2304 if arm else 3328
         if demo:
-            task_stacks.update(worker_rx=1152 if arm else 1408, sensor_tx=768, led_blinky=768)
+            if riscv:
+                task_stacks.update(worker_rx=2560, sensor_tx=1536, led_blinky=1536)
+            else:
+                task_stacks.update(worker_rx=1152 if arm else 1408, sensor_tx=768, led_blinky=768)
         if panel:
             task_stacks.update(panel_keys=768, panel_signal=768, panel_sense=2048, panel_io=3072)
             if paired:
@@ -345,7 +360,14 @@ def resolve(data, board, name, qemu=False):
     max_timers = limit("max_timers", 4, 1, 32)
     period = limit("time_slice_ticks", 5, 1, 1000)
     limit("tick_hz", 1000, 1000, 1000)
-    default_heap = {SDK: 1024, ARM: 6144, STM32_CORE: 16384, ESP: 20480, YB_BST01: 2048}
+    default_heap = {
+        SDK: 1024,
+        ARM: 6144,
+        STM32_CORE: 16384,
+        ESP: 20480,
+        YB_BST01: 2048,
+        HUASHAN_PI: 32768,
+    }
     heap = limit("heap_bytes", default_heap[board], 1024, 65536)
     if qemu:
         heap = limit("qemu_heap_bytes", heap, 1024, 65536)
@@ -360,6 +382,8 @@ def resolve(data, board, name, qemu=False):
         raise ValueError(f"Stack and allocator budget requires >= {minimum} heap bytes, got {heap}")
     if arm:
         boot = "stm32-loader" if secondary else "direct"
+    elif riscv:
+        boot = "qemu-elf" if qemu else ("fip-blcp2nd" if secondary else "direct")
     elif qemu:
         boot = "xtensa-loader" if rollback else "qemu-elf"
     else:

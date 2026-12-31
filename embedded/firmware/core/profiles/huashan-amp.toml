@@ -1,0 +1,23 @@
+[board]
+name = "cv1812h-huashan-pi"
+
+[bootloader]
+enabled = true
+rollback = false
+
+[kernel]
+max_tasks = 12
+max_timers = 6
+time_slice_ticks = 5
+heap_bytes = 32768
+
+[os]
+filesystem = "ram"
+watchdog = true
+demo = true
+
+[drivers]
+enabled = []
+
+[services]
+enabled = ["shell"]

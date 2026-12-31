@@ -1,0 +1,21 @@
+[package]
+name = "gienah-board-huashan-pi"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "GienahOS Board Support Package (BSP) & AMP RTOS Firmware for Sophgo CV1812H Huashan Pi (C906L)"
+
+[features]
+default = ["shell", "watchdog"]
+shell = ["gienah-os/shell"]
+fs = ["gienah-os/fs"]
+demo = ["shell", "gienah-os/demo"]
+watchdog = []
+ext-oled = []
+qemu = ["gienah-os/qemu", "gienah-cv1812h-hal/qemu"]
+
+[dependencies]
+gienah-hal = { path = "../../../../rtos/hal/core" }
+gienah-cv1812h-hal = { path = "../../../../rtos/hal/cv1812h" }
+gienah-kernel = { path = "../../../../rtos/kernel", default-features = false, features = ["alloc", "riscv64"] }
+gienah-os = { path = "../../../../rtos/os/facade", default-features = false, features = ["alloc", "riscv64"] }

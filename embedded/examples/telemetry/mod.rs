@@ -137,27 +137,40 @@ where
     #[cfg(feature = "iot-base")]
     let _ = led;
     #[cfg(not(feature = "iot-base"))]
-    let mut led = led;
-    #[cfg(not(feature = "iot-base"))]
-    spawn_closure("led_blinky", 6, 768, move || {
-        led.turn_on();
-        let mut last_wake = tick_count();
-        loop {
-            delay_until(&mut last_wake, 500);
-            led.toggle();
-            let n = LED_TOGGLES.load(Ordering::Relaxed).wrapping_add(1);
-            LED_TOGGLES.store(n, Ordering::Relaxed);
-        }
-    })?;
+    {
+        const LED_STACK: usize = if cfg!(target_arch = "riscv64") {
+            1536
+        } else {
+            768
+        };
+        let mut led = led;
+        spawn_closure("led_blinky", 6, LED_STACK, move || {
+            led.turn_on();
+            let mut last_wake = tick_count();
+            loop {
+                delay_until(&mut last_wake, 500);
+                led.toggle();
+                let n = LED_TOGGLES.load(Ordering::Relaxed).wrapping_add(1);
+                LED_TOGGLES.store(n, Ordering::Relaxed);
+            }
+        })?;
+    }
 
-    // The LX106 display and logging call path needs more stack than Thumb.
-    let worker_bytes = if cfg!(target_arch = "xtensa") {
+    // 64-bit RV64GC and Xtensa LX106 display/logging paths need wider stacks than Thumb.
+    let worker_bytes = if cfg!(target_arch = "riscv64") {
+        2560
+    } else if cfg!(target_arch = "xtensa") {
         1408
     } else {
         1152
     };
     spawn("worker_rx", 5, worker_bytes, consumer_task, ptr::null_mut())?;
-    spawn("sensor_tx", 4, 768, producer_task, ptr::null_mut())?;
+    const SENSOR_STACK: usize = if cfg!(target_arch = "riscv64") {
+        1536
+    } else {
+        768
+    };
+    spawn("sensor_tx", 4, SENSOR_STACK, producer_task, ptr::null_mut())?;
     shell::register_command("stats", "Show demo queue/event/LED counters", cmd_stats)?;
     let tmr = timer::create(
         "hb_1s",

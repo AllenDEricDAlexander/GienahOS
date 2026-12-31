@@ -2,32 +2,32 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust MSRV](https://img.shields.io/badge/Rust-1.80%2B%20(no__std)-orange.svg)](clippy.toml)
-[![Architectures](https://img.shields.io/badge/Targets-ARM%20Cortex--M3%20%7C%20Xtensa%20LX106-teal.svg)](Cargo.toml)
+[![Architectures](https://img.shields.io/badge/Targets-ARM%20Cortex--M3%20%7C%20Xtensa%20LX106%20%7C%20RISC--V%20RV64GC-teal.svg)](Cargo.toml)
 [![Verification](https://img.shields.io/badge/Verification-Host%20%2B%20QEMU%20%2B%20Hardware-success.svg)](Makefile)
 
 [English](README.md) | 简体中文
 
-面向单核微控制器的纯 Rust `no_std` 抢占式实时操作系统与全栈嵌入式固件平台。
+面向单核微控制器与异构多核（AMP）实时核的纯 Rust `no_std` 抢占式实时操作系统与全栈嵌入式固件平台。
 
 GienahOS 在构建期将内核、硬件抽象层（HAL）、设备驱动、按需选配的运行时服务以及至多一个业务应用静态链接为单一确定性固件镜像。各任务共享物理地址空间，由 1000 Hz 优先级抢占调度器统一管理，支持同优先级时间片轮转与优先级继承互斥锁。项目不要求 MMU、UEFI、用户态进程或运行时动态装载器，也不承诺 FreeRTOS 的 API 或 ABI 兼容。
 
-除核心 RTOS 外，仓库还内置双架构二级引导器（`STM32F1` 与 `ESP8266`）、三套完整垂直产品应用（**Gienah Panel**、**Gienah Node** 与 **Gienah Balance**）、主机侧配套控制端（Rust/Axum/MQTT/SQLite + React 物联网后台与 macOS SwiftUI 蓝牙遥控器），以及无需实板即可执行的 QEMU 全链路回归测试套件。
+除核心 RTOS 外，仓库还内置双架构 MCU 二级引导器（`STM32F1` 与 `ESP8266`）、面向**算能 CV1812H（华山派）**的 `RV64GC` M 态异构双核（`AMP`）实时核适配（`C906L` 运行 GienahOS、`C906` 运行 Linux）、三套完整垂直产品应用（**Gienah Panel**、**Gienah Node** 与 **Gienah Balance**）、主机侧配套控制端（Rust/Axum/MQTT/SQLite + React 物联网后台与 macOS SwiftUI 蓝牙遥控器），以及无需实板即可执行的 QEMU 全链路回归测试套件。
 
 ## 功能特性
 
 - **确定性抢占式 RTOS 内核**：支持 1000 Hz 系统节拍、优先级抢占、同级时间片轮转、优先级继承互斥锁、有界 FIFO 队列、计数信号量、事件组、ISR 安全的 32 位定向任务通知、保持相位的周期任务，以及由 Idle 统一汇总喂养的硬件看门狗。
 - **声明式固件选配与构建前预算门禁**：通过 TOML 配置文件声明板卡、引导器、业务应用、驱动与服务。调用 Cargo 前，配置解析器自动校验服务依赖、GPIO/总线冲突、任务槽上限（4–32）、软件定时器容量（1–32）以及 16 字节对齐的堆与动态栈余量。
-- **双架构 MCU 与引导升级栈**：原生支持 **ARM Cortex-M3**（`STM32F103C8` BluePill / YB-BST01、`STM32F103ZET6` 核心板 V1.3 / 普中 F103-Z400）与 **Xtensa LX106**（`ESP8266` 原生裸机内核与 Espressif NONOS SDK 托管双模式），配备 CRC 校验引导器、`GNUP` 串口分页恢复以及 `GNBE`/`GNSE` 无线升级容器。
+- **三架构 MCU 与 AMP 异构实时栈**：原生支持 **ARM Cortex-M3**（`STM32F103C8` BluePill / YB-BST01、`STM32F103ZET6` 核心板 V1.3 / 普中 F103-Z400）、**Xtensa LX106**（`ESP8266` 原生裸机内核与 Espressif NONOS SDK 托管双模式）以及 **RISC-V RV64GC**（算能 `CV1812H` 华山派 `XuanTie C906L @ 700 MHz` M 态 AMP 实时核，通过 8 字节 `rtos_cmdqu` 硬件邮箱与 `C906 @ 1.0 GHz` Linux 核通信），配备 CRC 校验 MCU 引导器、`GNUP` 串口分页恢复、`GNBE`/`GNSE` 无线升级容器与免变砖 `fip.bin`（`BLCP_2ND`）打包工具。
 - **三套开箱即用的完整产品应用**：
   - **Gienah Panel**（`STM32F103ZET6`）：3.5 寸 480×320 RGB565 TFT 实时监测面板，支持随环境光自动切换深浅主题、XPT2046 触控、MPU6050 六轴卡尔曼滤波与六面校准、5×5 WS2812 点阵、八路灯效、NEC 红外、RTC 闹钟、SPI NOR 文件/循环日志、24C02 偏好存储及 SDIO FAT16/32 TF 卡读写。
   - **Gienah Node**（`ESP8266`）：支持热点配网、带会话鉴权的嵌入式 HTTP 控制台、MQTT 遥测与指令处理、串口 Shell、分片 OTA 暂存，以及通过 USART3 联动的 `STM32 + ESP8266` 双板网关模式（断网期间在 STM32 SRAM 缓存最近 120 条采样，恢复后优先上报实时值再自动逐条补传）。
   - **Gienah Balance**（`YB-BST01 STM32F103C8`）：200 Hz 姿态角度 PD + 轮速位移 PI 双轮自平衡控制（含 `SmoothLoop` 抗抖控制律与原厂 `0327` 对拍兼容实现）、MPU6050 100 Hz DMP 四元数解码、TB6612FNG 电机驱动、可恢复故障状态机及 macOS 经典蓝牙 SPP 遥控器。
-- **免实板全栈仿真验证**：在主机单测与 ASan/UBSan C 桥接测试基础上，通过 Cortex-M3 与 Xtensa 指令级 QEMU 验证忙循环抢占、优先级继承、看门狗回滚、OTA 分片下载、双机 UART 断联补传以及真实浏览器端到端验收。
+- **免实板全栈仿真验证**：在主机单测与 ASan/UBSan C 桥接测试基础上，通过 Cortex-M3、Xtensa 与 64 位 RISC-V（`virt`）指令级 QEMU 验证忙循环抢占、优先级继承、看门狗回滚、AMP 核间邮箱通信、OTA 分片下载、双机 UART 断联补传以及真实浏览器端到端验收。
 
 ## 项目状态
 
 > [!IMPORTANT]
-> **当前状态：Beta（持续演进的工程与研究平台）。** RTOS 核心、双架构引导器、QEMU 回归套件以及已适配的 `STM32F103` / `ESP8266` 板级配置均已通过仿真与实板交叉核验；内部 crate 接口与 TOML 配置字段在次版本迭代中仍可能调整。
+> **当前状态：Beta（持续演进的工程与研究平台）。** RTOS 核心、MCU 引导器、QEMU 回归套件以及已适配的 `STM32F103` / `ESP8266` 板级配置均已通过仿真与实板交叉核验；`CV1812H`（`RV64GC` AMP）实时核移植已通过 `qemu-system-riscv64` 及 `BLCP_2ND` / `fip.bin` 打包校验套件验证。内部 crate 接口与 TOML 配置字段在次版本迭代中仍可能调整。
 
 > [!CAUTION]
 > **安全边界与机械动力安全提醒：**
@@ -118,6 +118,12 @@ make test-profile BOARD=stm32-bluepill PROFILE=core
 make test-profile BOARD=stm32f103-core PROFILE=panel
 ```
 
+执行 64 位 RISC-V（`RV64GC` M 态与 `rtos_cmdqu` 模拟 AMP 核间邮箱）自动化断言测试（需安装 `qemu-system-riscv64`）：
+
+```bash
+python3 tools/verify/qemu/test_qemu.py riscv64
+```
+
 若已配置 ESP8266 Xtensa 工具链与 `qemu-system-xtensa`，可进入交互式 RTOS Shell，或一键拉起 `STM32 + ESP8266 + IoT Server` 双机全栈仿真：
 
 ```bash
@@ -135,11 +141,11 @@ make qemu-paired
 | 依赖工具 | 最低版本 | 推荐版本 | 适用范围与说明 |
 | --- | --- | --- | --- |
 | 宿主机操作系统 | macOS 14 / Linux | macOS 14+ / Ubuntu 24.04 | 构建运行 `Gienah Balance.app` 遥控器需 macOS 14+ 与 Xcode/命令行工具 |
-| Rust (`rustup`) | `1.80.0` (MSRV) | 最新 `stable` | `rust-toolchain.toml` 自动启用 `stable` 与 `thumbv7m-none-eabi` |
+| Rust (`rustup`) | `1.80.0` (MSRV) | 最新 `stable` | [`rust-toolchain.toml`](rust-toolchain.toml) 自动启用 `stable`、`thumbv7m-none-eabi` 与 `riscv64gc-unknown-none-elf` |
 | Python | `3.11` | `3.12+` | 使用标准库 `tomllib` 执行配置规划、镜像打包与自动化验证脚本 |
 | GNU Make | `3.81` | `4.x` | 仓库根目录统一构建与测试入口 |
 | C 编译器 | Clang 15 / GCC 12 | 系统 Clang / GCC | 主机 SDK C 桥接测试要求支持 ASan 与 UBSan |
-| QEMU | `8.0` | `9.x` | `qemu-system-arm`（STM32）与 `qemu-system-xtensa`（ESP8266） |
+| QEMU | `8.0` | `9.x` | `qemu-system-arm`（STM32）、`qemu-system-xtensa`（ESP8266）与 `qemu-system-riscv64`（CV1812H） |
 | Rust `esp` 工具链 | `1.80.0.0` | `1.80.0.0` + `rust-src` | 仅 `esp8266-*` 构建需要（带 LX106 后端的 `+esp` 工具链） |
 | Arduino ESP8266 平台 | `3.x` | `3.1.x` | 提供 `xtensa-lx106-elf-gcc`、NONOS SDK 及 `eboot.elf` |
 | Node.js 与 npm | `20.x` | `22 LTS` | 用于嵌入式页面 JS 单测及 `server/iot/frontend` 构建 |
@@ -147,12 +153,12 @@ make qemu-paired
 
 ## 安装与工具链准备
 
-### 1. 基础工作区与 ARM Cortex-M3 环境
+### 1. 基础工作区、ARM Cortex-M3 与 RISC-V RV64GC 环境
 
 ```bash
 git clone https://github.com/AllenDEricDAlexander/GienahOS.git
 cd GienahOS
-rustup target add thumbv7m-none-eabi
+rustup target add thumbv7m-none-eabi riscv64gc-unknown-none-elf
 ```
 
 ### 2. 可选：QEMU 仿真与 IoT 前端依赖
@@ -192,6 +198,7 @@ make test-profile PROFILE=core
 | `stm32-bluepill` | 原生 ARM Cortex-M3 抢占式内核 | `STM32F103C8`（64 KiB Flash、20 KiB SRAM）；支持独立二级引导器；当前 BSP 无网络后端与外部 NOR |
 | [`stm32-yb-bst01`](embedded/boards/stm32/yb-bst01/src/bsp.rs) | ARM Cortex-M3（`STM32F103C8`，72 MHz） | 亚博 YB-BST01 v3.0 平衡车底板：MPU6050 DMP、双路编码器（TIM3/TIM4）、TB6612FNG、USART3 蓝牙串口；直启 |
 | [`stm32f103-core`](embedded/boards/stm32/f103-core/README.md) | ARM Cortex-M3（`STM32F103ZET6`，72 MHz） | 512 KiB 片内 Flash、64 KiB 片内 SRAM、1 MiB FSMC 外部 SRAM、W25Q128/GD25Q128、24C02、480×320 TFT、XPT2046、SDIO TF、USART1/USART3 |
+| [`cv1812h-huashan-pi`](docs/huashan-pi-amp.md) | RISC-V RV64GC M 态 AMP 实时核（`XuanTie C906L @ 700 MHz`） | 算能 CV1812H 华山派：DDR3L 顶部 2 MiB 保留区（`0x8FE0_0000`）、`CLINT`（25 MHz）、`PLIC`、独立 `UART1`（115200 8N1）、`WDT1`、`DW_apb_gpio`、8 通道 `rtos_cmdqu` 硬件邮箱（IRQ 61），与 `C906 @ 1.0 GHz` Linux 异构协同；FSBL `fip.bin`（`BLCP_2ND`）引导 |
 
 ### 内置固件配置（`PROFILE`）
 
@@ -199,8 +206,9 @@ make test-profile PROFILE=core
 
 | 内置配置 | 选入应用与服务 | 支持范围 |
 | --- | --- | --- |
-| [`core`](embedded/firmware/core/profiles/core.toml) | Shell、硬件看门狗、默认引导路径（`app = null`） | 两种 ESP8266、`stm32-bluepill`、`stm32f103-core` |
-| [`diagnostics`](embedded/firmware/core/profiles/diagnostics.toml) | Shell、队列/定时器演示任务、可选 SSD1306 OLED、RAM 文件卷，直启 | `esp8266-nodemcu`、`stm32-bluepill`、`stm32f103-core` |
+| [`core`](embedded/firmware/core/profiles/core.toml) | Shell、硬件看门狗、默认引导路径（`app = null`） | 两种 ESP8266、`stm32-bluepill`、`stm32f103-core`、`cv1812h-huashan-pi` |
+| [`diagnostics`](embedded/firmware/core/profiles/diagnostics.toml) | Shell、队列/定时器演示任务、可选 SSD1306 OLED、RAM 文件卷，直启 | `esp8266-nodemcu`、`stm32-bluepill`、`stm32f103-core`、`cv1812h-huashan-pi` |
+| [`huashan-amp`](embedded/firmware/core/profiles/huashan-amp.toml) | `C906L` M 态 AMP 实时 Shell、队列/定时器遥测任务、RAM 文件卷、`WDT1` 看门狗与 `rtos_cmdqu` 核间邮箱（`mbox` 命令集） | `cv1812h-huashan-pi`（华山派 `BLCP_2ND` 实板镜像与 `qemu-system-riscv64`） |
 | [`files`](embedded/firmware/core/profiles/files.toml) | Shell、双扇区 Flash 小文件卷、12 KiB 内核堆、3 tick 时间片 | `esp8266-nodemcu`、`stm32f103-core` |
 | [`panel`](embedded/firmware/panel/profiles/panel.toml) | `gienah-panel`：触屏监测、四键、声光报警、点阵、八路灯、RTC、NEC 红外、六轴、光敏、Shell、NOR 文件与日志、24C02 偏好、TF 卡，直启 | `stm32f103-core`（普中 F103-Z400 四键板） |
 | [`panel-boot`](embedded/firmware/panel/profiles/panel-boot.toml) | 同一 `gienah-panel` 应用，增加单槽 `stm32-loader` 二级引导、`GNUP` 串口升级与中断恢复 | `stm32f103-core`（普中 F103-Z400） |
@@ -303,6 +311,7 @@ make server-iot-run
 | 面板传感器 | `sensors`、`sensors raw`、`sensors cal`、`sensors zero/six/save`、`sensors auto/dark/light` | 对比原始与卡尔曼滤波数据、静止校零、六面采集标定并写入 24C02、切换环境光深浅主题 |
 | 存储与 TF 卡 | `parts`、`fs info/ls/write/cat/rm/sync`、`board log`、`tf info/ls/read/log` | 管理双扇区 Flash 小文件卷、64 KiB NOR 循环日志及 SDIO FAT16/32 根目录 `8.3` 短文件名读写 |
 | IoT 与引导器 | `iot status`、`iot wifi <ssid> <pwd>`、`iot mqtt <ip> [port]`、`iot selftest`、`boot` | 串口配网（回显遮蔽密码，串口线仍为明文）、节点自检、查看引导槽位与试启动状态 |
+| AMP 核间邮箱（`CV1812H`） | `mbox status`、`mbox send`、`mbox poll`、`mbox sim-linux` | 查看 `C906B`↔`C906L` 8 通道 `rtos_cmdqu` 邮箱统计、收发 8 字节 `cmdqu_t` 消息，或在 QEMU 中注入模拟 Linux 请求 |
 | QEMU 仿真注入 | `rt-test`、`plug oled off/on`、`sim-iot web-flow`、`sim-iot mqtt-ops`、`button down/up` | 执行抢占与多锁优先级继承自测，驱动虚拟外设插拔、HTTP/MQTT 联调与按键长短按注入 |
 
 ### 2. STM32F103ZET6 与普中 F103-Z400（`Gienah Panel`）
@@ -355,7 +364,26 @@ make firmware PROFILE=balance
 
 实车上电前请严格阅读 [Gienah Balance 平衡车手册](embedded/firmware/balance/README.md)，按步骤在仅接 Burn USB 的锁定状态下核对 `M1`（右轮）与 `M2`（左轮）编码器极性及台架点动报告。
 
-### 5. 按模块快速编译与单元测试
+### 5. 算能 CV1812H 华山派 AMP 异构双核（`C906L` RTOS + Linux）
+
+在华山派第二颗 64 位 RISC-V 核心 `XuanTie C906L @ 700 MHz`（`BLCP_2ND` 位于 `0x8FE0_0000..0x9000_0000`，独占 40 针排针 `UART1 @ 0x0415_0000` `115200 8N1`、`WDT1` 及 `0x0190_0000` 8 通道 `rtos_cmdqu` 硬件邮箱）上运行 GienahOS，与主核 `C906 @ 1.0 GHz` 上的官方 Sophgo/华山派 Linux 异构协同：
+
+```bash
+# 查看 AMP 构建计划并在 qemu-system-riscv64 中执行自动化回归断言
+make plan BOARD=cv1812h-huashan-pi PROFILE=huashan-amp
+python3 tools/verify/qemu/test_qemu.py riscv64
+
+# 启动交互式 RV64GC QEMU Shell 或构建实板 BLCP_2ND (cvirtos.bin) 镜像
+make qemu-huashan PROFILE=huashan-amp
+make build-huashan PROFILE=huashan-amp
+
+# 预览或重新打包 TF 卡 fip.bin（上卡前务必将 FAT32 分区原 fip.bin 备份为 fip.bin.bak！）
+make pack-huashan-fip PROFILE=huashan-amp
+```
+
+双核物理地址划分、8 字节 `cmdqu_t` 核间协议、Mode A/B `fip.bin` 打包命令及 5 秒 SD 卡改名回退流程详见 [算能 CV1812H（华山派）AMP 架构与部署指南](docs/huashan-pi-amp.md)。
+
+### 6. 按模块快速编译与单元测试
 
 `rtos/services` 不依赖具体业务应用，`embedded/apps` 也不依赖底层固件板级包，可直接在宿主机按特性快速检查：
 
@@ -378,15 +406,15 @@ flowchart TB
     subgraph Embedded["embedded/ — 板级与产品固件层"]
         Firmware["embedded/firmware<br/>TOML 固件配置与启动任务编排"]
         Apps["embedded/apps<br/>gienah-panel | gienah-node | gienah-balance"]
-        Boards["embedded/boards<br/>stm32/{bluepill,f103-core,yb-bst01} | esp8266/{nodemcu,onboard-wifi}"]
+        Boards["embedded/boards<br/>stm32/{bluepill,f103-core,yb-bst01} | esp8266/{nodemcu,onboard-wifi} | riscv64/huashan-pi"]
     end
 
-    subgraph RTOS["rtos/ — MCU 实时操作系统核心层 (no_std)"]
+    subgraph RTOS["rtos/ — MCU 与 AMP 实时操作系统核心层 (no_std)"]
         Services["rtos/services<br/>shell, tft-display, led-effect, http-server, mqtt-client, panel-link, ota"]
         OS["rtos/os<br/>周期任务、12 槽设备与资源锁、软件定时器、小文件卷、看门狗"]
         Drivers["rtos/drivers<br/>MPU6050+DMP, SSD1306, XPT2046, TB6612, W25Q128, FAT, ESP-AT, BLE"]
         Kernel["rtos/kernel<br/>1000 Hz 抢占调度器、32 位定向通知、互斥锁/队列/信号量、堆分配器"]
-        HAL["rtos/hal & rtos/bootloader<br/>stm32f1 & esp8266 HAL、CRC 二级引导器、UART/OTA 升级容器"]
+        HAL["rtos/hal & rtos/bootloader<br/>stm32f1、esp8266 与 cv1812h HAL、CRC 二级引导器、UART/OTA/FIP 容器"]
     end
 
     IoTServer <-->|"HTTP / MQTT"| Apps
@@ -412,7 +440,7 @@ GienahOS/
 ├── rtos/                        # MCU 实时操作系统内核与基础层 (no_std)
 │   ├── bootloader/              # common、stm32、esp8266 二级引导与镜像校验
 │   ├── kernel/                  # 抢占调度、上下文切换、同步原语与堆分配器
-│   ├── hal/                     # core 抽象接口及 stm32f1、esp8266 芯片寄存器实现
+│   ├── hal/                     # core 抽象接口及 stm32f1、esp8266、cv1812h 芯片寄存器实现
 │   ├── os/                      # core 运行时服务与 facade 板级兼容入口
 │   ├── drivers/                 # 显示、输入、电机、网络、传感器、串口与 storage/fat 驱动
 │   ├── services/                # 按需启用的 TFT 显示、灯效、HTTP、MQTT、panel-link、Shell、OTA
@@ -420,15 +448,15 @@ GienahOS/
 ├── embedded/                    # 板级支持包、业务应用与固件选配层
 │   ├── apps/                    # panel、node、balance 三个独立产品应用
 │   ├── firmware/                # core、panel、iot-node、balance 配置与启动编排
-│   ├── boards/                  # esp8266/{nodemcu,onboard-wifi}、stm32/{bluepill,f103-core,yb-bst01}
+│   ├── boards/                  # esp8266/*、stm32/{bluepill,f103-core,yb-bst01} 与 riscv64/huashan-pi
 │   └── examples/telemetry/      # 可选的队列与定时器遥测示例（diagnostics 配置启用）
 ├── server/                      # 主机侧配套控制端与管理后台
 │   ├── iot/                     # backend (Rust/Axum/MQTT/SQLite) 与 frontend (React/Vite)
 │   └── balance/macos/           # 平衡车 macOS SwiftUI 蓝牙遥控器
 └── tools/                       # 构建、打包、烧录与自动化验证工具链
     ├── build/                   # 配置解析、固件构建与独立 Xtensa 发布工作区
-    ├── image/                   # STM32 / ESP8266 引导镜像与升级容器打包
-    ├── flash/                   # 串口烧录、GNUP 在线升级、TF 卡传输与实板自检
+    ├── image/                   # STM32 / ESP8266 / CV1812H BLCP_2ND 镜像与升级容器打包
+    ├── flash/                   # 串口烧录、GNUP 在线升级、CV1812H FIP 暂存打包与实板自检
     └── verify/                  # unit 主机单测、qemu 系统回归、balance 闭环与对拍验证
 ```
 
@@ -436,7 +464,7 @@ GienahOS/
 | --- | --- |
 | [`rtos/bootloader/`](rtos/bootloader/README.md) | 镜像完整性校验、双页引导元数据日志、选槽与试启动确认（`common`、`stm32`、`esp8266` 各平台独立链接） |
 | [`rtos/kernel/`](rtos/kernel/src/lib.rs) | CPU 上下文切换、中断临界区、抢占调度、[32 位定向通知](rtos/kernel/src/scheduler/notification.rs)、有界队列、信号量、优先级继承互斥锁与堆分配器 |
-| [`rtos/hal/`](rtos/hal/core/src/lib.rs) | 平台无关硬件抽象（`core`）及 `stm32f1`、`esp8266` 时钟、引脚、总线、定时器与 Flash 实现 |
+| [`rtos/hal/`](rtos/hal/core/src/lib.rs) | 平台无关硬件抽象（`core`）及 `stm32f1`、`esp8266`、[`cv1812h`](rtos/hal/cv1812h/src/lib.rs) 时钟、引脚、串口、定时器、Flash 与 AMP 核间邮箱实现 |
 | [`rtos/os/core/`](rtos/os/core/src/lib.rs) | [保持相位的周期任务](rtos/os/core/src/periodic.rs)、12 槽设备表、引脚/IRQ/I²C 资源保留表、协作式 I/O 超时、软件定时器、事件组、小文件卷与看门狗汇总 |
 | [`rtos/os/facade/`](rtos/os/facade/src/lib.rs) | 板级兼容入口，导出 `gienah_os::device`、`drivers` 以及按特性启用的 `shell`、`iot` 接口 |
 | [`rtos/drivers/`](rtos/drivers/lib.rs) | SSD1306、XPT2046、MPU6050（含 DMP）、TB6612FNG、W25Q128、[FAT](rtos/drivers/storage/fat/Cargo.toml)、串口 AT Wi-Fi、BLE 与 ESP-AT 多连接驱动 |
@@ -454,6 +482,7 @@ GienahOS/
 - **STM32F103ZET6 核心板与普中 F103-Z400**：[上板接线、面板存储与实测指南](embedded/boards/stm32/f103-core/README.md)。
 - **STM32 + ESP8266 双板联动系统**：[双板接线、工具与验收手册](embedded/boards/stm32/f103-core/docs/esp8266-wifi.md)。
 - **双轮平衡车控制与协议**：[Gienah Balance 固件与硬件校准指南](embedded/firmware/balance/README.md) 及 [蓝牙串口通信协议](embedded/firmware/balance/PROTOCOL.md)。
+- **算能 CV1812H（华山派）AMP 异构双核移植**：[华山派 RV64GC AMP 架构、`rtos_cmdqu` 核间邮箱与免变砖 `fip.bin` 部署指南](docs/huashan-pi-amp.md)。
 - **嵌入式页面与主机后台接口**：[Gienah Node 嵌入式前端资源说明](embedded/apps/node/assets/README.md) 及 [Gienah Server 双板控制与诊断文档](server/iot/backend/README.md)。
 
 ## 测试与验证
@@ -475,7 +504,7 @@ make test-stress         # 扩展压力测试：三平台各 100 轮 rt-test、1
 
 **仿真覆盖与实板边界**：
 
-- QEMU 直接执行编译出的 ARM（`lm3s6965evb / cortex-m3`）与 Xtensa（`lx60-nommu / lx106`）CPU 指令、时钟中断、抢占上下文切换，并将 `ps` 实际任务与栈水位逐项对照 `manifest.json`。
+- QEMU 直接执行编译出的 ARM（`lm3s6965evb / cortex-m3`）、Xtensa（`lx60-nommu / lx106`）与 64 位 RISC-V（`virt / rv64`）CPU 指令、时钟中断、抢占上下文切换，并将 `ps` 实际任务与栈水位逐项对照 `manifest.json`。
 - 虚拟外设、AT 对端、Broker 与 Flash 窗口属于确定性测试替身（测试日志分别保存在 `target/firmware/stress/`、`target/paired-qemu/`、`target/bootloader-test/`）。
 - 真实 2.4 GHz 射频、串口电气时序、掉电 Flash 擦写、传感器机械噪声、TB6612 逻辑电平余量及 TFT 实际观感仍须在实物开发板上独立验收。
 
@@ -490,12 +519,13 @@ make firmware BOARD=stm32-bluepill PROFILE=core
 make firmware BOARD=stm32f103-core PROFILE=diagnostics
 make firmware BOARD=stm32f103-core PROFILE=panel
 make firmware PROFILE=balance
+make build-huashan PROFILE=huashan-amp
 ```
 
 构建产物统一输出至 `target/firmware/<板卡>/<配置>/<hardware 或 qemu>/<引导方式>/`：
 
 - `manifest.json`：记录选入的应用、服务、驱动、各任务栈容量、内核参数、ELF 段尺寸、文件长度及 SHA-256 摘要（注：动态任务栈已计入内核堆预算，评估总内存时请勿与静态 RAM 重复相加）。
-- `factory.bin` / `factory.hex`：`hardware/` 目录下用于首次整片烧录的完整镜像。
+- `factory.bin` / `factory.hex` / `cvirtos.bin`：`hardware/` 目录下用于首次整片烧录或 `BLCP_2ND` 注入的完整镜像。
 - `update.bin`：启用 `eboot` OTA 或 `stm32-loader` 时生成的升级包容器。
 
 > [!WARNING]
@@ -524,6 +554,22 @@ make monitor-esp8266 PORT=/dev/cu.usbserial-XXXX
 
 基于 `PROFILE` 的配置构建会在缓存目录创建独立的 [Xtensa Cargo 工作区](tools/build/xtensa_release.py)，保留 v3 锁文件并归一化固件内源码路径以保证 `factory.bin` 哈希可复现，且**绝不读取 `.env` 或注入本机网络凭据**。旧兼容入口 `make image-esp8266-wifi` 及 `make flash-esp8266-wifi` 会读取本地 `.env` 编入默认 Wi-Fi 凭据，请勿对外分发该类镜像。
 
+### 华山派（`CV1812H`）TF 卡 `fip.bin` 打包与零变砖回退
+
+华山派通过 TF 卡 `FAT32` 引导分区上的 `fip.bin` 将 `cvirtos.bin`（`BLCP_2ND`）装载至 `0x8FE0_0000`，无需擦写板载闪存。替换前请务必在 `FAT32` 分区将原厂 `fip.bin` 备份为 `fip.bin.bak`，出现异常只需将 SD 卡插回电脑改名即可在 5 秒内恢复：
+
+```bash
+# Mode A：调用算能 SDK fiptool.py 原子生成新 fip.bin（不修改原始 BASE_FIP）
+make pack-huashan-fip PROFILE=huashan-amp \
+    FIPTOOL=/path/to/cvi_mmf_sdk/fsbl/plat/cv181x/fiptool.py \
+    BASE_FIP=/path/to/orig_fip.bin
+
+# Mode B：本机无算能 SDK 时导出 cvirtos.bin、元数据与标准部署指令包
+make pack-huashan-fip PROFILE=huashan-amp STAGE_DIR=target/huashan-stage
+```
+
+U-Boot 校验命令与双串口联调细节请参阅 [华山派 AMP 部署指南](docs/huashan-pi-amp.md)。
+
 ## 兼容性与运行边界
 
 | 板卡目标 | 运行时模型 | 实板引导与升级方式 | QEMU 仿真模型 | 当前状态 |
@@ -533,6 +579,7 @@ make monitor-esp8266 PORT=/dev/cu.usbserial-XXXX
 | `stm32-bluepill` (`F103C8`) | 原生抢占式 RTOS (`no_std`) | 12 KiB 引导器 + 50 KiB 单应用槽 + 2×1 KiB 元数据页 | `lm3s6965evb` (`cortex-m3`) | 稳定维护 |
 | `stm32f103-core` (`F103ZET6`) | 原生抢占式 RTOS (`no_std`) | 直启，或 16 KiB 引导器 + 492 KiB 单槽 + 2×2 KiB 元数据页（`GNUP` 串口升级） | `lm3s6965evb` / `stm32vldiscovery` | 实板已验收 |
 | `stm32-yb-bst01` (`F103C8`) | 原生抢占式 RTOS (`no_std`) | `0x08000000` 直启 | `lm3s6965evb` 200 Hz 闭环模型 | 实板已验收 |
+| `cv1812h-huashan-pi` (`C906L`) | 原生抢占式 RTOS (`no_std`，`RV64GC` M 态 AMP) | 算能 FSBL `fip.bin` → `BLCP_2ND` @ `0x8FE0_0000`（TF 卡 `FAT32`） | `virt` (`rv64`) + 8 通道模拟核间邮箱 | QEMU 与 FIP 已验证 |
 
 关键运行边界说明：
 
@@ -571,15 +618,16 @@ make monitor-esp8266 PORT=/dev/cu.usbserial-XXXX
 
 ## 路线图
 
-- [x] 支持 ARM Cortex-M3 与 Xtensa LX106 的 1000 Hz 纯 Rust `no_std` 抢占式内核
+- [x] 支持 ARM Cortex-M3、Xtensa LX106 与 64 位 RISC-V（`RV64GC` M 态）的 1000 Hz 纯 Rust `no_std` 抢占式内核
 - [x] 带引脚冲突、任务槽与堆预算静态校验的 TOML 固件配置编译器
 - [x] 单/双槽 CRC 二级引导器、`GNUP` 串口分页恢复与 `GNBE`/`GNSE` OTA 容器
 - [x] 三套垂直产品固件（`Gienah Panel`、`Gienah Node`、`Gienah Balance`）及 `STM32 + ESP8266` 断网补传链路
+- [x] 算能 `CV1812H`（华山派 `C906L`）AMP 异构实时核移植、`rtos_cmdqu` 硬件邮箱通信与 `BLCP_2ND` `fip.bin` 打包工具链
 - [x] 覆盖运行时、引导故障注入、压力重挂载与真实浏览器联调的 QEMU 自动化套件
 - [ ] `rtos/bootloader` 非对称密码学固件签名校验（Ed25519/ECDSA）与硬件防回滚计数
 - [ ] MQTT 设备接入双向认证、TLS 加密传输与生产环境网关部署加固
 - [ ] 基于 `stm32f103-core` 外部 SPI NOR Flash 的实板双槽 A/B 自动回滚
-- [ ] 扩展 Cortex-M4F 与 RISC-V MCU 硬件抽象层适配
+- [ ] 扩展 Cortex-M4F 与独立单核 RISC-V（`RV32IMAC`）MCU 硬件抽象层适配
 
 ## 贡献指南
 

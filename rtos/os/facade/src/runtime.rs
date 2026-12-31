@@ -34,7 +34,9 @@ pub fn start_shell() -> Result<(), KernelError> {
         crate::qemu_sim::rtos::command,
     )?;
     // Includes the maximum command stack including formatting and device locking.
-    let bytes = if cfg!(target_arch = "xtensa") {
+    let bytes = if cfg!(target_arch = "riscv64") {
+        4608
+    } else if cfg!(target_arch = "xtensa") {
         3328
     } else {
         2304

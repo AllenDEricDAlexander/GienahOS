@@ -1,0 +1,13 @@
+[package]
+name = "gienah-cv1812h-hal"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Sophgo CV1812H (C906L AMP) SoC HAL and rtos_cmdqu hardware mailbox driver for GienahOS"
+
+[features]
+default = []
+qemu = []
+
+[dependencies]
+gienah-hal = { path = "../core" }

@@ -17,6 +17,11 @@ pub const STACK_FILL_BYTE: u8 = 0xA5;
 pub const STACK_CANARY_WORD: u32 = 0xA5A5_A5A5;
 
 /// Idle task stack size in bytes.
+#[cfg(target_arch = "riscv64")]
+pub const IDLE_TASK_STACK_SIZE: usize = 2048;
+
+/// Idle task stack size in bytes.
+#[cfg(not(target_arch = "riscv64"))]
 pub const IDLE_TASK_STACK_SIZE: usize = 1024;
 
 /// Default kernel heap size in bytes per target architecture.

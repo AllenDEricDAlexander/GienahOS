@@ -21,7 +21,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let embedded = matches!(
         env::var("CARGO_CFG_TARGET_ARCH").as_deref(),
-        Ok("xtensa" | "arm")
+        Ok("xtensa" | "arm" | "riscv64")
     );
     let tasks = limit("GIENAH_MAX_TASKS", 16, 4, 32, embedded);
     let timers = limit("GIENAH_MAX_TIMERS", 8, 1, 32, embedded);

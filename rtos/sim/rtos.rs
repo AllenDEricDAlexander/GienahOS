@@ -16,6 +16,9 @@ static OTHER: Mutex<u8> = Mutex::new(0);
 static FLAGS: EventGroup = EventGroup::new(0);
 static RESULTS: Queue<u32, 4> = Queue::new();
 static SIGNAL_TARGET: SyncCell<Option<TaskId>> = SyncCell::new(None);
+#[cfg(target_arch = "riscv64")]
+const STACK: usize = 2560;
+#[cfg(not(target_arch = "riscv64"))]
 const STACK: usize = 1408;
 
 fn timer_irq(_: *mut ()) {
@@ -42,6 +45,31 @@ fn check_delayed_tick() -> Result<(), KernelError> {
     });
     let end = read_ccount();
     while tick_count() == before && read_ccount().wrapping_sub(end) < INTERVAL {
+        core::hint::spin_loop();
+    }
+    if tick_count().wrapping_sub(before) < 6 {
+        return Err(KernelError::Timeout);
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "riscv64")]
+fn check_delayed_tick() -> Result<(), KernelError> {
+    use gienah_kernel::port::{
+        riscv64::{mtime_hz, read_mtime},
+        with_critical_section,
+    };
+    let interval = (mtime_hz() / gienah_kernel::config::TICK_RATE_HZ) as u64;
+    let before = with_critical_section(|| {
+        let before = tick_count();
+        let start = read_mtime();
+        while read_mtime().wrapping_sub(start) < 6 * interval {
+            core::hint::spin_loop();
+        }
+        before
+    });
+    let end = read_mtime();
+    while tick_count() == before && read_mtime().wrapping_sub(end) < interval {
         core::hint::spin_loop();
     }
     if tick_count().wrapping_sub(before) < 6 {
@@ -182,7 +210,7 @@ fn check(stage: &mut &'static str, late_worker: bool) -> Result<(u32, u32, u32),
     delay_ticks(3);
     *stage = "notifications";
     check_notifications(me)?;
-    #[cfg(target_arch = "xtensa")]
+    #[cfg(any(target_arch = "xtensa", target_arch = "riscv64"))]
     {
         *stage = "elapsed_ticks";
         check_delayed_tick()?;

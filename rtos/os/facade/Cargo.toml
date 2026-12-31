@@ -23,6 +23,7 @@ ota = ["iot-base", "gienah-iot-node/ota"]
 iot = ["web", "mqtt", "ota"]
 xtensa-lx106 = ["gienah-kernel/xtensa-lx106"]
 cortex-m3 = ["gienah-kernel/cortex-m3"]
+riscv64 = ["gienah-kernel/riscv64"]
 sdk-hosted = ["gienah-os-core/sdk-hosted", "gienah-kernel/sdk-hosted", "gienah-service?/sdk-hosted", "gienah-iot-node?/sdk-hosted"]
 
 [dependencies]

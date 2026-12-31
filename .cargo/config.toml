@@ -3,3 +3,7 @@ runner = "./tools/flash/run_stm32.py"
 rustflags = [
     "-C", "link-arg=-Tlink.x",
 ]
+
+# Board crates pass their own linker script (-Tlink.x) via build.rs so
+# library crates remain standalone-checkable on riscv64gc-unknown-none-elf.
+[target.riscv64gc-unknown-none-elf]

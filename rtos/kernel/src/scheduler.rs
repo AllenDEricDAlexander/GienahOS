@@ -19,6 +19,10 @@ use crate::task::{
     KernelError, Priority, TaskControlBlock, TaskId, TaskInfo, TaskResourceStats, TaskState,
 };
 
+#[cfg(target_arch = "riscv64")]
+const MIN_STACK_BYTES: usize = 512;
+
+#[cfg(not(target_arch = "riscv64"))]
 const MIN_STACK_BYTES: usize = 192;
 
 #[cfg(test)]
@@ -693,7 +697,7 @@ fn finish_current_task(allow_abandoned_mutexes: bool) -> Result<(), KernelError>
     // call stack. Hardware must never resume a terminated task.
     #[cfg(all(
         not(any(test, feature = "std-mock")),
-        any(target_arch = "arm", target_arch = "xtensa")
+        any(target_arch = "arm", target_arch = "xtensa", target_arch = "riscv64")
     ))]
     loop {
         port::yield_cpu();
@@ -701,7 +705,7 @@ fn finish_current_task(allow_abandoned_mutexes: bool) -> Result<(), KernelError>
     #[cfg(any(
         test,
         feature = "std-mock",
-        not(any(target_arch = "arm", target_arch = "xtensa"))
+        not(any(target_arch = "arm", target_arch = "xtensa", target_arch = "riscv64"))
     ))]
     return Ok(());
 }
@@ -1367,7 +1371,10 @@ pub(crate) unsafe fn current_task_sp() -> *mut u8 {
 
 /// Verify both Level-1 (`sp` bounds) and Level-2 (16-byte bottom guard band) stack integrity
 /// for the currently running task, quarantining it and invoking `stack_overflow_hook` on violation.
-#[cfg_attr(not(any(target_arch = "xtensa", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_arch = "xtensa", target_arch = "riscv64", test)),
+    allow(dead_code)
+)]
 pub(crate) fn verify_current_stack_sp(current_sp: *const u8) {
     let overflow = port::with_critical_section(|| unsafe {
         let s = state_mut();

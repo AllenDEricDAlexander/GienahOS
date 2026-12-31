@@ -4,6 +4,7 @@ members = [
     "rtos/bootloader/common",
     "rtos/hal/core",
     "rtos/hal/stm32f1",
+    "rtos/hal/cv1812h",
     "rtos/kernel",
     "rtos/os/core",
     "rtos/drivers",
@@ -17,12 +18,14 @@ members = [
     "embedded/boards/stm32/bluepill",
     "embedded/boards/stm32/yb-bst01",
     "embedded/boards/stm32/f103-core",
+    "embedded/boards/riscv64/huashan-pi",
 ]
 # Host-native crates checked/tested by default when running `cargo check` or `cargo test` on macOS/Linux.
 default-members = [
     "embedded/apps/balance",
     "rtos/bootloader/common",
     "rtos/hal/core",
+    "rtos/hal/cv1812h",
     "rtos/kernel",
     "rtos/os/core",
     "rtos/drivers",

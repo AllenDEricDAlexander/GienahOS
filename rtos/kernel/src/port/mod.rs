@@ -4,6 +4,7 @@
 //! software context-switch triggering, and scheduler startup across:
 //! - **Xtensa LX106** (`ESP8266`, `CALL0` ABI, `INT6` CCOMPARE0 tick + `INT7` software yield)
 //! - **ARM Cortex-M3** (`STM32F103`, `SysTick` + `PendSV` exception switching)
+//! - **RISC-V RV64GC** (`CV1812H` C906 / QEMU `virt`, M-mode CLINT `MTIP`/`MSIP` + `ecall` switching)
 //! - **Host Mock** (`macOS`/`Linux` `cargo test` deterministic simulation harness)
 
 #[cfg(all(not(test), not(feature = "std-mock"), target_arch = "xtensa"))]
@@ -12,10 +13,17 @@ pub mod xtensa_lx106;
 #[cfg(all(not(test), not(feature = "std-mock"), target_arch = "arm"))]
 pub mod cortex_m3;
 
+#[cfg(all(not(test), not(feature = "std-mock"), target_arch = "riscv64"))]
+pub mod riscv64;
+
 #[cfg(any(
     test,
     feature = "std-mock",
-    all(not(target_arch = "xtensa"), not(target_arch = "arm"))
+    all(
+        not(target_arch = "xtensa"),
+        not(target_arch = "arm"),
+        not(target_arch = "riscv64")
+    )
 ))]
 pub mod host_mock;
 
@@ -25,10 +33,17 @@ pub use xtensa_lx106 as active;
 #[cfg(all(not(test), not(feature = "std-mock"), target_arch = "arm"))]
 pub use cortex_m3 as active;
 
+#[cfg(all(not(test), not(feature = "std-mock"), target_arch = "riscv64"))]
+pub use riscv64 as active;
+
 #[cfg(any(
     test,
     feature = "std-mock",
-    all(not(target_arch = "xtensa"), not(target_arch = "arm"))
+    all(
+        not(target_arch = "xtensa"),
+        not(target_arch = "arm"),
+        not(target_arch = "riscv64")
+    )
 ))]
 pub use host_mock as active;
 

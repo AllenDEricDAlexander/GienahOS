@@ -1,3 +1,3 @@
 [toolchain]
 channel = "stable"
-targets = ["thumbv7m-none-eabi"]
+targets = ["thumbv7m-none-eabi", "riscv64gc-unknown-none-elf"]

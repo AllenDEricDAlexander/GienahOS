@@ -188,6 +188,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gienah-board-huashan-pi"
+version = "0.1.0"
+dependencies = [
+ "gienah-cv1812h-hal",
+ "gienah-hal",
+ "gienah-kernel",
+ "gienah-os",
+]
+
+[[package]]
 name = "gienah-board-stm32-yb-bst01"
 version = "0.3.0"
 dependencies = [
@@ -240,6 +250,13 @@ version = "0.1.0"
 dependencies = [
  "cortex-m",
  "gienah-bootloader",
+]
+
+[[package]]
+name = "gienah-cv1812h-hal"
+version = "0.1.0"
+dependencies = [
+ "gienah-hal",
 ]
 
 [[package]]
